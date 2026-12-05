@@ -101,7 +101,8 @@ L1=sepolia forge script script/DeployResolver.s.sol  --rpc-url $SEPOLIA_RPC_URL 
 ```
 
 Dry runs (no `--broadcast`) write `deployments/<L1>.dryrun.json` (git-ignored); only a real broadcast
-writes `deployments/<L1>.json`. Measured mainnet dry run (2026-12-05, ~0.9 gwei): verifiers ~9.3M gas,
+writes `deployments/<L1>.json`. Forge writes it during simulation, before the transactions are mined: if a broadcast fails
+partway, check `deployments/<L1>.json` against the receipts in `contracts/broadcast/` before relying on it. Measured mainnet dry run (2026-12-05, ~0.9 gwei): verifiers ~9.3M gas,
 resolver ~6.6M gas, ~0.014 ETH total.
 
 Before a mainnet deploy, run `bun run test:mainnet`: it forks mainnet, deploys both contracts, points

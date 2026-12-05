@@ -123,6 +123,8 @@ A caller may override (or configure) name N iff, through ENSv2 roles, they could
 - For L2-only subnames (served by wildcard from `example.eth`), the `example.eth` owner qualifies (they can change `example.eth`'s resolver); the L2 holder qualifies via the holder path.
 The exact role set and walk must be verified against ENSv2's `PermissionedRegistry`/`UniversalHelper` and documented with tests for each case.
 
+- **Reading roles (decided, pre-deploy review):** roles are read by calling `roles(resource, account)` on each registry on the path, without an ERC-165 check: the deployed ENSv2 registries answer it with the same semantics as the pinned contracts-v2 source but advertise different interface ids. A registry that answers junk can only grant power over its own subtree, which its installer already controls. Known false positive (pre-existing, accepted): a registry's root-role holder with `ROLE_SET_RESOLVER` but not `ROLE_REGISTRAR` passes for an unregistered label under it, which ENSv2 itself would not let them redirect. No hijack follows for deployed WrapperRegistries (such children resolve through the v1 resolver); it matters only for an unusual UserRegistry setup.
+
 ### 7.5 Properties
 - No owner, no upgrade, no signer, no `ecrecover`.
 - `supportsInterface`: `IExtendedResolver`, ERC-165, ERC-7996. `supportsFeature` returns false for every feature (no `RESOLVE_MULTICALL`), so UniversalResolverV2 calls single profiles directly and splits multicalls through the batch gateway.

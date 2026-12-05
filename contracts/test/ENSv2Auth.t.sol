@@ -144,6 +144,29 @@ contract ENSv2AuthTest is ENSv2Fixture {
         assertFalse(_can("example.eth", alice));
     }
 
+    /// A registry answering roles() with fewer than 32 bytes grants nothing.
+    function test_shortRolesReturnGrantsNothing() public {
+        vm.mockCall(address(ethRegistry), abi.encodeWithSelector(IEnhancedAccessControl.roles.selector), hex"01");
+        assertFalse(_can("example.eth", alice));
+    }
+
+    /// A huge roles() answer is not copied (only 32 bytes are read) and still decodes its first word.
+    function test_hugeRolesReturnReadsFirstWord() public {
+        bytes memory big = new bytes(200_000);
+        bytes32 none;
+        assembly { mstore(add(big, 0x20), none) }
+        vm.mockCall(address(ethRegistry), abi.encodeWithSelector(IEnhancedAccessControl.roles.selector), big);
+        assertFalse(_can("example.eth", alice));
+    }
+
+    /// A reverting roles() on an intermediate registry doesn't block authority from a deeper registry.
+    function test_revertingIntermediateRegistryDoesNotBlockDeeper() public {
+        registerSub(aliceReg, "pay", bob, SET_RESOLVER);
+        vm.mockCallRevert(address(ethRegistry), abi.encodeWithSelector(IEnhancedAccessControl.roles.selector), "");
+        assertTrue(_can("pay.example.eth", bob));
+        assertFalse(_can("pay.example.eth", carol));
+    }
+
     function _hideInterfaces(address reg) internal {
         vm.mockCall(
             reg,

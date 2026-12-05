@@ -58,6 +58,7 @@ const registryAbi = parseAbi([
   'function getTokenId(uint256) view returns (uint256)',
   'function setResolver(uint256 anyId, address resolver)',
   'function getResolver(string label) view returns (address)',
+  'function safeTransferFrom(address from, address to, uint256 id, uint256 amount, bytes data)',
 ]);
 const gatewayAbi = parseAbi(['function proveRequest(bytes context, (bytes ops) req) returns (bytes)']);
 const verifierAbi = parseAbi(['function getLatestContext() view returns (bytes)']);
@@ -282,5 +283,48 @@ run('mainnet fork + Arbitrum One (real proofs)', () => {
       account: OWNER,
     });
     expect(await text(NAME, 'url')).toBe('https://holder.example');
+  }, 300_000);
+
+  // Runs last: transfers the real name on the fork.
+  test('after the ENSv2 name is sold, the old owner\'s config and ENSv2 overrides stop applying', async () => {
+    const desc = { kind: 1, coinType: 0n, key: 'description' };
+    await send({
+      address: resolver,
+      abi: abis.resolver,
+      functionName: 'setOverrides',
+      args: [dnsEncode(NAME), [{ record: desc, value: stringToHex('owner-override') }], (await now()) + 3600n],
+      account: OWNER,
+    });
+    expect(await text(NAME, 'description')).toBe('owner-override');
+
+    const buyer = '0x000000000000000000000000000000000000bEEF' as Address;
+    const tokenId = await client.readContract({
+      address: ETH_REGISTRY,
+      abi: registryAbi,
+      functionName: 'getTokenId',
+      args: [BigInt(labelhash('moistbandz'))],
+    });
+    await send({
+      address: ETH_REGISTRY,
+      abi: registryAbi,
+      functionName: 'safeTransferFrom',
+      args: [OWNER, buyer, tokenId, 1n, '0x'],
+      account: OWNER,
+    });
+
+    const [, , , covers] = (await client.readContract({
+      address: resolver,
+      abi: abis.resolver,
+      functionName: 'findConfig',
+      args: [dnsEncode(NAME)],
+    })) as [Hex, bigint, unknown, boolean];
+    expect(covers).toBe(false);
+    const [, active] = (await client.readContract({
+      address: resolver,
+      abi: abis.resolver,
+      functionName: 'activeOverride',
+      args: [dnsEncode(NAME), desc],
+    })) as [unknown, boolean];
+    expect(active).toBe(false);
   }, 300_000);
 });

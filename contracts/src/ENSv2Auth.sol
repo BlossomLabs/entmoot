@@ -47,15 +47,19 @@ library ENSv2Auth {
         return false;
     }
 
-    /// @dev `IEnhancedAccessControl.roles(resource, account)`, or 0 if `reg` doesn't answer it.
-    ///      Not gated on ERC-165: the deployed ENSv2 registries answer `roles` but advertise different
-    ///      interface ids than our pinned contracts-v2 source. Trusting the answer is no weaker than
-    ///      trusting an advertised id: every registry here is on the name's ENSv2 path, set by someone
-    ///      who already controls the names under it.
+    /// @dev `IEnhancedAccessControl.roles(resource, account)`, or 0 if `reg` doesn't answer with >= 32 bytes.
+    ///      Deliberately NOT gated on ERC-165: the deployed ENSv2 registries answer `roles` with the same
+    ///      semantics as our pinned contracts-v2 source but advertise different interface ids (functions
+    ///      were added). Trusting the answer is no weaker than trusting an advertised id: every registry
+    ///      queried here is on the name's ENSv2 path below the TLD, installed by whoever already controls
+    ///      the names under it, and is only asked about names in its own subtree. A registry that answers
+    ///      junk can only grant power over its own subtree. Only 32 bytes of return data are copied.
     function _roles(address reg, uint256 resource, address account) private view returns (uint256 r) {
-        (bool ok, bytes memory ret) =
-            reg.staticcall(abi.encodeCall(IEnhancedAccessControl.roles, (resource, account)));
-        if (ok && ret.length >= 32) r = abi.decode(ret, (uint256));
+        bytes memory data = abi.encodeCall(IEnhancedAccessControl.roles, (resource, account));
+        assembly ("memory-safe") {
+            let ok := staticcall(gas(), reg, add(data, 0x20), mload(data), 0, 0x20)
+            if and(ok, iszero(lt(returndatasize(), 0x20))) { r := mload(0) }
+        }
     }
 
     function _labelOffset(bytes memory name, uint256 index) private pure returns (uint256 offset) {
