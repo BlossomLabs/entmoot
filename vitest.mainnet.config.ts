@@ -6,7 +6,7 @@ if (existsSync('.env')) process.loadEnvFile('.env');
 
 export default defineConfig({
   test: {
-    include: ['test/mainnet/**/*.test.ts'],
+    include: ['test/mainnet/**/*.test.ts', 'test/mirror/*.mainnet.test.ts'],
     testTimeout: 300_000,
     hookTimeout: 600_000,
     fileParallelism: false,
