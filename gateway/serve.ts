@@ -1,6 +1,7 @@
 // Runs the stock Unruggable gateway for one of our four rollups, with the same parameters as the
 // ownerless verifiers deployed from contracts/script/chains.json. Equivalent to unruggable-gateways'
-// `bun run serve <chain> <port>` (OP: no --gameTypes, i.e. all game types; min age = verifier's).
+// `bun run serve <chain> <port>` (OP: no --gameTypes, i.e. empty = the respected game type, or a game type
+// that was respected when the game was created, per OPFaultGameFinder; min age = verifier's).
 //
 //   bun gateway/serve.ts <op|arb|op-sepolia|arb-sepolia> [port]
 //
@@ -55,7 +56,7 @@ if (entry.kind === 'op-fault') {
   const config = (target.l1 === 'mainnet' ? OPFaultRollup.mainnetConfig : OPFaultRollup.sepoliaConfig);
   if (config.chain2 !== l2Chain) throw new Error('OP config chain mismatch');
   const r = new OPFaultRollup(providers, config, entry.minAge); // minAgeSec, matches the verifier
-  r.gameTypes = []; // all game types, matches allowedGameTypes = []
+  r.gameTypes = []; // empty = respected (or respected-when-created) game type; matches allowedGameTypes = []
   r.allowedProposers = []; // matches allowedProposers = []
   rollup = r;
 } else if (entry.kind === 'arb-bold') {

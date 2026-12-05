@@ -87,6 +87,8 @@ Components:
 - `chainKey` indexes a fixed table set in the constructor: `{l2ChainId, defaultVerifier}`. No setter.
 - **Verifier escape hatch (decided):** config may name an alternative `verifier` address for that name; zero ⇒ the chain's default. This exists so owners can recover in one tx if a rollup upgrade breaks the default verifier (precedent: Unruggable incident 2025-10-09, Base `AnchorStateRegistry` upgrade). It only affects names under that config. The resolver checks the alternative reports the same L2 chain where possible; the app flags any non-default verifier prominently on the name page.
 - Stored per namehash of `name`. Descendants with another resolver closer to them never reach us (ENSv2 lookup).
+- **Setter re-check (decided, final review):** each config stores its setter; it is *effective* only while that setter still passes the 7.4 check for the config's name. Lookups skip non-effective configs as if absent (keep walking toward the root), so a config dies with its setter's rights (name sold/expired, operator revoked). `setConfig` drops per-name gateway URLs when the chain or the setter changes.
+- Constructor rejects a chain table with a zero chainId, zero verifier, or duplicate chainId.
 - Authorization: caller holds `ROLE_SET_RESOLVER` on that name's ENSv2 entry (on the name's resource or the registry's `ROOT_RESOURCE`). For an L2-only subname with no registry entry, authority comes from the nearest registered ancestor (see 7.4).
 - Optional per-name gateway URL list (`setGatewayURLs(name, string[])`, same auth). Empty ⇒ verifier's URLs. Only affects that name's liveness.
 - Events for every change.
@@ -104,12 +106,13 @@ Components:
 - `setOverrides(bytes name, OverrideWrite[] writes, uint64 expiresAt)` where a write is `{recordKey, value}` with `recordKey` covering addr(coinType), text(key), contenthash, ABI(contentType). `clearOverrides(bytes name, recordKey[] keys)`.
 - `expiresAt` ≤ `block.timestamp + MAX_OVERRIDE` (constant; proposal 7 days). Default chosen by the app: 24h, comfortably longer than the v1 L2→L1 lag (≈1h min-age plus proof/gateway latency).
 - Override value wins over L2 until expiry; after expiry the L2 value applies. The app always submits the same change on L2 too, so they converge.
-- **Precedence (decided):** each record override carries its origin (ENSv2 path or holder path). An ENSv2-path override can't be overwritten or cleared through the holder path while unexpired; ENSv2-path callers can overwrite/clear either kind. Within the same origin, last write wins. Events record `msg.sender` and origin, so the app shows who set it.
+- **Activity (decided, final review):** an override applies only while unexpired, while the config node that covered the name at write time (same version) still covers it, and while no config on the path from the name up to that node was set or cleared since the write (so overrides are never revived). An ENSv2-path override additionally requires that its setter still passes 7.4 for the name. `activeOverride(name, record)` exposes the same rule.
+- **Precedence (decided):** each record override carries its origin (ENSv2 path or holder path). An ENSv2-path override can't be overwritten or cleared through the holder path while active; ENSv2-path callers can overwrite/clear either kind. Within the same origin, last write wins. Events record `msg.sender` and origin, so the app shows who set it.
 - **Renewal (decided):** overrides can be renewed any number of times (each renewal is a visible L1 tx bounded by `MAX_OVERRIDE`). This is what makes a parent rescue of a compromised L2-only subname work: the parent can't fix the subname's L2 records, so it keeps the override alive. The app shows long-lived overrides as such.
 - When the caller can't write the node on L2 (e.g. parent overriding a holder's subname), the app says so instead of queueing an L2 edit.
 - Authorization: any of
   - **ENSv2 path** — caller "could already redirect this name" (7.4).
-  - **L2 holder path** — `setOverridesAsHolder(..., bytes context, bytes proof)`: the resolver calls `verifier.getStorageValues(context, req, proof)` for a request that reads `ownerOf(node)` in the configured `l2Registry` (and its `baseNode` check), and requires it equals `msg.sender`. The app obtains `context`/`proof` by calling the gateway's `proveRequest` directly. Freshness bounded by the verifier window. Known gap: for up to the L2→L1 lag after a subname is transferred on L2, the previous holder can still prove ownership. Documented, not designed around.
+  - **L2 holder path** — `setOverridesAsHolder(name, writes, expiresAt, bytes proof)` (no caller-supplied context): the resolver calls `verifier.getStorageValues(verifier.getLatestContext(), req, proof)` for a request that reads `ownerOf(node)` in the configured `l2Registry` (and its `baseNode` check), and requires it equals `msg.sender`. The app gets the request from `holderRequest(name)` and the proof by calling the gateway's `proveRequest` with the verifier's latest context. Freshness bounded by the verifier window. Known gap: for up to the L2→L1 lag after a subname is transferred on L2, the previous holder can still prove ownership. Documented, not designed around.
 - No signatures: all auth is `msg.sender`, so smart accounts / post-quantum accounts work unchanged.
 
 ### 7.4 "Could already redirect" and emancipation
@@ -122,7 +125,7 @@ The exact role set and walk must be verified against ENSv2's `PermissionedRegist
 
 ### 7.5 Properties
 - No owner, no upgrade, no signer, no `ecrecover`.
-- `supportsInterface`: `IExtendedResolver`, ERC-165.
+- `supportsInterface`: `IExtendedResolver`, ERC-165, ERC-7996. `supportsFeature` returns false for every feature (no `RESOLVE_MULTICALL`), so UniversalResolverV2 calls single profiles directly and splits multicalls through the batch gateway.
 
 ## 8. Verifiers and chains
 

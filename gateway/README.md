@@ -11,7 +11,7 @@ with parameters read from `contracts/script/chains.json`, so they always match t
 
 | target        | rollup                            | min age (matches verifier) | other flags |
 |---------------|-----------------------------------|----------------------------|-------------|
-| `op`          | OP Mainnet, `OPFaultRollup`       | 3600 s                     | no `--gameTypes` (all), no proposer filter |
+| `op`          | OP Mainnet, `OPFaultRollup`       | 3600 s                     | no `--gameTypes` (empty: the respected game type, or one that was respected when the game was created, per `OPFaultGameFinder`), no proposer filter |
 | `op-sepolia`  | OP Sepolia, `OPFaultRollup`       | 600 s                      | same |
 | `arb`         | Arbitrum One, `BoLDRollup`        | 300 L1 blocks              | |
 | `arb-sepolia` | Arbitrum Sepolia, `BoLDRollup`    | 50 L1 blocks               | |
