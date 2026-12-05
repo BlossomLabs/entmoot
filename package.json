@@ -4,7 +4,11 @@
   "type": "module",
   "scripts": {
     "test:contracts": "cd contracts && forge test",
-    "test:e2e": "forge build --root contracts && vitest run test/e2e"
+    "test:e2e": "forge build --root contracts && vitest run test/e2e",
+    "gateway:op": "bun gateway/serve.ts op",
+    "gateway:arb": "bun gateway/serve.ts arb",
+    "gateway:op-sepolia": "bun gateway/serve.ts op-sepolia",
+    "gateway:arb-sepolia": "bun gateway/serve.ts arb-sepolia"
   },
   "devDependencies": {
     "@namestone/ezccip": "^0.1.2",

@@ -1,0 +1,52 @@
+{
+  "sepolia": {
+    "rootRegistry": "0x11b5bfbe9078d826b1edbdd1cfc12f5828d9f50c",
+    "l2": [
+      {
+        "name": "op-sepolia",
+        "gatewayEnv": "GATEWAY_URL_OP_SEPOLIA",
+        "chainKey": 0,
+        "chainId": 11155420,
+        "kind": "op-fault",
+        "rollupAddress": "0xa1Cec548926eb5d69aa3B7B57d371EdBdD03e64b",
+        "minAge": 600,
+        "window": 21600
+      },
+      {
+        "name": "arb-sepolia",
+        "gatewayEnv": "GATEWAY_URL_ARB_SEPOLIA",
+        "chainKey": 1,
+        "chainId": 421614,
+        "kind": "arb-bold",
+        "rollupAddress": "0x042B2E6C5E99d4c521bd49beeD5E99651D9B0Cf4",
+        "minAge": 50,
+        "window": 1800
+      }
+    ]
+  },
+  "mainnet": {
+    "rootRegistry": "0x0000000000000000000000000000000000000000",
+    "l2": [
+      {
+        "name": "op",
+        "gatewayEnv": "GATEWAY_URL_OP",
+        "chainKey": 0,
+        "chainId": 10,
+        "kind": "op-fault",
+        "rollupAddress": "0x23B2C62946350F4246f9f9D027e071f0264FD113",
+        "minAge": 3600,
+        "window": 21600
+      },
+      {
+        "name": "arb",
+        "gatewayEnv": "GATEWAY_URL_ARB",
+        "chainKey": 1,
+        "chainId": 42161,
+        "kind": "arb-bold",
+        "rollupAddress": "0x4DCeB440657f21083db8aDd07665f8ddBe1DCfc0",
+        "minAge": 300,
+        "window": 1800
+      }
+    ]
+  }
+}

@@ -9,5 +9,10 @@ optimizer_runs = 200
 ignored_warnings_from = ["lib/"]
 skip = ["HCAProxyInitCode.yul", "HCAProxyNoInitCode.yul"]
 
+fs_permissions = [
+  { access = "read", path = "./script" },
+  { access = "read-write", path = "./deployments" },
+]
+
 [lint]
 lint_on_build = false
