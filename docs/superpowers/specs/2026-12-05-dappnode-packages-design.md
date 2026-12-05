@@ -150,16 +150,20 @@ One TypeScript program (`mirror/`), two modes:
 
 ## 10. Cost (2026-12-05: L1 0.30 gwei, Arbitrum 0.02 gwei, ETH $1,337)
 
-Estimates from storage, to be replaced by measured numbers from tests.
+Measured on an Arbitrum One fork import (`mirror/out/report.json`, Task 7): 272 packages, 3,111 versions, 283 transactions, 510,032,299 gas in total. Costs use 0.02 gwei and ETH $1,337. They cover L2 execution gas only; the L1 data fee Arbitrum adds to each transaction (calldata posting) is not included and varies with L1 gas.
 
 | Item | Gas | Cost |
 |---|---|---|
-| Arbitrum: implementations, 2 registries | ~5.6M | ~$0.15 |
-| Arbitrum: 273 packages | ~70M | ~$1.90 |
-| Arbitrum: 3,115 versions | ~470M | ~$12.50 |
-| Ethereum: resolver | ~4M | ~$1.60 |
-| Ethereum: subregistry + `dappnode` | ~1M | ~$0.40 |
-| Each new version (Arbitrum) | ~150k | ~$0.004 |
+| Arbitrum: implementations, 2 registries | ~5.6M (estimate, not measured) | ~$0.15 |
+| Arbitrum: whole import (272 packages, 3,111 versions, 283 txs) | 510M | ~$13.64 |
+| Arbitrum: create tx (new package with a first batch of up to 64 versions), average | 1.76M | ~$0.047 |
+| Arbitrum: append tx (`newVersions` batch), average | 4.59M (~123k per appended version) | ~$0.12 |
+| Arbitrum: `setTag` tx | 62k | ~$0.002 |
+| Arbitrum: each version, whole-import average | ~164k | ~$0.0044 |
+| Ethereum: resolver | ~4M (estimate) | ~$1.60 |
+| Ethereum: subregistry + `dappnode` | ~1M (estimate) | ~$0.40 |
+
+A single new version published later costs about the same as an import version (~125-165k gas, ~$0.004).
 
 ## 11. Repository layout
 
@@ -175,7 +179,7 @@ In this repo:
 - **End-to-end** on the existing self-rollup harness (`test/e2e/setup.ts`): publish on "L2", resolve `v…`, tag and bare package names through UniversalResolverV2 with real proofs.
 - **Launch order makes the real L1 path testable before anything on Ethereum:** deploy and import on Arbitrum One first; after ~3 h, a mainnet fork test deploys the package resolver on the fork and resolves real packages (including one of the 14 collisions, in both namespaces) with real Arbitrum One proofs through UniversalResolverV2. Only then deploy the resolver on mainnet and wire ENS.
 - **Text records:** set/clear by admin only, non-admin rejected, resolved through UniversalResolverV2 including an ENSIP-26 key with brackets (`agent-endpoint[mcp]`).
-- **Gas:** measured per package and per version, replacing §10.
+- **Gas:** measured per package and per version on the fork import, replacing the §10 estimates (Ethereum deployment gas is still estimated).
 
 ## 13. Verifying from a computer (context, not built here)
 

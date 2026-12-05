@@ -1,0 +1,157 @@
+// Handover of the DAppNode package contracts from Blossom to DAppNode. Never broadcasts: it only reads
+// the chain and writes a Safe Transaction Builder batch (Arbitrum One) for the current admin to sign.
+//
+//   bun --env-file=.env mirror/handover.ts --dnp 0x.. --public 0x.. --from 0x<current admin> \
+//        --admin 0x<new admin> --publisher 0x<new publisher> [--out handover.json]
+//   bun --env-file=.env mirror/handover.ts --check --dnp 0x.. --public 0x.. --admin 0x.. --publisher 0x..
+//
+// Roles (new holders): registry DEFAULT_ADMIN/SET_STATUS/SET_LIST -> admin, ADD_PACKAGE -> publisher;
+// repo DEFAULT_ADMIN -> admin, CREATE_VERSION -> publisher. Per contract the batch first grants, then
+// removes every other member (the sender renounces, the rest are revoked), DEFAULT_ADMIN last.
+// `--check` prints every role member that is neither the new admin nor the new publisher.
+import { writeFileSync } from 'node:fs';
+import { type Address, type Client, type Hex, encodeFunctionData, getAddress, keccak256, parseAbi, stringToBytes } from 'viem';
+import { readContract as read } from 'viem/actions';
+import { REGISTRY_ABI } from './arb.ts';
+
+const ACL_ABI = parseAbi([
+  'function getRoleMemberCount(bytes32 role) view returns (uint256)',
+  'function getRoleMember(bytes32 role, uint256 index) view returns (address)',
+  'function grantRole(bytes32 role, address account)',
+  'function revokeRole(bytes32 role, address account)',
+  'function renounceRole(bytes32 role, address callerConfirmation)',
+]);
+const readContract = (c: Client, p: any): Promise<any> => read(c as any, p);
+const DEFAULT_ADMIN_ROLE: Hex = `0x${'00'.repeat(32)}`;
+const role = (n: string): Hex => keccak256(stringToBytes(n));
+
+type Holder = 'admin' | 'publisher';
+export type RoleSpec = { name: string; id: Hex; to: Holder };
+export const REGISTRY_ROLES: RoleSpec[] = [
+  { name: 'SET_STATUS_ROLE', id: role('SET_STATUS_ROLE'), to: 'admin' },
+  { name: 'SET_LIST_ROLE', id: role('SET_LIST_ROLE'), to: 'admin' },
+  { name: 'ADD_PACKAGE_ROLE', id: role('ADD_PACKAGE_ROLE'), to: 'publisher' },
+  { name: 'DEFAULT_ADMIN_ROLE', id: DEFAULT_ADMIN_ROLE, to: 'admin' }, // last
+];
+export const REPO_ROLES: RoleSpec[] = [
+  { name: 'CREATE_VERSION_ROLE', id: role('CREATE_VERSION_ROLE'), to: 'publisher' },
+  { name: 'DEFAULT_ADMIN_ROLE', id: DEFAULT_ADMIN_ROLE, to: 'admin' }, // last
+];
+
+export type Registries = { dnp: Address; public: Address };
+export type NewHolders = { admin: Address; publisher: Address };
+export type SafeTx = { to: Address; value: '0'; data: Hex };
+export type Member = { contract: Address; kind: 'registry' | 'repo'; role: string; member: Address };
+
+async function inChunks<T, R>(items: T[], fn: (t: T) => Promise<R>, size = 50): Promise<R[]> {
+  const out: R[] = [];
+  for (let i = 0; i < items.length; i += size) out.push(...(await Promise.all(items.slice(i, i + size).map(fn))));
+  return out;
+}
+
+async function repoAddresses(client: Client, registry: Address): Promise<Address[]> {
+  const count = Number(await readContract(client, { address: registry, abi: REGISTRY_ABI, functionName: 'getPackageCount' }));
+  const idxs = Array.from({ length: count }, (_, i) => BigInt(i + 1));
+  const pkgs = await inChunks(idxs, (i) => readContract(client, { address: registry, abi: REGISTRY_ABI, functionName: 'packages', args: [i] }));
+  return pkgs.map((p) => p[1]);
+}
+
+async function members(client: Client, contract: Address, id: Hex): Promise<Address[]> {
+  const n = Number(await readContract(client, { address: contract, abi: ACL_ABI, functionName: 'getRoleMemberCount', args: [id] }));
+  return Promise.all(
+    Array.from({ length: n }, (_, i) =>
+      readContract(client, { address: contract, abi: ACL_ABI, functionName: 'getRoleMember', args: [id, BigInt(i)] }),
+    ),
+  );
+}
+
+/** Every contract the handover covers: both registries, then every repo. */
+async function targets(client: Client, registries: Registries) {
+  const out: { address: Address; kind: 'registry' | 'repo'; roles: RoleSpec[] }[] = [];
+  for (const r of [registries.dnp, registries.public]) out.push({ address: r, kind: 'registry', roles: REGISTRY_ROLES });
+  for (const r of [registries.dnp, registries.public]) {
+    for (const repo of await repoAddresses(client, r)) out.push({ address: repo, kind: 'repo', roles: REPO_ROLES });
+  }
+  return out;
+}
+
+export async function buildHandover(client: Client, registries: Registries, from: Address, to: NewHolders): Promise<SafeTx[]> {
+  const txs: SafeTx[] = [];
+  const add = (address: Address, functionName: 'grantRole' | 'revokeRole' | 'renounceRole', args: readonly [Hex, Address]) =>
+    txs.push({ to: address, value: '0', data: encodeFunctionData({ abi: ACL_ABI, functionName, args } as any) });
+  for (const t of await targets(client, registries)) {
+    const current = await Promise.all(t.roles.map((r) => members(client, t.address, r.id)));
+    t.roles.forEach((r, i) => {
+      const holder = getAddress(to[r.to]);
+      if (!current[i].some((m) => getAddress(m) === holder)) add(t.address, 'grantRole', [r.id, holder]);
+    });
+    t.roles.forEach((r, i) => {
+      const holder = getAddress(to[r.to]);
+      for (const m of current[i]) {
+        if (getAddress(m) === holder) continue;
+        if (getAddress(m) === getAddress(from)) add(t.address, 'renounceRole', [r.id, m]);
+        else add(t.address, 'revokeRole', [r.id, m]);
+      }
+    });
+  }
+  return txs;
+}
+
+/** Safe Transaction Builder import format (chainId is a string there). */
+export function safeBatch(txs: SafeTx[], name = 'DAppNode packages handover') {
+  return {
+    version: '1.0',
+    chainId: '42161',
+    createdAt: Date.now(),
+    meta: { name, description: 'Grants roles to DAppNode and removes Blossom Labs from every package registry and repo.' },
+    transactions: txs,
+  };
+}
+
+/** Role members that are neither the new admin nor the new publisher (empty = handover complete). */
+export async function remainingMembers(client: Client, registries: Registries, to: NewHolders): Promise<Member[]> {
+  const allowed = new Set([getAddress(to.admin), getAddress(to.publisher)]);
+  const out: Member[] = [];
+  for (const t of await targets(client, registries)) {
+    const all = await Promise.all(t.roles.map((r) => members(client, t.address, r.id)));
+    t.roles.forEach((r, i) => {
+      for (const m of all[i]) if (!allowed.has(getAddress(m))) out.push({ contract: t.address, kind: t.kind, role: r.name, member: getAddress(m) });
+    });
+  }
+  return out;
+}
+
+async function main() {
+  const { createPublicClient, http } = await import('viem');
+  const { arbitrum } = await import('viem/chains');
+  const args = process.argv.slice(2);
+  const opt = (f: string) => {
+    const i = args.indexOf(f);
+    return i >= 0 ? args[i + 1] : undefined;
+  };
+  const req = (f: string) => {
+    const v = opt(f);
+    if (!v) throw new Error(`missing ${f}`);
+    return getAddress(v);
+  };
+  const rpc = process.env.RPC_URL_ARB;
+  if (!rpc) throw new Error('RPC_URL_ARB is not set');
+  const client: Client = createPublicClient({ chain: arbitrum, transport: http(rpc) }) as any;
+  const registries = { dnp: req('--dnp'), public: req('--public') };
+  const to = { admin: req('--admin'), publisher: req('--publisher') };
+  if (args.includes('--check')) {
+    const left = await remainingMembers(client, registries, to);
+    for (const m of left) console.log(`${m.kind} ${m.contract} ${m.role} ${m.member}`);
+    console.log(left.length === 0 ? 'ok: only the new admin/publisher hold roles' : `${left.length} role member(s) remain`);
+    process.exit(left.length === 0 ? 0 : 1);
+  }
+  const txs = await buildHandover(client, registries, req('--from'), to);
+  const file = opt('--out') ?? 'handover.safe.json';
+  writeFileSync(file, JSON.stringify(safeBatch(txs), null, 2) + '\n');
+  console.log(`wrote ${txs.length} transactions to ${file}`);
+}
+
+if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop()!)) main().catch((e) => {
+  console.error(String(e?.message ?? e).replace(/dkey=[^&\s"']+/g, 'dkey=***'));
+  process.exit(1);
+});
