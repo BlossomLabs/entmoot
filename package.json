@@ -1,7 +1,17 @@
 {
   "name": "unruggable-durin",
   "private": true,
+  "type": "module",
   "scripts": {
-    "test:contracts": "cd contracts && forge test"
+    "test:contracts": "cd contracts && forge test",
+    "test:e2e": "forge build --root contracts && vitest run test/e2e"
+  },
+  "devDependencies": {
+    "@namestone/ezccip": "^0.1.2",
+    "@unruggable/gateways": "1.3.5",
+    "ethers": "^6.17.0",
+    "prool": "^0.3.0",
+    "viem": "^2.58.10",
+    "vitest": "^5.1.2"
   }
 }
