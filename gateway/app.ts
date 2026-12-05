@@ -14,8 +14,16 @@ export function servedChains(env: Env): string[] {
     .map(([name]) => name);
 }
 
+/** Replaces every configured RPC URL (they carry provider keys) and any other URL in `msg`. */
+export function redact(msg: string, secrets: string[]): string {
+  let out = msg;
+  for (const s of secrets) if (s) out = out.split(s).join('<rpc>');
+  return out.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'\\]+/gi, '<url>');
+}
+
 export function createApp(env: Env, opts: { log?: boolean } = {}) {
   const served = servedChains(env);
+  const secrets = Object.values(TARGETS).flatMap((t) => [env(t.l1Env), env(t.l2Env)]).filter((x): x is string => !!x);
   const gateways = new Map<string, Promise<Gateway<any>>>();
   // raw protocol: responses are proofs, not signatures; ezccip still wants a key object
   const signingKey = Wallet.createRandom().signingKey;
@@ -73,9 +81,13 @@ export function createApp(env: Env, opts: { log?: boolean } = {}) {
       if (opts.log) console.log(name, sender, history.toString());
       return c.json({ data: out });
     } catch (err: any) {
-      const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
-      if (opts.log) console.error(name, sender, err?.message ?? err);
-      return c.json({ message: String(err?.message ?? 'error') }, status);
+      // ezccip marks request errors (e.g. unsupported call) with a 4xx status; their messages are ours
+      // and safe. Anything else (RPC/proof failures) may embed the RPC URL, so clients get no detail.
+      const clientError = typeof err?.status === 'number' && err.status >= 400 && err.status < 500;
+      if (opts.log) console.error(name, sender, redact(String(err?.message ?? err), secrets));
+      return clientError
+        ? c.json({ message: redact(String(err.message), secrets) }, err.status)
+        : c.json({ message: 'proof generation failed' }, 502);
     }
   });
 

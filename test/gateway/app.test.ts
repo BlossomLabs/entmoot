@@ -1,7 +1,15 @@
 // The gateway's HTTP layer, offline: routing, validation, CORS. Real proofs are covered by
 // test/mainnet (bun run test:mainnet).
+import { createServer } from 'node:http';
 import { describe, expect, test } from 'vitest';
-import { createApp, servedChains } from '../../gateway/app';
+import { AbiCoder, Interface } from 'ethers';
+import { createApp, redact, servedChains } from '../../gateway/app';
+
+// a real proveRequest(context, req) call, so the gateway reaches the RPC
+const proveRequestCall = new Interface(['function proveRequest(bytes,(bytes))']).encodeFunctionData('proveRequest', [
+  AbiCoder.defaultAbiCoder().encode(['uint256'], [100n]),
+  ['0x01'],
+]);
 
 const env = (vars: Record<string, string>) => (k: string) => vars[k];
 const both = env({ RPC_URL_MAINNET: 'http://127.0.0.1:1', RPC_URL_ARB: 'http://127.0.0.1:1' });
@@ -59,4 +67,38 @@ describe('gateway app', () => {
     expect(res.status).toBeGreaterThanOrEqual(500);
     expect((await res.json()).message).toBeTruthy();
   }, 60_000);
+
+  test('RPC URLs (which carry the provider key) never appear in error responses', async () => {
+    // a fake RPC that answers every call with an HTTP 400 JSON-RPC error, as dRPC does for missing state
+    const server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: 27, message: 'Unknown state' } }));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const { port } = server.address() as { port: number };
+    const secret = `http://127.0.0.1:${port}/ogrpc?network=ethereum&dkey=SECRET_KEY_123`;
+    try {
+      const app = createApp(env({ RPC_URL_MAINNET: secret, RPC_URL_ARB: secret }));
+      const res = await app.request('/arb', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sender: '0x0000000000000000000000000000000000000001', data: proveRequestCall }),
+      });
+      const text = await res.text();
+      expect(res.status).toBeGreaterThanOrEqual(500);
+      expect(text).not.toContain('SECRET_KEY_123');
+      expect(text).not.toContain('dkey');
+    } finally {
+      server.close();
+    }
+  }, 60_000);
+
+  test('redact removes configured RPC URLs and any URL', () => {
+    const k = 'https://lb.drpc.org/ogrpc?network=ethereum&dkey=K';
+    expect(redact(`fail ${k} then "https://other.example/x?y=1"`, [k])).toBe('fail <rpc> then "<url>"');
+  });
 });
