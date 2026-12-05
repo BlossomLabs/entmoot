@@ -1,6 +1,6 @@
-import { type Address, type PublicClient, parseAbi, parseAbiItem } from 'viem';
+import { type Address, BaseError, HttpRequestError, type PublicClient, parseAbi, parseAbiItem } from 'viem';
 import { contentURIToContenthash } from './contenthash';
-import type { ApmPackage, ApmVersion, Namespace } from './types';
+import type { ApmPackage, ApmVersion, Namespace, Skip } from './types';
 
 export const REGISTRIES: Record<Namespace, Address> = {
   dnp: '0x266BFdb2124A68beB6769dC887BD655f78778923',
@@ -17,16 +17,39 @@ const REPO_ABI = parseAbi([
 const semver = (v: readonly number[]) => `${v[0]}.${v[1]}.${v[2]}`;
 const decodeURI = (hex: `0x${string}`) => new TextDecoder().decode(Buffer.from(hex.slice(2), 'hex'));
 
-export async function readApm(client: PublicClient, opts: { only?: string[] } = {}): Promise<ApmPackage[]> {
+/** Never include viem's full message: it contains the RPC URL (with API key). */
+const safeMsg = (e: unknown) => (e instanceof BaseError ? e.shortMessage : e instanceof Error ? e.name : 'unknown error').replace(/https?:\/\/\S+/g, '<url>');
+
+/** Packages plus names that could not be read (reported as skips, never silently dropped). */
+export async function readApm(client: PublicClient, opts: { only?: string[] } = {}): Promise<{ packages: ApmPackage[]; skips: Skip[] }> {
+  try {
+    return await readApmInner(client, opts);
+  } catch (e) {
+    throw new Error(`readApm failed: ${safeMsg(e)}`);
+  }
+}
+
+async function readApmInner(client: PublicClient, opts: { only?: string[] }): Promise<{ packages: ApmPackage[]; skips: Skip[] }> {
   const out: ApmPackage[] = [];
+  const skips: Skip[] = [];
   for (const ns of ['dnp', 'public'] as const) {
     const logs = await client.getLogs({ address: REGISTRIES[ns], event: NEW_REPO, fromBlock: 0n, toBlock: 'latest' });
     const names = [...new Set(logs.map((l) => l.args.name!))].filter(
       (n) => !SKIP_NAMES.has(n) && (!opts.only || opts.only.includes(n)),
     );
     for (const name of names) {
-      const repo = await client.getEnsAddress({ name: `${name}.${ns}.dappnode.eth` });
-      if (!repo || /^0x0+$/.test(repo)) continue;
+      let repo: Address | null;
+      try {
+        repo = await client.getEnsAddress({ name: `${name}.${ns}.dappnode.eth` });
+      } catch (e) {
+        if (e instanceof BaseError && e.walk((x) => x instanceof HttpRequestError)) throw e; // transport failure, not a bad name
+        skips.push({ ns, name, reason: `ENS resolution failed: ${safeMsg(e)}` });
+        continue;
+      }
+      if (!repo || /^0x0+$/.test(repo)) {
+        skips.push({ ns, name, reason: 'ENS name resolves to no repo' });
+        continue;
+      }
       const count = Number(await client.readContract({ address: repo, abi: REPO_ABI, functionName: 'getVersionsCount' }));
       const ids = Array.from({ length: count }, (_, i) => i + 1);
       const res = await client.multicall({
@@ -44,5 +67,5 @@ export async function readApm(client: PublicClient, opts: { only?: string[] } = 
       out.push({ namespace: ns, name, repo, versions, latest });
     }
   }
-  return out;
+  return { packages: out, skips };
 }

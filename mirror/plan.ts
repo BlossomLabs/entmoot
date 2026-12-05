@@ -2,10 +2,11 @@ import type { Action, ApmPackage, ArbState, Skip, VersionInput } from './types';
 
 const NAME_RE = /^[a-z0-9-]{1,63}$/;
 
-export function planSync(apm: ApmPackage[], arb: ArbState, chunk: number): { actions: Action[]; skips: Skip[] } {
+/** `extraSkips` (e.g. from readApm) are passed through to the returned skips. */
+export function planSync(apm: ApmPackage[], arb: ArbState, chunk: number, extraSkips: Skip[] = []): { actions: Action[]; skips: Skip[] } {
   if (!Number.isInteger(chunk) || chunk < 1) throw new Error('chunk must be a positive integer');
   const actions: Action[] = [];
-  const skips: Skip[] = [];
+  const skips: Skip[] = [...extraSkips];
   for (const p of apm) {
     const ns = p.namespace;
     const name = p.name;
@@ -33,12 +34,14 @@ export function planSync(apm: ApmPackage[], arb: ArbState, chunk: number): { act
         continue;
       }
       const first = todo.splice(0, chunk);
-      actions.push({ kind: 'create', ns, name, versions: first, latest: latest ?? first[first.length - 1].version });
+      // PackageRepo.initialize requires latest to be in the create batch; otherwise '' + a trailing tag
+      const inBatch = latest !== undefined && first.some((v) => v.version === latest);
+      actions.push({ kind: 'create', ns, name, versions: first, latest: inBatch ? latest! : '' });
     }
     for (let i = 0; i < todo.length; i += chunk) {
       actions.push({ kind: 'append', ns, name, versions: todo.slice(i, i + chunk) });
     }
-    let current = existing?.latest;
+    let current = existing?.latest ?? '';
     for (const a of actions) if (a.kind === 'create' && a.ns === ns && a.name === name) current = a.latest;
     if (latest && latest !== current) actions.push({ kind: 'tag', ns, name, latest });
   }

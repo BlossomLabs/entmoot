@@ -17,10 +17,11 @@ describe('planSync', () => {
   test('new package with 150 versions chunk 64', () => {
     const { actions, skips } = planSync([mk('big', 150)], new Map(), 64);
     expect(skips).toEqual([]);
-    expect(actions.map((a) => [a.kind, 'versions' in a ? a.versions.length : 0])).toEqual([['create', 64], ['append', 64], ['append', 22]]);
+    expect(actions.map((a) => [a.kind, 'versions' in a ? a.versions.length : 0])).toEqual([['create', 64], ['append', 64], ['append', 22], ['tag', 0]]);
     const all = actions.flatMap((a) => ('versions' in a ? a.versions.map((v) => v.version) : []));
     expect(all).toEqual(Array.from({ length: 150 }, (_, i) => `1.0.${i}`));
-    expect(actions[0]).toMatchObject({ kind: 'create', ns: 'dnp', name: 'big', latest: '1.0.149' });
+    expect(actions[0]).toMatchObject({ kind: 'create', ns: 'dnp', name: 'big', latest: '' });
+    expect(actions[3]).toEqual({ kind: 'tag', ns: 'dnp', name: 'big', latest: '1.0.149' });
   });
   test('existing package missing 2 versions', () => {
     const arb: ArbState = new Map([['dnp/p', { versions: new Set(['1.0.0', '1.0.1']), latest: '1.0.1' }]]);
@@ -48,6 +49,15 @@ describe('planSync', () => {
     expect(skips).toMatchObject([{ name: 'p', version: '1.0.1' }]);
     expect((actions[0] as any).versions.map((v: any) => v.version)).toEqual(['1.0.0', '1.0.2']);
   });
+  test('create keeps latest when it is in the batch', () => {
+    const { actions } = planSync([mk('s', 3)], new Map(), 64);
+    expect(actions).toMatchObject([{ kind: 'create', latest: '1.0.2' }]);
+    expect(actions).toHaveLength(1);
+  });
+  test('extra skips pass through', () => {
+    const extra = [{ ns: 'dnp' as const, name: 'x', reason: 'r' }];
+    expect(planSync([], new Map(), 64, extra).skips).toEqual(extra);
+  });
   test('idempotent', () => {
     const apm = [mk('big', 150), mk('b', 3, { namespace: 'public' })];
     const { actions } = planSync(apm, new Map(), 64);
@@ -55,6 +65,8 @@ describe('planSync', () => {
     for (const a of actions) {
       const k = `${a.ns}/${a.name}`;
       const s = state.get(k) ?? { versions: new Set<string>(), latest: '' };
+      if (a.kind === 'create' && a.latest && !a.versions.some((v) => v.version === a.latest)) throw new Error('create latest not in batch');
+      if (a.kind === 'tag' && !s.versions.has(a.latest)) throw new Error('tag unknown version');
       if ('versions' in a) a.versions.forEach((v) => s.versions.add(v.version));
       if ('latest' in a) s.latest = a.latest;
       state.set(k, s);
