@@ -15,6 +15,7 @@ library PackageNames {
     uint256 internal constant MAX_CONTENTHASH_LENGTH = 128;
 
     /// @dev Validates `[0-9a-z.-]{1,60}` starting with a digit; returns "v" + version with '.' -> '-'.
+    ///      Rejects versions whose label has "--" at index 2-3 (ENSIP-15), e.g. "1.-a" -> "v1--a".
     function versionLabel(string memory version) internal pure returns (string memory) {
         bytes memory b = bytes(version);
         uint256 len = b.length;
@@ -31,20 +32,24 @@ library PackageNames {
                 revert InvalidVersion(version);
             }
         }
+        if (_hyphensAt2And3(out)) revert InvalidVersion(version);
         return string(out);
     }
 
-    /// @dev `[a-z0-9-]{1,32}`, must not be "v" followed by a digit (reserved for version labels).
+    /// @dev `[a-z0-9-]{1,32}`, must not be "v" followed by a digit (reserved for version labels), no
+    ///      "--" at index 2-3 (ENSIP-15).
     function checkTag(string memory tag) internal pure {
         bytes memory b = bytes(tag);
-        if (b.length == 0 || b.length > MAX_TAG_LENGTH || !_allSlug(b)) revert InvalidTag(tag);
+        if (b.length == 0 || b.length > MAX_TAG_LENGTH || !_allSlug(b) || _hyphensAt2And3(b)) revert InvalidTag(tag);
         if (b.length > 1 && b[0] == "v" && _isDigit(b[1])) revert InvalidTag(tag);
     }
 
-    /// @dev `[a-z0-9-]{1,63}`.
+    /// @dev `[a-z0-9-]{1,63}`, no "--" at index 2-3 (ENSIP-15).
     function checkPackageName(string memory name) internal pure {
         bytes memory b = bytes(name);
-        if (b.length == 0 || b.length > MAX_NAME_LENGTH || !_allSlug(b)) revert InvalidPackageName(name);
+        if (b.length == 0 || b.length > MAX_NAME_LENGTH || !_allSlug(b) || _hyphensAt2And3(b)) {
+            revert InvalidPackageName(name);
+        }
     }
 
     /// @dev Raw ENSIP-7 bytes: 0xe301 (IPFS) or 0xe401 (Swarm) prefix, length 6-128.
@@ -63,6 +68,11 @@ library PackageNames {
             if (!(_isDigit(c) || _isLower(c) || c == "-")) return false;
         }
         return true;
+    }
+
+    /// @dev ENSIP-15 rejects labels with '-' at both index 2 and 3 (e.g. "xn--").
+    function _hyphensAt2And3(bytes memory b) private pure returns (bool) {
+        return b.length > 3 && b[2] == "-" && b[3] == "-";
     }
 
     function _isDigit(bytes1 c) private pure returns (bool) {

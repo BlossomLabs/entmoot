@@ -4,7 +4,6 @@
     "adder": "0x0000000000000000000000000000000000000000"
   },
   "mainnet": {
-    "verifier": "read from deployments/mainnet.json verifiers[0]",
     "namespaces": [
       { "label": "dnp", "registry": "0x0000000000000000000000000000000000000000" },
       { "label": "public", "registry": "0x0000000000000000000000000000000000000000" }

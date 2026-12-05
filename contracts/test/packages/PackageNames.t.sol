@@ -45,11 +45,23 @@ contract PackageNamesTest is Test {
     }
 
     function test_versionLabel_rejects() public {
-        string[7] memory bad = ["", "v1.0.0", ".1", "1.0.0+build", "1.0.0_rc", "1.0.A", _rep("1", 61)];
+        string[9] memory bad = ["", "v1.0.0", ".1", "1.0.0+build", "1.0.0_rc", "1.0.A", _rep("1", 61), "1.-a", "1--0"];
         for (uint256 i; i < bad.length; i++) {
             vm.expectRevert(abi.encodeWithSelector(InvalidVersion.selector, bad[i]));
             h.versionLabel(bad[i]);
         }
+    }
+
+    function test_hyphensAt2And3() public {
+        // ENSIP-15: '-' at index 2 and 3 of the label is invalid; elsewhere it is fine
+        assertEq(h.versionLabel("1.0-a"), "v1-0-a");
+        assertEq(h.versionLabel("10.-1"), "v10--1");
+        h.checkTag("a--b");
+        h.checkTag("abc--");
+        h.checkPackageName("a--b");
+        h.checkPackageName("abc--d");
+        h.checkPackageName("--");
+        h.checkPackageName("a--");
     }
 
     function test_checkTag() public {
@@ -57,7 +69,7 @@ contract PackageNamesTest is Test {
         for (uint256 i; i < good.length; i++) h.checkTag(good[i]);
         h.checkTag(_rep("a", 32));
 
-        string[6] memory bad = ["", "v1", "v2-0", "Latest", "a.b", _rep("a", 33)];
+        string[8] memory bad = ["", "v1", "v2-0", "Latest", "a.b", _rep("a", 33), "xn--abc", "ab--"];
         for (uint256 i; i < bad.length; i++) {
             vm.expectRevert(abi.encodeWithSelector(InvalidTag.selector, bad[i]));
             h.checkTag(bad[i]);
@@ -69,7 +81,7 @@ contract PackageNamesTest is Test {
         h.checkPackageName("nethermind-xdai");
         h.checkPackageName(_rep("a", 63));
 
-        string[4] memory bad = ["", "telegram-mtpproto.dnp.dappnode.eth", "Geth", _rep("a", 64)];
+        string[6] memory bad = ["", "telegram-mtpproto.dnp.dappnode.eth", "Geth", _rep("a", 64), "xn--prysm", "ab--"];
         for (uint256 i; i < bad.length; i++) {
             vm.expectRevert(abi.encodeWithSelector(InvalidPackageName.selector, bad[i]));
             h.checkPackageName(bad[i]);

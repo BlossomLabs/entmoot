@@ -72,6 +72,28 @@ contract DeployPackagesTest is Test {
         d.deploy(OK, "/test/fixtures/verifier-deployment-zero.json");
     }
 
+    function test_resolverPicksArbVerifierIndex() public {
+        // op + arb enabled on mainnet: arb is the second enabled L2, so verifiers[1]
+        UnruggablePackageResolver r = new DeployPackageResolver()
+            .deploy(OK, "/test/fixtures/verifier-deployment-two.json", "/test/fixtures/chains-mainnet-op-arb.json");
+        assertEq(address(r.verifier()), 0x00000000000000000000000000000000000000B1);
+        // only arb enabled (script/chains.json): verifiers[0]
+        r = new DeployPackageResolver().deploy(OK, "/test/fixtures/verifier-deployment-two.json");
+        assertEq(address(r.verifier()), 0x00000000000000000000000000000000000000B0);
+    }
+
+    function test_resolverRefusesEmptyVerifiers() public {
+        DeployPackageResolver d = new DeployPackageResolver();
+        vm.expectRevert(bytes("DeployPackageResolver: no verifiers in deployments/mainnet.json"));
+        d.deploy(OK, "/test/fixtures/verifier-deployment-empty.json");
+    }
+
+    function test_resolverRefusesMissingArbVerifier() public {
+        DeployPackageResolver d = new DeployPackageResolver();
+        vm.expectRevert(bytes("DeployPackageResolver: no arb verifier in deployments/mainnet.json"));
+        d.deploy(OK, "/test/fixtures/verifier-deployment.json", "/test/fixtures/chains-mainnet-op-arb.json");
+    }
+
     function test_resolverRunWritesDryrunFile() public {
         vm.setEnv("PACKAGES_CONFIG", OK);
         vm.setEnv("MAINNET_DEPLOYMENT", "/test/fixtures/verifier-deployment.json");
