@@ -27,6 +27,7 @@ import {
     NotHolder,
     NotCovered,
     InvalidRecordRef,
+    InvalidOverrideValue,
     BaseNodeMismatch,
     OverrideSet,
     OverrideCleared
@@ -357,5 +358,59 @@ contract OverridesTest is ENSv2Fixture {
             abi.decode(r.resolve(_enc(BOB), abi.encodeCall(IMulticallable.multicall, (calls))), (bytes[]));
         assertEq(abi.decode(out[0], (string)), "A!");
         assertEq(abi.decode(out[1], (address)), carol);
+    }
+
+    function test_overrideInactiveAfterRegistrySwitch() public {
+        _aliceSets(_text("url"), bytes("https://rescue"));
+        assertEq(r.getOverride(_node(BOB), _text("url")).generation, r.configGeneration(_node("example.eth")));
+        vm.prank(alice);
+        r.setConfig(_enc("example.eth"), 0, makeAddr("otherReg"), true, IGatewayVerifier(address(0)));
+        _expectLookup(_enc(BOB), abi.encodeCall(ITextResolver.text, (bytes32(0), "url")));
+    }
+
+    function test_overrideNotRevivedAfterClearAndReset() public {
+        _aliceSets(_text("url"), bytes("https://rescue"));
+        vm.startPrank(alice);
+        r.clearConfig(_enc("example.eth"));
+        r.setConfig(_enc("example.eth"), 0, l2Reg, true, IGatewayVerifier(address(0)));
+        vm.stopPrank();
+        _expectLookup(_enc(BOB), abi.encodeCall(ITextResolver.text, (bytes32(0), "url")));
+    }
+
+    function test_overrideNotRevivedByCloserConfig() public {
+        // override written under example.eth's config must not become active under a new,
+        // closer config node (bob.example.eth) that happens to be on its first generation too
+        _aliceSets(_text("url"), bytes("https://rescue"));
+        vm.prank(alice);
+        r.setConfig(_enc(BOB), 0, l2Reg, false, IGatewayVerifier(address(0)));
+        _expectLookup(_enc(BOB), abi.encodeCall(ITextResolver.text, (bytes32(0), "url")));
+    }
+
+    function test_staleEnsv2OverrideDoesNotLockHolder() public {
+        _aliceSets(_text("url"), bytes("alice"));
+        vm.prank(alice);
+        r.setConfig(_enc("example.eth"), 0, l2Reg, true, IGatewayVerifier(address(0)));
+        _bobSets(_text("url"), bytes("bob"));
+        Override memory o = r.getOverride(_node(BOB), _text("url"));
+        assertEq(uint8(o.origin), uint8(Origin.HOLDER));
+        bytes memory res = r.resolve(_enc(BOB), abi.encodeCall(ITextResolver.text, (bytes32(0), "url")));
+        assertEq(abi.decode(res, (string)), "bob");
+    }
+
+    function test_invalidEthAddressLengthRejected() public {
+        vm.startPrank(alice);
+        vm.expectRevert(InvalidOverrideValue.selector);
+        r.setOverrides(_enc(BOB), _one(_addr(60), hex"aabb"), _exp());
+        vm.expectRevert(InvalidOverrideValue.selector);
+        r.setOverrides(_enc(BOB), _one(_addr(60), abi.encode(carol)), _exp()); // 32 bytes
+        // 0 and 20 bytes are fine; other coins accept any length
+        r.setOverrides(_enc(BOB), _one(_addr(60), ""), _exp());
+        r.setOverrides(_enc(BOB), _one(_addr(60), abi.encodePacked(carol)), _exp());
+        r.setOverrides(_enc(BOB), _one(_addr(0), hex"76a914"), _exp());
+        vm.stopPrank();
+        _mockOwner(_node("example.eth"), bob);
+        vm.prank(bob);
+        vm.expectRevert(InvalidOverrideValue.selector);
+        r.setOverridesAsHolder(_enc(BOB), _one(_addr(60), hex"aabb"), _exp(), PROOF);
     }
 }

@@ -62,12 +62,14 @@ struct OverrideWrite {
     bytes value;
 }
 
-/// @dev Active iff `expiresAt > block.timestamp`.
+/// @dev Active iff `expiresAt > block.timestamp` and `generation` equals the current generation
+///      of the config node now covering the name (so config changes retire overrides).
 struct Override {
     bytes value;
     uint64 expiresAt;
     Origin origin;
     address setBy;
+    uint64 generation;
 }
 
 error Unauthorized(bytes name);
@@ -78,6 +80,7 @@ error UnsupportedResolverProfile(bytes4 selector);
 error BaseNodeMismatch(bytes32 baseNode);
 error TooManyRecords();
 error InvalidRecordRef();
+error InvalidOverrideValue();
 error InvalidExpiry(uint64 expiresAt);
 error OverrideLocked(bytes32 recordKey);
 error NotHolder(address owner);

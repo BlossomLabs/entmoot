@@ -29,6 +29,7 @@ import {
     OverrideWrite,
     Override,
     InvalidRecordRef,
+    InvalidOverrideValue,
     InvalidExpiry,
     OverrideLocked,
     NotHolder,
@@ -58,6 +59,11 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
     mapping(bytes32 node => Config) internal _configs;
     mapping(bytes32 node => string[]) internal _gatewayURLs;
     mapping(bytes32 node => mapping(bytes32 recordKey => Override)) internal _overrides;
+    /// @dev Generation of each config node, bumped on every setConfig/clearConfig of it (never
+    ///      reset). Values come from one global counter, so a generation also identifies the node:
+    ///      an override can't be revived by a different (e.g. closer) config node either.
+    mapping(bytes32 node => uint64) internal _generations;
+    uint64 internal _lastGeneration;
 
     constructor(IRegistry rootRegistry, Chain[] memory chains_) {
         root = rootRegistry;
@@ -82,6 +88,7 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
         if (l2Registry == address(0)) revert ZeroRegistry();
         bytes32 node = NameCoder.namehash(name, 0);
         _configs[node] = Config(chainKey, wildcard, l2Registry, verifier);
+        _bumpGeneration(node);
         emit ConfigSet(node, name, chainKey, l2Registry, wildcard, address(verifier));
     }
 
@@ -90,6 +97,7 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
         bytes32 node = NameCoder.namehash(name, 0);
         delete _configs[node];
         delete _gatewayURLs[node];
+        _bumpGeneration(node);
         emit ConfigCleared(node);
     }
 
@@ -168,7 +176,7 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
         // which skips the L2 read (an empty override value still encodes non-empty).
         bytes[] memory overridden = new bytes[](qs.length);
         for (uint256 i; i < qs.length; ++i) {
-            overridden[i] = _overriddenResult(node, qs[i]);
+            overridden[i] = _overriddenResult(node, _generations[configNode], qs[i]);
         }
         Query[] memory pending = _pending(qs, overridden);
         if (pending.length == 0) return _wrap(multi, overridden);
@@ -181,7 +189,11 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
     }
 
     /// @dev Profile-encoded answer from an active override for `q`, or empty if none.
-    function _overriddenResult(bytes32 node, Query memory q) internal view returns (bytes memory result) {
+    function _overriddenResult(bytes32 node, uint64 generation, Query memory q)
+        internal
+        view
+        returns (bytes memory result)
+    {
         RecordRef memory ref;
         if (q.kind == Kind.ADDR) {
             ref = RecordRef(RecordKind.ADDR, DurinRequests.COIN_TYPE_ETH, "");
@@ -195,7 +207,7 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
             return ""; // ABI is never overridden
         }
         Override storage o = _overrides[node][recordKey(ref)];
-        if (o.expiresAt > block.timestamp) {
+        if (_isActive(o, generation)) {
             bytes[] memory values = new bytes[](1);
             values[0] = o.value;
             (result, ) = _encodeResult(q, values, 0);
@@ -351,18 +363,28 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
         return keccak256(abi.encode(r.kind, r.coinType, r.key));
     }
 
+    /// @notice Current generation of a config node; overrides written under another one are inactive.
+    function configGeneration(bytes32 node) external view returns (uint64) {
+        return _generations[node];
+    }
+
+    function _bumpGeneration(bytes32 node) internal {
+        _generations[node] = ++_lastGeneration;
+    }
+
     function getOverride(bytes32 node, RecordRef calldata record) external view returns (Override memory) {
         return _overrides[node][recordKey(record)];
     }
 
     /// @notice ENSv2 path: anyone who could already redirect `name`. May overwrite any origin.
     function setOverrides(bytes calldata name, OverrideWrite[] calldata writes, uint64 expiresAt) external {
-        _requireCovered(name);
+        (bytes32 configNode, , , ) = _requireCovered(name);
         _auth(name);
         _checkExpiry(expiresAt);
         bytes32 node = NameCoder.namehash(name, 0);
+        uint64 generation = _generations[configNode];
         for (uint256 i; i < writes.length; ++i) {
-            _write(node, writes[i], expiresAt, Origin.ENSV2);
+            _write(node, _validWrite(writes[i]), writes[i], expiresAt, Origin.ENSV2, generation);
         }
     }
 
@@ -384,12 +406,12 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
         uint64 expiresAt,
         bytes calldata proof
     ) external {
-        bytes32 node = _authHolder(name, proof);
+        (bytes32 node, uint64 generation) = _authHolder(name, proof);
         _checkExpiry(expiresAt);
         for (uint256 i; i < writes.length; ++i) {
-            bytes32 key = _validRecordKey(writes[i].record);
-            if (_lockedForHolder(node, key)) revert OverrideLocked(key);
-            _write(node, writes[i], expiresAt, Origin.HOLDER);
+            bytes32 key = _validWrite(writes[i]);
+            if (_lockedForHolder(node, key, generation)) revert OverrideLocked(key);
+            _write(node, key, writes[i], expiresAt, Origin.HOLDER, generation);
         }
     }
 
@@ -398,10 +420,10 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
     function clearOverridesAsHolder(bytes calldata name, RecordRef[] calldata records, bytes calldata proof)
         external
     {
-        bytes32 node = _authHolder(name, proof);
+        (bytes32 node, uint64 generation) = _authHolder(name, proof);
         for (uint256 i; i < records.length; ++i) {
             bytes32 key = _validRecordKey(records[i]);
-            if (_lockedForHolder(node, key)) revert OverrideLocked(key);
+            if (_lockedForHolder(node, key, generation)) revert OverrideLocked(key);
             if (_overrides[node][key].origin == Origin.HOLDER) _clear(node, records[i]);
         }
     }
@@ -436,10 +458,17 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
     }
 
     /// @dev Proves msg.sender owns `name`'s token in the covering config's L2Registry, using the
-    ///      verifier's latest context (never a caller-supplied one). Returns `namehash(name)`.
-    function _authHolder(bytes calldata name, bytes calldata proof) internal view returns (bytes32 node) {
-        (, uint256 configOffset, Config memory cfg, ) = _requireCovered(name);
+    ///      verifier's latest context (never a caller-supplied one).
+    /// @return node `namehash(name)`.
+    /// @return generation Current generation of the covering config node.
+    function _authHolder(bytes calldata name, bytes calldata proof)
+        internal
+        view
+        returns (bytes32 node, uint64 generation)
+    {
+        (bytes32 configNode, uint256 configOffset, Config memory cfg, ) = _requireCovered(name);
         node = NameCoder.namehash(name, 0);
+        generation = _generations[configNode];
         IGatewayVerifier verifier = effectiveVerifier(cfg);
         (bytes[] memory values, ) = verifier.getStorageValues(
             verifier.getLatestContext(), DurinRequests.forOwner(cfg.l2Registry, node), proof
@@ -449,9 +478,14 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
         if (owner != msg.sender) revert NotHolder(owner);
     }
 
-    function _lockedForHolder(bytes32 node, bytes32 key) internal view returns (bool) {
+    function _lockedForHolder(bytes32 node, bytes32 key, uint64 generation) internal view returns (bool) {
         Override storage o = _overrides[node][key];
-        return o.origin == Origin.ENSV2 && o.expiresAt > block.timestamp;
+        return o.origin == Origin.ENSV2 && _isActive(o, generation);
+    }
+
+    /// @dev Unexpired and written under the current generation of the covering config node.
+    function _isActive(Override storage o, uint64 generation) internal view returns (bool) {
+        return o.expiresAt > block.timestamp && o.generation == generation;
     }
 
     function _validRecordKey(RecordRef calldata r) internal pure returns (bytes32) {
@@ -463,9 +497,26 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
         return recordKey(r);
     }
 
-    function _write(bytes32 node, OverrideWrite calldata w, uint64 expiresAt, Origin origin) internal {
-        bytes32 key = _validRecordKey(w.record);
-        _overrides[node][key] = Override(w.value, expiresAt, origin, msg.sender);
+    /// @dev Validates the record ref and value; returns the record key.
+    function _validWrite(OverrideWrite calldata w) internal pure returns (bytes32 key) {
+        key = _validRecordKey(w.record);
+        // addr(bytes32) reads coin 60 as an address: only empty or 20 bytes are meaningful
+        if (
+            w.record.kind == RecordKind.ADDR && w.record.coinType == DurinRequests.COIN_TYPE_ETH
+                && w.value.length != 0 && w.value.length != 20
+        ) revert InvalidOverrideValue();
+    }
+
+    /// @dev `key` must come from `_validWrite(w)`.
+    function _write(
+        bytes32 node,
+        bytes32 key,
+        OverrideWrite calldata w,
+        uint64 expiresAt,
+        Origin origin,
+        uint64 generation
+    ) internal {
+        _overrides[node][key] = Override(w.value, expiresAt, origin, msg.sender, generation);
         emit OverrideSet(node, key, w.record, w.value, expiresAt, origin, msg.sender);
     }
 
