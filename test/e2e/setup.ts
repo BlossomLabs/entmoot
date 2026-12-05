@@ -51,6 +51,10 @@ export const abis = {
   l2Registry: artifact('L2Registry').abi,
   l2Factory: artifact('L2RegistryFactory').abi,
   ur: artifact('UniversalResolverV2').abi,
+  pkgFactory: artifact('PackageRegistryFactory').abi,
+  pkgRegistry: artifact('PackageRegistry').abi,
+  pkgRepo: artifact('PackageRepo').abi,
+  pkgResolver: artifact('UnruggablePackageResolver').abi,
 };
 /** Every error the suite may see, for decoding reverts. */
 export const errorAbi: Abi = [
