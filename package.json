@@ -8,7 +8,8 @@
     "gateway:op": "bun gateway/serve.ts op",
     "gateway:arb": "bun gateway/serve.ts arb",
     "gateway:op-sepolia": "bun gateway/serve.ts op-sepolia",
-    "gateway:arb-sepolia": "bun gateway/serve.ts arb-sepolia"
+    "gateway:arb-sepolia": "bun gateway/serve.ts arb-sepolia",
+    "test:mainnet": "forge build --root contracts && vitest run --config vitest.mainnet.config.ts"
   },
   "devDependencies": {
     "@namestone/ezccip": "^0.1.2",

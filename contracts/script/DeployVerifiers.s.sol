@@ -2,6 +2,7 @@
 pragma solidity ^0.8.20;
 
 import {Script} from "forge-std/Script.sol";
+import {VmSafe} from "forge-std/Vm.sol";
 import {stdJson} from "forge-std/StdJson.sol";
 import {IVerifierHooks} from "@unruggable/gateways/IVerifierHooks.sol";
 import {EthVerifierHooks} from "@unruggable/gateways/eth/EthVerifierHooks.sol";
@@ -94,6 +95,13 @@ contract DeployVerifiers is Script {
         string memory o = "deployment";
         vm.serializeAddress(o, "verifiers", v);
         string memory out = vm.serializeAddress(o, "resolver", address(0));
-        vm.writeJson(out, string.concat(vm.projectRoot(), "/deployments/", l1, ".json"));
+        vm.writeJson(out, _deploymentPath(l1));
+    }
+
+    /// @dev deployments/<l1>.json only for a real broadcast; dry runs write deployments/<l1>.dryrun.json
+    ///      so simulated addresses are never mistaken for deployed ones.
+    function _deploymentPath(string memory l1) internal view returns (string memory) {
+        bool live = vm.isContext(VmSafe.ForgeContext.ScriptBroadcast) || vm.isContext(VmSafe.ForgeContext.ScriptResume);
+        return string.concat(vm.projectRoot(), "/deployments/", l1, live ? ".json" : ".dryrun.json");
     }
 }

@@ -2,6 +2,7 @@
 pragma solidity ^0.8.20;
 
 import {Script} from "forge-std/Script.sol";
+import {VmSafe} from "forge-std/Vm.sol";
 import {stdJson} from "forge-std/StdJson.sol";
 import {IRegistry} from "@ensv2/registry/interfaces/IRegistry.sol";
 import {IGatewayVerifier} from "@unruggable/gateways/IGatewayVerifier.sol";
@@ -20,7 +21,7 @@ contract DeployResolver is Script {
 
     function run() external {
         string memory l1 = vm.envOr("L1", string("sepolia"));
-        string memory path = string.concat(vm.projectRoot(), "/deployments/", l1, ".json");
+        string memory path = _deploymentPath(l1);
         address[] memory v = vm.readFile(path).readAddressArray(".verifiers");
         vm.startBroadcast();
         UnruggableDurinResolver r = deploy(l1, v);
@@ -57,5 +58,12 @@ contract DeployResolver is Script {
             });
         }
         return new UnruggableDurinResolver(IRegistry(root), chains);
+    }
+
+    /// @dev deployments/<l1>.json only for a real broadcast; dry runs write deployments/<l1>.dryrun.json
+    ///      so simulated addresses are never mistaken for deployed ones.
+    function _deploymentPath(string memory l1) internal view returns (string memory) {
+        bool live = vm.isContext(VmSafe.ForgeContext.ScriptBroadcast) || vm.isContext(VmSafe.ForgeContext.ScriptResume);
+        return string.concat(vm.projectRoot(), "/deployments/", l1, live ? ".json" : ".dryrun.json");
     }
 }

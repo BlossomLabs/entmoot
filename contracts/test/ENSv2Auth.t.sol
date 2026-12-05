@@ -7,6 +7,8 @@ import {IRegistry} from "@ensv2/registry/interfaces/IRegistry.sol";
 import {EACBaseRolesLib} from "@ensv2/access-control/libraries/EACBaseRolesLib.sol";
 import {RegistryRolesLib} from "@ensv2/registry/libraries/RegistryRolesLib.sol";
 import {ENSv2Auth} from "../src/ENSv2Auth.sol";
+import {IPermissionedRegistry} from "@ensv2/registry/interfaces/IPermissionedRegistry.sol";
+import {IEnhancedAccessControl} from "@ensv2/access-control/interfaces/IEnhancedAccessControl.sol";
 import {ENSv2Fixture} from "./helpers/ENSv2Fixture.sol";
 
 contract ENSv2AuthHarness {
@@ -123,5 +125,35 @@ contract ENSv2AuthTest is ENSv2Fixture {
         expire(ethRegistry, "example");
         assertFalse(_can("example.eth", alice));
         assertFalse(_can("bob.example.eth", alice));
+    }
+
+    /// The live mainnet/Sepolia ETHRegistry answers roles(uint256,address) but does not advertise the
+    /// IPermissionedRegistry / IEnhancedAccessControl interface ids of our pinned contracts-v2 (the
+    /// deployed version differs). Authorization must not depend on those ids.
+    function test_registryWithoutAdvertisedInterfaceStillAuthorizes() public {
+        _hideInterfaces(address(ethRegistry));
+        _hideInterfaces(address(aliceReg));
+        assertTrue(_can("example.eth", alice));
+        assertTrue(_can("bob.example.eth", alice));
+        assertFalse(_can("example.eth", bob));
+    }
+
+    /// A registry in the path that has no roles() (reverts) grants nothing and does not revert.
+    function test_registryWithoutRolesGrantsNothing() public {
+        vm.mockCallRevert(address(ethRegistry), abi.encodeWithSelector(IEnhancedAccessControl.roles.selector), "");
+        assertFalse(_can("example.eth", alice));
+    }
+
+    function _hideInterfaces(address reg) internal {
+        vm.mockCall(
+            reg,
+            abi.encodeWithSignature("supportsInterface(bytes4)", type(IPermissionedRegistry).interfaceId),
+            abi.encode(false)
+        );
+        vm.mockCall(
+            reg,
+            abi.encodeWithSignature("supportsInterface(bytes4)", type(IEnhancedAccessControl).interfaceId),
+            abi.encode(false)
+        );
     }
 }

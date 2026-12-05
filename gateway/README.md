@@ -100,5 +100,14 @@ L1=sepolia forge script script/DeployVerifiers.s.sol --rpc-url $SEPOLIA_RPC_URL 
 L1=sepolia forge script script/DeployResolver.s.sol  --rpc-url $SEPOLIA_RPC_URL --account <keystore> --broadcast
 ```
 
+Dry runs (no `--broadcast`) write `deployments/<L1>.dryrun.json` (git-ignored); only a real broadcast
+writes `deployments/<L1>.json`. Measured mainnet dry run (2026-12-05, ~0.9 gwei): verifiers ~9.3M gas,
+resolver ~6.6M gas, ~0.014 ETH total.
+
+Before a mainnet deploy, run `bun run test:mainnet`: it forks mainnet, deploys both contracts, points
+the real ENSv2 name `moistbandz.eth` at the resolver (impersonating its owner), runs the BoLD gateway
+against the fork + live Arbitrum One, and resolves through the real UniversalResolverV2 with real
+proofs (needs `RPC_URL_MAINNET`, `RPC_URL_ARB`).
+
 Verifiers renounce ownership in the same script (URLs and params are frozen). Addresses are written
 to `contracts/deployments/<L1>.json`. Mainnet uses `L1=mainnet` with `GATEWAY_URL_ARB`.
