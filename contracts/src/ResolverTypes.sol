@@ -16,10 +16,30 @@ struct Config {
     IGatewayVerifier verifier;
 }
 
+/// @dev A single record lookup decoded from resolver calldata.
+enum Kind {
+    ADDR,
+    ADDR_COIN,
+    TEXT,
+    CONTENTHASH,
+    ABI
+}
+
+/// @dev ADDR_COIN uses `coinType`; TEXT uses `key`; ABI uses `contentType` (the requested bitmask).
+struct Query {
+    Kind kind;
+    uint256 coinType;
+    string key;
+    uint256 contentType;
+}
+
 error Unauthorized(bytes name);
 error UnknownChain(uint256 chainKey);
 error NoConfig(bytes name);
 error ZeroRegistry();
+error UnsupportedResolverProfile(bytes4 selector);
+error BaseNodeMismatch(bytes32 baseNode);
+error TooManyRecords();
 
 event ConfigSet(
     bytes32 indexed node,
