@@ -89,6 +89,7 @@ Adapted from 2022 `Registry`.
 - **Lookup by label:** `packageIdxByName` is keyed by `keccak256(bytes(name))` (= the ENS labelhash), which the 2022 code already does. The L1 resolver reads `packageIdxByName[labelhash]` then `packages[idx].repo`.
 - **Package creation:** `newPackage(name, admin, publisher, flags)` clones `PackageRepo`, initializes it with the given role holders, and records it. `newPackageWithVersions(name, admin, publisher, flags, versions[], latest)` does the same and publishes versions in the same transaction (used by the import). The 2022 `addPackage(name, existingRepo)` is **removed**: every repo must be a clone this registry created, so its code is known.
 - Names are validated (§6) and can never be reassigned.
+- **Namespace text records:** `setText(key, value)` by `DEFAULT_ADMIN_ROLE`, `text(key)` view; stored as `texts[keccak256(key)] → string`. These are the text records of the namespace name (`dnp.dappnode.blossomlabs.eth`). Empty value = unset.
 
 ### 7.2 `PackageRepo` (one per package, clone)
 
@@ -101,6 +102,7 @@ Adapted from 2022 `Repo`.
   - `tags[bytes32 taglabelhash] → version index + 1`.
 - **Write functions** (`CREATE_VERSION_ROLE`): `newVersion(version, contenthash)`, `newVersions(Version[])` for batches, `setTag(tag, version)`. Publishing does **not** move `latest` implicitly; the publisher (or bot) sets it, mirroring APM's `getLatest`.
 - **No function changes or deletes a version.** Tags can move.
+- **Package text records:** `setText(key, value)` by the repo's `DEFAULT_ADMIN_ROLE`, `text(key)` view, same storage shape as the registry's. They're the text records of the package name (`prysm.dnp.dappnode.blossomlabs.eth`) and can change; they're metadata, not releases. Uses: `description`, `url`, `avatar`, `com.github`, and ENSIP-26 agent records (`agent-context`, `agent-endpoint[mcp]`, …). Version and tag names have no text records.
 - **Contenthash:** raw ENSIP-7 bytes, one per version (2022's list of URIs is dropped). Accepted codecs in v1: IPFS (`0xe3…`) and Swarm (`0xe4…`); anything else is rejected.
 - **Views:** `getVersionsCount()`, `getVersion(index)`, `getByVersion(string)`, `getTag(tag)`, for clients that read Arbitrum directly.
 
@@ -123,9 +125,9 @@ A second admin-less L1 resolver, separate from `UnruggableDurinResolver` (which 
   - `<package>.<namespace>`: same as `latest.<package>.<namespace>`.
   - Parsing: find the right-most label that is a namespace in the table and has at least one label before it; the one label before it is `<package>`, and an optional second is `<version-or-tag>`. The namespace name itself, or anything with more labels before it: no records.
   - Unknown package, version or tag: empty result (not a revert), like an unset record.
-- **Records:** `contenthash(node)` only. Every other profile returns empty.
+- **Records:** `contenthash(node)` for version, tag and bare package names (bare = `latest`); `text(node, key)` for package names (repo texts) and namespace names (registry texts). Every other profile returns empty. `multicall` may mix both.
 - **Flags** (validated/banned) are **not** applied by the resolver; they're metadata for clients reading the registry.
-- **Proof request:** one `GatewayRequest` reading registry `packageIdxByName[labelhash]` → `packages[idx].repo` → repo `versionIdxByLabel` (or `tags`) → `versions[i].contenthash`. Storage layout is pinned to our implementation.
+- **Proof request:** one `GatewayRequest` reading registry `packageIdxByName[labelhash]` → `packages[idx].repo` → repo `versionIdxByLabel` (or `tags`) → `versions[i].contenthash`; for `text`, registry or repo `texts[keccak256(key)]`. Storage layout is pinned to our implementation.
 - **Verifier and gateway:** the same ownerless Arbitrum verifier deployed for Unruggable Durin (deployed first, with the Durin deploy script and settings; if packages ever ship first, that script deploys it) and the same hosted gateway (`https://unruggable-durin.blossom.deno.net/arb`); no gateway changes. Freshness: ~2–3 h after an Arbitrum write (measured for Arbitrum One).
 
 ### 8.1 ENSv2 wiring on mainnet
@@ -172,12 +174,17 @@ In this repo:
 - **Foundry unit tests:** roles, name/label validation, label collisions, immutability (no path changes a version), tags, batch publishing, clone initialization locked.
 - **End-to-end** on the existing self-rollup harness (`test/e2e/setup.ts`): publish on "L2", resolve `v…`, tag and bare package names through UniversalResolverV2 with real proofs.
 - **Launch order makes the real L1 path testable before anything on Ethereum:** deploy and import on Arbitrum One first; after ~3 h, a mainnet fork test deploys the package resolver on the fork and resolves real packages (including one of the 14 collisions, in both namespaces) with real Arbitrum One proofs through UniversalResolverV2. Only then deploy the resolver on mainnet and wire ENS.
+- **Text records:** set/clear by admin only, non-admin rejected, resolved through UniversalResolverV2 including an ENSIP-26 key with brackets (`agent-endpoint[mcp]`).
 - **Gas:** measured per package and per version, replacing §10.
 
-## 13. Decided vs. left to the builder
+## 13. Verifying from a computer (context, not built here)
+
+A DAppNode box checks "the latest `prysm` is X" with one `eth_call` to the resolver (CCIP-Read) against a trusted Ethereum view; the resolver checks the Arbitrum proofs itself, and the IPFS CID checks the files. The trusted view is the box's own Ethereum node if it runs one, otherwise a light client: [Colibri Stateless](https://github.com/corpus-core/colibri-stateless) (on-demand, C core with JS bindings, verifies `eth_call` including revert data, so CCIP-Read's `OffchainLookup` works) or Helios. Both rest on Ethereum's sync-committee BLS signatures. Colibri's own Arbitrum mode trusts the sequencer's ECDSA feed signature, weaker than our BoLD path, so it's only used for the L1 view.
+
+## 14. Decided vs. left to the builder
 
 **Decided with the user:** approach A; Blossom copies and holds keys until migration; no Durin; namespaces `dnp` and `public` under `dappnode.blossomlabs.eth`; at handover `dappnode.blossomlabs.eth` goes to DAppNode; version labels `v<major>-<minor>-<patch>`; one contenthash per version; tags as names; non-upgradeable clones; `SET_REPO_ROLE` dropped; bulk import; separate L1 resolver without overrides.
 
-**My calls (check while reading):** `AccessControlEnumerable` (so the handover is checkable on-chain); `addPackage(existing repo)` removed; the version/tag/package character rules and lengths in §6; `latest` not moved implicitly; bare package name resolves to `latest`; contenthash is the only record; resolver ignores flags; unknown names return empty; IPFS and Swarm only; the L1 resolver needs no ENSv2 permission check; namespaces matched by label under any parent; mirror hosted on Deno Deploy cron; import from a local key after a fork dry run; skip malformed APM entries; launch order Arbitrum → fork test → mainnet.
+**My calls (check while reading):** `AccessControlEnumerable` (so the handover is checkable on-chain); `addPackage(existing repo)` removed; the version/tag/package character rules and lengths in §6; `latest` not moved implicitly; bare package name resolves to `latest`; contenthash plus text records on package and namespace names (user asked for text records; who writes them and where they live are my calls); resolver ignores flags; unknown names return empty; IPFS and Swarm only; the L1 resolver needs no ENSv2 permission check; namespaces matched by label under any parent; mirror hosted on Deno Deploy cron; import from a local key after a fork dry run; skip malformed APM entries; launch order Arbitrum → fork test → mainnet.
 
 **Left to the builder:** storage layout details beyond what the resolver reads; batch sizes; how to create the ENSv2 subregistry with ENS's tooling; event shapes; exact handover script mechanics.
