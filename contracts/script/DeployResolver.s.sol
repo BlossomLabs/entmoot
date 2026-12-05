@@ -31,11 +31,19 @@ contract DeployResolver is Script {
     }
 
     function deploy(string memory l1, address[2] memory v) public returns (UnruggableDurinResolver) {
-        string memory json = vm.readFile(string.concat(vm.projectRoot(), "/script/chains.json"));
+        return deploy(l1, v, "/script/chains.json");
+    }
+
+    /// @dev Same as deploy(l1, v), reading parameters from `chainsPath` (relative to the project root).
+    function deploy(string memory l1, address[2] memory v, string memory chainsPath)
+        public
+        returns (UnruggableDurinResolver)
+    {
+        string memory json = vm.readFile(string.concat(vm.projectRoot(), chainsPath));
         string memory base = string.concat("$.", l1);
         require(json.keyExists(base), "DeployResolver: unknown L1");
         address root = json.readAddress(string.concat(base, ".rootRegistry"));
-        require(root != address(0), "DeployResolver: mainnet rootRegistry is a placeholder; fill in script/chains.json");
+        require(root != address(0), "DeployResolver: rootRegistry is a placeholder; fill in script/chains.json");
         require(v[0] != address(0) && v[1] != address(0), "DeployResolver: missing verifier");
 
         ResolverChain[] memory chains = new ResolverChain[](2);

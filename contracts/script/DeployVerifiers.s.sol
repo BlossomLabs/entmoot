@@ -28,7 +28,12 @@ contract DeployVerifiers is Script {
 
     /// @dev Deploys without broadcasting; usable in-process (fork tests). Returns [OP, Arbitrum] verifiers.
     function deploy(string memory l1) public returns (address[2] memory v) {
-        string memory json = vm.readFile(string.concat(vm.projectRoot(), "/script/chains.json"));
+        return deploy(l1, "/script/chains.json");
+    }
+
+    /// @dev Same as deploy(l1), reading parameters from `chainsPath` (relative to the project root).
+    function deploy(string memory l1, string memory chainsPath) public returns (address[2] memory v) {
+        string memory json = vm.readFile(string.concat(vm.projectRoot(), chainsPath));
         string memory base = string.concat("$.", l1);
         require(json.keyExists(base), "DeployVerifiers: unknown L1");
 

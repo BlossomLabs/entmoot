@@ -1,6 +1,6 @@
 {
   "sepolia": {
-    "rootRegistry": "0x11b5bfbe9078d826b1edbdd1cfc12f5828d9f50c",
+    "rootRegistry": "0xb458d6a3a77919449d03e7a6903c26827c1ec43f",
     "l2": [
       {
         "name": "op-sepolia",
@@ -25,7 +25,7 @@
     ]
   },
   "mainnet": {
-    "rootRegistry": "0x0000000000000000000000000000000000000000",
+    "rootRegistry": "0x2553c09be6447beffdb86fa622ad41fb8f77a91e",
     "l2": [
       {
         "name": "op",

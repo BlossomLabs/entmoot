@@ -67,11 +67,12 @@ where `data` is an ABI-encoded `proveRequest(bytes context, (bytes))` (see `GATE
 
 ## Pre-deploy checklist
 
-1. Confirm the canonical ENSv2 RootRegistry against https://docs.ens.domains/learn/deployments.
-   Sepolia currently has two live deployments: `0x11b5bfbe9078d826b1edbdd1cfc12f5828d9f50c`
-   (contracts-v2 `deployments/sepolia`, used in `chains.json`) and
-   `0xc960f7217d3643b525ef36bec8adf86953cd9ab8` (`sepolia-official-v1-20260525-r2`). Mainnet's
-   `rootRegistry` is a placeholder (0x0); both deploy scripts refuse to run until it is filled in.
+1. Check `rootRegistry` in `chains.json` against https://docs.ens.domains/learn/deployments
+   ("Sepolia (ENSv2)" / "Mainnet (ENSv2)"). Configured: Sepolia
+   `0xb458d6a3a77919449d03e7a6903c26827c1ec43f`, Mainnet `0x2553c09be6447beffdb86fa622ad41fb8f77a91e`
+   (both verified on-chain: their `eth` subregistry is the listed ETHRegistry). Other RootRegistry
+   addresses in the contracts-v2 repo (`deployments/sepolia`, `sepolia-official-*`) are not the
+   ones the ENS app uses; do not use them. Both deploy scripts refuse a zero root.
 2. Do not deploy OP verifiers until the game type 9 limitation is resolved.
 3. Have gateways running and their public URLs ready.
 

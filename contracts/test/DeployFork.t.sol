@@ -48,22 +48,33 @@ contract DeployForkTest is Test {
 
         UnruggableDurinResolver r = new DeployResolver().deploy("sepolia", v);
         assertEq(r.chainCount(), 2);
+        // canonical ENSv2 Sepolia RootRegistry (docs.ens.domains/learn/deployments)
+        assertEq(address(r.root()), 0xB458D6a3a77919449d03e7A6903C26827c1eC43f);
     }
 
-    function test_mainnetRootRegistryPlaceholderRefusesVerifierDeploy() public {
+    /// The configured roots are the live ENSv2 roots: their "eth" subregistry is the ETHRegistry
+    /// listed at docs.ens.domains/learn/deployments.
+    function test_sepoliaRootIsLiveENSv2() public view {
+        (bool ok, bytes memory ret) =
+            address(0xB458D6a3a77919449d03e7A6903C26827c1eC43f).staticcall(abi.encodeWithSignature("getSubregistry(string)", "eth"));
+        assertTrue(ok);
+        assertEq(abi.decode(ret, (address)), 0xD4eBcbBdF463C9c45784603Db0dDD499BC44A8B4);
+    }
+
+    function test_placeholderRootRefusesVerifierDeploy() public {
         vm.setEnv("GATEWAY_URL_OP", "https://op-gateway.test");
         vm.setEnv("GATEWAY_URL_ARB", "https://arb-gateway.test");
         DeployVerifiers d = new DeployVerifiers();
         vm.expectRevert(bytes("DeployVerifiers: rootRegistry is a placeholder; fill in script/chains.json"));
-        d.deploy("mainnet");
+        d.deploy("mainnet", "/test/fixtures/chains-placeholder.json");
     }
 
-    function test_mainnetRootRegistryPlaceholderRefusesDeploy() public {
+    function test_placeholderRootRefusesResolverDeploy() public {
         vm.setEnv("GATEWAY_URL_OP", "https://op-gateway.test");
         vm.setEnv("GATEWAY_URL_ARB", "https://arb-gateway.test");
         address[2] memory v = [address(1), address(2)];
         DeployResolver d = new DeployResolver();
-        vm.expectRevert(bytes("DeployResolver: mainnet rootRegistry is a placeholder; fill in script/chains.json"));
-        d.deploy("mainnet", v);
+        vm.expectRevert(bytes("DeployResolver: rootRegistry is a placeholder; fill in script/chains.json"));
+        d.deploy("mainnet", v, "/test/fixtures/chains-placeholder.json");
     }
 }
