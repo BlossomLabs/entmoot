@@ -28,7 +28,7 @@ contract PackageRegistry is Initializable, AccessControlEnumerableUpgradeable {
 
     string public registryName; // slot 0
     address public repoImplementation; // slot 1
-    uint64 internal _nextIdx; // slot 2 (packed)
+    uint64 internal _nextIdx; // slot 1 (packed beside repoImplementation)
     uint64 public bytesPerListItem; // slot 2
     bool public addPackageAnyAddress; // slot 2
     mapping(uint256 => Package) public packages; // slot 3
