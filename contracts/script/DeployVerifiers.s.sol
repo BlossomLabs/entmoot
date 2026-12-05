@@ -9,10 +9,12 @@ import {OPFaultVerifier} from "@unruggable/gateways/op/OPFaultVerifier.sol";
 import {OPFaultGameFinder} from "@unruggable/gateways/op/OPFaultGameFinder.sol";
 import {IOPFaultGameFinder, IAnchorStateRegistry, OPFaultParams} from "@unruggable/gateways/op/OPInterfaces.sol";
 import {ArbitrumVerifier} from "@unruggable/gateways/arbitrum/ArbitrumVerifier.sol";
+import {ChainsConfig} from "./ChainsConfig.sol";
 
-/// @notice Deploys our own ownerless Unruggable verifiers (OP fault-proof + Arbitrum BoLD) for one L1.
-///         Parameters come from script/chains.json; gateway URLs from env GATEWAY_URL_<CHAIN>.
-///         Every verifier calls renounceOwnership() in the same script, freezing URLs and params.
+/// @notice Deploys our own ownerless Unruggable verifiers for the ENABLED L2s of one L1, in chains.json
+///         order (that order is the resolver's chainKey order). Parameters come from script/chains.json;
+///         gateway URLs from env GATEWAY_URL_<CHAIN>. Every verifier calls renounceOwnership() in the
+///         same script, freezing URLs and params.
 ///
 ///   L1=sepolia forge script script/DeployVerifiers.s.sol --rpc-url $RPC --account <keystore> --broadcast
 contract DeployVerifiers is Script {
@@ -21,43 +23,43 @@ contract DeployVerifiers is Script {
     function run() external {
         string memory l1 = vm.envOr("L1", string("sepolia"));
         vm.startBroadcast();
-        address[2] memory v = deploy(l1);
+        address[] memory v = deploy(l1);
         vm.stopBroadcast();
         _write(l1, v);
     }
 
-    /// @dev Deploys without broadcasting; usable in-process (fork tests). Returns [OP, Arbitrum] verifiers.
-    function deploy(string memory l1) public returns (address[2] memory v) {
+    /// @dev Deploys without broadcasting; usable in-process (fork tests). Returns one verifier per
+    ///      enabled L2, index = chainKey.
+    function deploy(string memory l1) public returns (address[] memory v) {
         return deploy(l1, "/script/chains.json");
     }
 
     /// @dev Same as deploy(l1), reading parameters from `chainsPath` (relative to the project root).
-    function deploy(string memory l1, string memory chainsPath) public returns (address[2] memory v) {
+    function deploy(string memory l1, string memory chainsPath) public returns (address[] memory v) {
         string memory json = vm.readFile(string.concat(vm.projectRoot(), chainsPath));
         string memory base = string.concat("$.", l1);
         require(json.keyExists(base), "DeployVerifiers: unknown L1");
-
         require(
             json.readAddress(string.concat(base, ".rootRegistry")) != address(0),
             "DeployVerifiers: rootRegistry is a placeholder; fill in script/chains.json"
         );
 
+        string[] memory paths = ChainsConfig.enabledL2s(json, l1);
+        v = new address[](paths.length);
         EthVerifierHooks hooks = new EthVerifierHooks();
-        OPFaultGameFinder finder = new OPFaultGameFinder();
+        OPFaultGameFinder finder; // deployed only if an OP chain is enabled
 
-        // chainKey order: index 0 = OP, 1 = Arbitrum
-        for (uint256 i; i < 2; ++i) {
-            string memory p = string.concat(base, ".l2[", vm.toString(i), "]");
-            require(json.readUint(string.concat(p, ".chainKey")) == i, "DeployVerifiers: chainKey order");
+        for (uint256 i; i < paths.length; ++i) {
+            string memory p = paths[i];
             string[] memory urls = new string[](1);
             urls[0] = _gatewayUrl(json.readString(string.concat(p, ".gatewayEnv")));
             uint256 window = json.readUint(string.concat(p, ".window"));
             uint256 minAge = json.readUint(string.concat(p, ".minAge"));
             address rollup = json.readAddress(string.concat(p, ".rollupAddress"));
-            string memory kind = json.readString(string.concat(p, ".kind"));
+            bytes32 kind = keccak256(bytes(json.readString(string.concat(p, ".kind"))));
 
-            if (keccak256(bytes(kind)) == keccak256("op-fault")) {
-                require(i == 0, "DeployVerifiers: op-fault must be chainKey 0");
+            if (kind == keccak256("op-fault")) {
+                if (address(finder) == address(0)) finder = new OPFaultGameFinder();
                 OPFaultVerifier op = new OPFaultVerifier(
                     urls,
                     window,
@@ -71,13 +73,12 @@ contract DeployVerifiers is Script {
                     })
                 );
                 op.renounceOwnership();
-                v[0] = address(op);
-            } else if (keccak256(bytes(kind)) == keccak256("arb-bold")) {
-                require(i == 1, "DeployVerifiers: arb-bold must be chainKey 1");
+                v[i] = address(op);
+            } else if (kind == keccak256("arb-bold")) {
                 ArbitrumVerifier arb =
                     new ArbitrumVerifier(urls, window, IVerifierHooks(address(hooks)), rollup, minAge, true);
                 arb.renounceOwnership();
-                v[1] = address(arb);
+                v[i] = address(arb);
             } else {
                 revert("DeployVerifiers: unknown kind");
             }
@@ -89,10 +90,9 @@ contract DeployVerifiers is Script {
         require(bytes(url).length != 0, string.concat("DeployVerifiers: env ", envKey, " is unset"));
     }
 
-    function _write(string memory l1, address[2] memory v) internal {
+    function _write(string memory l1, address[] memory v) internal {
         string memory o = "deployment";
-        vm.serializeAddress(o, "opVerifier", v[0]);
-        vm.serializeAddress(o, "arbVerifier", v[1]);
+        vm.serializeAddress(o, "verifiers", v);
         string memory out = vm.serializeAddress(o, "resolver", address(0));
         vm.writeJson(out, string.concat(vm.projectRoot(), "/deployments/", l1, ".json"));
     }

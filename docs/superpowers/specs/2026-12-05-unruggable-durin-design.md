@@ -29,7 +29,7 @@ Context that shapes the design:
 3. Existing Durin deployments work unchanged on L2: same factory, registries, registrars, holders. Migration = switch resolver + set config on L1.
 4. Emergency overrides on L1 for owners and holders, temporary, visible.
 5. SPA for configuring names and editing records (address, text, contenthash), following the octocash stack.
-6. Testnet first (Sepolia + OP Sepolia + Arbitrum Sepolia), then mainnet.
+6. Testnet first (Sepolia + Arbitrum Sepolia), then mainnet. First deployment is **Arbitrum only** (decided after build: live OP chains use dispute game type 9, which Unruggable 1.3.5 cannot read; OP needs a later resolver deployment). Arbitrum is `chainKey` 0.
 
 **Non-goals (v1)**
 - Minting subnames / registrar management (Durin.dev and Durin's registrar template cover this).
@@ -133,6 +133,10 @@ The exact role set and walk must be verified against ENSv2's `PermissionedRegist
 |---|---|---|---|---|
 | OP Mainnet | `OPFaultVerifier` + `OPFaultGameFinder` | Cannon dispute game root claim → output root | none in normal path; BLS12-381 KZG precompile only in disputes over blob data; rollup upgrade keys are ECDSA multisig | `minAgeSec = 3600`, unchallenged + proper game |
 | Arbitrum One | `ArbitrumVerifier` (BoLD) | Assertion chain | same as OP (`OneStepProverHostIo` uses `0x0A` for blob reads) | `minAgeBlocks ≈ 300` (~1h) |
+
+**Measured (2026-12-05):** the Arbitrum One gateway proves an L2 block ~34k blocks (~2.4 h) behind the head, so real freshness is ~2–3 h, not ~1 h; the app should say "a few hours".
+
+**Decided (post-build):** deploy Arbitrum only. OP stays in the table for reference and in the scripts behind `enabled: false`; it returns as a new resolver deployment once Unruggable supports OP's game type 9.
 | Sepolia equivalents | same types | | | relaxed |
 
 **Decided:** v1 accepts not-yet-final rollup state after the min-age (≈1h). Trust assumption, stated plainly in the app and docs: a false state root that goes unchallenged for the whole min-age window would be accepted. This is what gives "about an hour" freshness; full finality (≈3.5+ days OP, ≈6.4 days Arbitrum) was rejected as too slow for ordinary edits.

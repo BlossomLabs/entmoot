@@ -45,6 +45,9 @@ if (!target) {
 const port = parseInt(process.argv[3] || process.env.PORT || '') || 8000;
 const entry = chains[target.l1].l2.find((x) => x.name === name);
 if (!entry) throw new Error(`${name} missing from contracts/script/chains.json`);
+if (!(entry as L2Entry & { enabled?: boolean }).enabled) {
+  console.warn(`warning: ${name} is not enabled in chains.json; no deployed verifier will accept its proofs`);
+}
 
 const l2Chain = BigInt(entry.chainId);
 const provider1 = new JsonRpcProvider(need(target.l1Env), Number(target.l1Chain), { staticNetwork: true });

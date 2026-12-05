@@ -7,7 +7,8 @@ verified on L1 by the ownerless verifiers deployed from `contracts/script`, so a
 `gateway/serve.ts` is a thin wrapper equivalent to unruggable-gateways' `bun run serve <chain> <port>`
 with parameters read from `contracts/script/chains.json`, so they always match the deployed verifier:
 
-> OP targets (`op`, `op-sepolia`) are NOT currently usable, see "Known limitations".
+> **Deployed chains: Arbitrum only** (`enabled: true` in `chains.json`). OP targets (`op`, `op-sepolia`)
+> are kept for later but are NOT currently usable, see "Known limitations".
 
 | target        | rollup                            | min age (matches verifier) | other flags |
 |---------------|-----------------------------------|----------------------------|-------------|
@@ -21,11 +22,14 @@ start if they differ from `chains.json`.
 
 ## Run
 
+RPC URLs can live in a git-ignored `.env` at the repo root (`contracts/.env` links to it, so forge
+fork tests and scripts pick it up; bun loads it too). Keep values quoted (dRPC URLs contain `&`).
+
 ```sh
 bun install
 export RPC_URL_SEPOLIA=...      # L1 RPC, must support eth_getProof with historical depth
-export RPC_URL_OP_SEPOLIA=...   # L2 RPC, must support eth_getProof
-PORT=8000 bun run gateway:op-sepolia     # or gateway:op | gateway:arb | gateway:arb-sepolia
+export RPC_URL_ARB_SEPOLIA=...  # L2 RPC, must support eth_getProof
+PORT=8000 bun run gateway:arb-sepolia    # or gateway:arb (gateway:op | gateway:op-sepolia: on hold)
 ```
 
 Required env per target:
@@ -44,8 +48,9 @@ Port: second CLI argument or `PORT` (default 8000). The server speaks the raw (u
 
 Verifier URLs are fixed at deploy time (verifiers are ownerless). To use a different gateway, set a
 per-name URL list on the resolver with `setGatewayURLs(name, urls)` (name owner), or deploy a new
-verifier set. Deploy-time URLs come from `GATEWAY_URL_<CHAIN>` (`GATEWAY_URL_OP`, `GATEWAY_URL_ARB`,
-`GATEWAY_URL_OP_SEPOLIA`, `GATEWAY_URL_ARB_SEPOLIA`), which `DeployVerifiers` requires.
+verifier set. Deploy-time URLs come from `GATEWAY_URL_<CHAIN>` of each enabled chain
+(`GATEWAY_URL_ARB`, `GATEWAY_URL_ARB_SEPOLIA`; `GATEWAY_URL_OP*` once OP is enabled), which
+`DeployVerifiers` requires.
 
 ## Smoke test
 
@@ -62,8 +67,13 @@ where `data` is an ABI-encoded `proveRequest(bytes context, (bytes))` (see `GATE
   them: the game finder selects such a game, then `gameAtIndex` and the gateway fail (500
   `timeout _ensureRootClaim()`). OP resolution therefore fails today and OP deployment is ON HOLD
   pending a decision. Arbitrum (BoLD) is unaffected.
-- **RPCs must be archive/proof-capable.** The gateway needs `eth_getProof` at historical blocks on
-  both L1 and L2. Public RPCs failed with "missing trie node"; use a provider with proof depth.
+- **L2 RPCs must be archive/proof-capable.** The Arbitrum gateway proves L2 storage at the block of
+  the latest usable assertion, which lags the L2 head (measured 2026-12-05: ~34k blocks, ~2.4 h, on
+  Arbitrum One; ~13.6k blocks on Arbitrum Sepolia). L1 needs no historical proofs (assertions are read
+  at the head). Measured with dRPC: Arbitrum One proofs work (≥50k blocks back; a real proof built in
+  ~1 s); **Arbitrum Sepolia proofs fail beyond ~5–10k blocks** on dRPC and on the official RPC, so a
+  Sepolia gateway needs a true archive Arbitrum Sepolia RPC (e.g. a paid archive plan).
+- **Freshness.** Arbitrum answers lag by assertion cadence plus min age: ~2–3 h on Arbitrum One today.
 
 ## Pre-deploy checklist
 
@@ -73,7 +83,10 @@ where `data` is an ABI-encoded `proveRequest(bytes context, (bytes))` (see `GATE
    (both verified on-chain: their `eth` subregistry is the listed ETHRegistry). Other RootRegistry
    addresses in the contracts-v2 repo (`deployments/sepolia`, `sepolia-official-*`) are not the
    ones the ENS app uses; do not use them. Both deploy scripts refuse a zero root.
-2. Do not deploy OP verifiers until the game type 9 limitation is resolved.
+2. Only enabled L2s are deployed (today: Arbitrum). Keep OP `enabled: false` until the game type 9
+   limitation is resolved. The i-th enabled L2 is the resolver's `chainKey` i (Arbitrum = 0), and
+   the resolver's chain table is immutable: enabling OP later means a new resolver deployment that
+   name owners opt into.
 3. Have gateways running and their public URLs ready.
 
 ## Deploying (from `contracts/`)
@@ -81,11 +94,11 @@ where `data` is an ABI-encoded `proveRequest(bytes context, (bytes))` (see `GATE
 Never broadcast without an explicit go-ahead. Dry run first (no `--broadcast`), then broadcast:
 
 ```sh
-export GATEWAY_URL_OP_SEPOLIA=https://... GATEWAY_URL_ARB_SEPOLIA=https://...
+export GATEWAY_URL_ARB_SEPOLIA=https://...
 L1=sepolia forge script script/DeployVerifiers.s.sol --rpc-url $SEPOLIA_RPC_URL --account <keystore>            # dry run
 L1=sepolia forge script script/DeployVerifiers.s.sol --rpc-url $SEPOLIA_RPC_URL --account <keystore> --broadcast
 L1=sepolia forge script script/DeployResolver.s.sol  --rpc-url $SEPOLIA_RPC_URL --account <keystore> --broadcast
 ```
 
 Verifiers renounce ownership in the same script (URLs and params are frozen). Addresses are written
-to `contracts/deployments/<L1>.json`. Mainnet uses `L1=mainnet` with `GATEWAY_URL_OP` / `GATEWAY_URL_ARB`.
+to `contracts/deployments/<L1>.json`. Mainnet uses `L1=mainnet` with `GATEWAY_URL_ARB`.
