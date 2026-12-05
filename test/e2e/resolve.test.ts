@@ -89,8 +89,15 @@ describe('resolution through storage proofs', () => {
     await setBobRecords();
     await l2('clearRecords', [namehash(BOB)]);
     const { client, ur } = env;
-    expect(await client.getEnsText({ name: BOB, key: 'url', universalResolverAddress: ur })).toBeNull();
-    expect(await client.getEnsAddress({ name: BOB, universalResolverAddress: ur })).toBeNull();
+    // strict paths: a revert must throw, not read as "no record"
+    const text = await urResolve(BOB, textCall(BOB, 'url'));
+    expect(decodeFunctionResult({ abi: profiles, functionName: 'text', data: text })).toBe('');
+    const addr = await urResolve(BOB, addrCall(BOB));
+    expect(decodeFunctionResult({ abi: profiles, functionName: 'addr', args: [namehash(BOB)], data: addr })).toBe(
+      zeroAddress,
+    );
+    expect(await client.getEnsText({ name: BOB, key: 'url', universalResolverAddress: ur, strict: true })).toBeNull();
+    expect(await client.getEnsAddress({ name: BOB, universalResolverAddress: ur, strict: true })).toBeNull();
     const ch = await urResolve(BOB, contenthashCall(BOB));
     expect(decodeFunctionResult({ abi: profiles, functionName: 'contenthash', data: ch })).toBe('0x');
   });
@@ -170,6 +177,30 @@ describe('resolution through storage proofs', () => {
     });
     const { client, ur } = env;
     expect(await client.getEnsText({ name: 'solo.eth', key: 'url', universalResolverAddress: ur })).toBe('solo-url');
-    expect(await client.getEnsText({ name: 'sub.solo.eth', key: 'url', universalResolverAddress: ur })).toBeNull();
+    // descendant is uncovered: the resolver answers the empty encoding itself (no revert, no
+    // OffchainLookup) — checked with a raw eth_call, which cannot follow CCIP-Read
+    const subText = textCall('sub.solo.eth', 'url');
+    const raw = (await client.request({
+      method: 'eth_call',
+      params: [
+        {
+          to: env.resolver,
+          data: encodeFunctionData({
+            abi: abis.resolver,
+            functionName: 'resolve',
+            args: [dnsEncode('sub.solo.eth'), subText],
+          }),
+        },
+        'latest',
+      ],
+    })) as Hex;
+    const [inner] = decodeAbiParameters([{ type: 'bytes' }], raw);
+    expect(decodeFunctionResult({ abi: profiles, functionName: 'text', data: inner })).toBe('');
+    // and through URv2 on strict paths
+    const viaUr = await urResolve('sub.solo.eth', subText);
+    expect(decodeFunctionResult({ abi: profiles, functionName: 'text', data: viaUr })).toBe('');
+    expect(
+      await client.getEnsText({ name: 'sub.solo.eth', key: 'url', universalResolverAddress: ur, strict: true }),
+    ).toBeNull();
   });
 });
