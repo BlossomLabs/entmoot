@@ -1,0 +1,7 @@
+{
+  "name": "unruggable-durin",
+  "private": true,
+  "scripts": {
+    "test:contracts": "cd contracts && forge test"
+  }
+}
