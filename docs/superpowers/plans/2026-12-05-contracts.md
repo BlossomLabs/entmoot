@@ -18,7 +18,7 @@
 - ENSv2 role constants: `ROLE_SET_SUBREGISTRY = 1 << 20`, `ROLE_SET_RESOLVER = 1 << 24`, `ROOT_RESOURCE = 0`. `PermissionedRegistry.roles(anyId, account)` already includes operator approvals and handles expiry via resource versioning.
 - `MAX_OVERRIDE = 7 days`.
 - Verifier params: OP Mainnet `OPFaultVerifier` `minAgeSec = 3600`, `allowedGameTypes = []`, `allowedProposers = []`; Arbitrum One `ArbitrumVerifier` `minAgeBlocks = 300`, `isBoLD = true`; windows = Unruggable's `defaultWindow` for that rollup. Sepolia (my call, "relaxed"): OP Sepolia `minAgeSec = 600`, Arbitrum Sepolia `minAgeBlocks = 50`. Every verifier has `renounceOwnership()` called in the same deploy script.
-- Sepolia ENSv2 (contracts-v2 `48b3e2d` `deployments/sepolia`): `RootRegistry 0x11b5bfbe9078d826b1edbdd1cfc12f5828d9f50c`, `UniversalResolverV2 0x85edf8b6b7d4211e2b07aa687506b746357b92cf`. Re-check before deploying.
+- ENSv2 (canonical, https://docs.ens.domains/learn/deployments): Sepolia `RootRegistry 0xb458d6a3a77919449d03e7a6903c26827c1ec43f`, `UniversalResolverV2 0x24e1d8e068620b647ca097f961a61055f4f42d72`; Mainnet `RootRegistry 0x2553c09be6447beffdb86fa622ad41fb8f77a91e`, `UniversalResolverV2 0x06fdd07f007adac667177b46ab2eb9a75132cfd5`. (Supersedes the contracts-v2 repo deployments/sepolia root 0x11b5bfbe9078d826b1edbdd1cfc12f5828d9f50c.)
 - v1 chains: OP + Arbitrum (and their Sepolias) only.
 - Repo layout per spec §10: `contracts/` (Foundry), `gateway/`, `test/e2e/`, root `package.json` (bun). The SPA in `app/` belongs to plan 2.
 
