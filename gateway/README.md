@@ -54,7 +54,10 @@ curl localhost:8000/                  # served chains
 ```
 
 Tests: `bun run test:gateway` (HTTP layer, offline) and `bun run test:mainnet` (mainnet fork + live
-Arbitrum One through this app, real proofs).
+Arbitrum One through this app, real proofs). `TEST_GATEWAY_URL=https://unruggable-durin.blossom.deno.net bun run test:mainnet`
+runs the same test against the hosted gateway.
+
+Hosted: https://unruggable-durin.blossom.deno.net (`/arb`).
 
 ## Pointing a verifier at your gateway
 

@@ -133,14 +133,24 @@ run('mainnet fork + Arbitrum One (real proofs)', () => {
       .extend(walletActions);
     [deployer] = await client.getAddresses();
 
-    // gateway: the deployed Hono app (gateway/app.ts), L1 = the fork, L2 = live Arbitrum One
+    // gateway: the deployed Hono app (gateway/app.ts), L1 = the fork, L2 = live Arbitrum One.
+    // TEST_GATEWAY_URL=<origin> uses a hosted gateway instead (it reads real mainnet, which matches the
+    // fork while the fork is fresh).
+    const hosted = process.env.TEST_GATEWAY_URL?.replace(/\/+$/, '');
     const gwEnv: Record<string, string> = { RPC_URL_MAINNET: rpcUrl, RPC_URL_ARB: RPC_L2! };
-    const app = createApp((k) => gwEnv[k]);
-    const gwPort = await freePort();
-    const server = serve({ fetch: app.fetch, port: gwPort, hostname: '127.0.0.1' });
-    gatewayUrl = `http://127.0.0.1:${gwPort}/arb`;
-    shutdownGateway = () => new Promise<void>((res) => server.close(() => res()));
-    const health = await (await fetch(`http://127.0.0.1:${gwPort}/`)).json();
+    let origin: string;
+    if (hosted) {
+      origin = hosted;
+      shutdownGateway = async () => {};
+    } else {
+      const app = createApp((k) => gwEnv[k]);
+      const gwPort = await freePort();
+      const server = serve({ fetch: app.fetch, port: gwPort, hostname: '127.0.0.1' });
+      origin = `http://127.0.0.1:${gwPort}`;
+      shutdownGateway = () => new Promise<void>((res) => server.close(() => res()));
+    }
+    gatewayUrl = `${origin}/arb`;
+    const health = await (await fetch(`${origin}/`)).json();
     expect(Object.keys(health.chains)).toEqual(['arb']);
 
     // our ownerless ArbitrumVerifier (chains.json mainnet params) + resolver (Arbitrum only, chainKey 0)
