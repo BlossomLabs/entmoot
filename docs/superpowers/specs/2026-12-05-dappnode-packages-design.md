@@ -10,7 +10,7 @@ DAppNode publishes its packages through Aragon's package manager (APM) on Ethere
 
 This project is a modern package manager for DAppNode, built by Blossom Labs and offered to DAppNode:
 
-- Every package version is an ENS name whose contenthash is the release, e.g. `v3-0-29.prysm.dnp.blossomlabs.eth` → `ipfs://Qm…`.
+- Every package version is an ENS name whose contenthash is the release, e.g. `v3-0-29.prysm.dnp.dappnode.blossomlabs.eth` → `ipfs://Qm…`.
 - The package contracts live on Arbitrum (publishing costs fractions of a cent) and are resolved on Ethereum with storage proofs through Unruggable Gateways. Anyone can run the gateway; it cannot lie.
 - Who may publish is configured with standard OpenZeppelin roles.
 - Blossom copies APM's full history and keeps it in sync, holding all roles until DAppNode migrates. Then the roles move to DAppNode and APM can be retired.
@@ -19,12 +19,12 @@ This project is a modern package manager for DAppNode, built by Blossom Labs and
 
 - **Blossom Labs (now):** holds every role, imports APM's history, runs the copy bot that mirrors new APM releases.
 - **DAppNode (after migration):** holds the roles, publishes new versions directly on Arbitrum, curates the `dnp` registry, decides how open `public` is.
-- **Anyone:** resolves `v1-0-0.<package>.<namespace>.blossomlabs.eth` with any ENS-aware client and gets a contenthash that Ethereum verified against Arbitrum state.
+- **Anyone:** resolves `v1-0-0.<package>.<namespace>.dappnode.blossomlabs.eth` with any ENS-aware client and gets a contenthash that Ethereum verified against Arbitrum state.
 
 ## 3. Goals, non-goals, anti-goals
 
 **Goals**
-1. All APM packages and versions from `dnp.dappnode.eth` and `public.dappnode.eth` are on Arbitrum and resolvable as ENS names under `dnp.blossomlabs.eth` and `public.blossomlabs.eth`.
+1. All APM packages and versions from `dnp.dappnode.eth` and `public.dappnode.eth` are on Arbitrum and resolvable as ENS names under `dnp.dappnode.blossomlabs.eth` and `public.dappnode.blossomlabs.eth`.
 2. New APM releases appear here automatically until DAppNode migrates.
 3. Publishing permissions are OpenZeppelin `AccessControl` roles, handed over to DAppNode without redeploying anything.
 4. A published version can never change, for anyone, ever.
@@ -65,7 +65,7 @@ The user also chose: **Blossom copies the packages and holds the keys until DApp
 ## 6. Names
 
 ```
-<version-or-tag>.<package>.<namespace>.blossomlabs.eth
+<version-or-tag>.<package>.<namespace>.dappnode.blossomlabs.eth
   v3-0-29        .prysm    .dnp
   latest         .nethermind.public
 ```
@@ -85,7 +85,7 @@ Solidity, Foundry, OpenZeppelin v5. All contracts are **non-upgradeable**: imple
 Adapted from 2022 `Registry`.
 
 - **Roles** (`AccessControlEnumerable`): `DEFAULT_ADMIN_ROLE`, `ADD_PACKAGE_ROLE`, `SET_STATUS_ROLE`, `SET_LIST_ROLE`. `SET_REPO_ROLE` and `setPackageRepo` are **removed**.
-- **Kept from 2022:** `registryName` (e.g. `dnp.blossomlabs.eth`), sequential `packages[idx] = {flags, repo, name}`, `getPackageCount()`, `getPackage(name)`, status flags (`setPackageStatus`), packed ordered `packageList` (`setList`), `addPackageAnyAddress` switch, events.
+- **Kept from 2022:** `registryName` (e.g. `dnp.dappnode.blossomlabs.eth`), sequential `packages[idx] = {flags, repo, name}`, `getPackageCount()`, `getPackage(name)`, status flags (`setPackageStatus`), packed ordered `packageList` (`setList`), `addPackageAnyAddress` switch, events.
 - **Lookup by label:** `packageIdxByName` is keyed by `keccak256(bytes(name))` (= the ENS labelhash), which the 2022 code already does. The L1 resolver reads `packageIdxByName[labelhash]` then `packages[idx].repo`.
 - **Package creation:** `newPackage(name, admin, publisher, flags)` clones `PackageRepo`, initializes it with the given role holders, and records it. `newPackageWithVersions(name, admin, publisher, flags, versions[], latest)` does the same and publishes versions in the same transaction (used by the import). The 2022 `addPackage(name, existingRepo)` is **removed**: every repo must be a clone this registry created, so its code is known.
 - Names are validated (§6) and can never be reassigned.
@@ -110,13 +110,13 @@ Adapted from 2022 `Repo`.
 - **Trust before migration (accepted):** Blossom can add packages and versions, set flags, ordering and tags. It **cannot** change or remove any existing version or package.
 - **Handover:** the Safe grants DAppNode's address(es) the roles, then the Safe and bot renounce theirs. `AccessControlEnumerable` lets anyone check on-chain that no Blossom address is left. A script batches this over all repos.
 - After handover, DAppNode decides whether `public` becomes open (`addPackageAnyAddress`).
-- **ENS names:** at the handover, Blossom also transfers `dnp.blossomlabs.eth` and `public.blossomlabs.eth` (their ENSv2 roles) to DAppNode. Until then, whoever controls them can repoint every package name; this is accepted for the prototype phase and not built now (decided by the user: this is a prototype).
+- **ENS names:** at the handover, Blossom also transfers `dappnode.blossomlabs.eth` (its ENSv2 roles) to DAppNode. Until then, whoever controls it can repoint every package name; this is accepted for the prototype phase and not built now (decided by the user: this is a prototype).
 
 ## 8. Ethereum: `UnruggablePackageResolver`
 
 A second admin-less L1 resolver, separate from `UnruggableDurinResolver` (which is reviewed and ready to deploy, and stays unchanged).
 
-- **Construction (immutable):** ENSv2 root registry is **not** needed. Constructor takes the Arbitrum verifier and a fixed table of `(namespace label, Arbitrum PackageRegistry address)`, e.g. `"dnp" → 0x…`. The namespace is matched by the label just above the package, **whatever parent it sits under**: `v1-0-0.prysm.dnp.blossomlabs.eth` and, later, `v1-0-0.prysm.dnp.dappnode.eth` resolve identically if DAppNode points `dnp.dappnode.eth` at this resolver. Anyone pointing their own `dnp.<x>` at it only gets the same public data. Adding a namespace means a new deployment. No config, no overrides, no ENSv2 permission check (nothing is writable).
+- **Construction (immutable):** ENSv2 root registry is **not** needed. Constructor takes the Arbitrum verifier and a fixed table of `(namespace label, Arbitrum PackageRegistry address)`, e.g. `"dnp" → 0x…`. The namespace is matched by the label just above the package, **whatever parent it sits under**: `v1-0-0.prysm.dnp.dappnode.blossomlabs.eth` and, later, `v1-0-0.prysm.dnp.dappnode.eth` resolve identically if DAppNode points `dnp.dappnode.eth` at this resolver. Anyone pointing their own `dnp.<x>` at it only gets the same public data. Adding a namespace means a new deployment. No config, no overrides, no ENSv2 permission check (nothing is writable).
 - **Interfaces:** `IExtendedResolver.resolve(name, data)` via CCIP-Read with `GatewayFetchTarget`, ERC-165, ERC-7996 advertised with no features (same as the Durin resolver, so UniversalResolverV2 calls profiles directly). `multicall` of supported profiles as in the Durin resolver.
 - **Name handling:** walk the DNS-encoded name until a suffix matches a namespace in the table.
   - `<label>.<package>.<namespace>`: look up the package repo, then `label` as a version; if none, as a tag (tag → version index → contenthash).
@@ -132,7 +132,7 @@ A second admin-less L1 resolver, separate from `UnruggableDurinResolver` (which 
 
 The owner of `blossomlabs.eth`:
 1. Gives `blossomlabs.eth` a subregistry (it has none).
-2. Registers `dnp` and `public` in it, each with `UnruggablePackageResolver` as resolver. The resolver answers every name below them because UniversalResolverV2 uses the deepest resolver found.
+2. Registers `dappnode` in it with `UnruggablePackageResolver` as resolver. `dnp` and `public` need no ENS entries of their own: UniversalResolverV2 uses the deepest resolver found, so this one resolver answers every name below `dappnode.blossomlabs.eth`, and it recognizes `dnp`/`public` by label (§8).
 3. Leaves `blossomlabs.eth`'s own resolver (website) untouched.
 
 How to create the subregistry with ENSv2's deployed tooling (factory, ENS app) is for the builder to find out; it must be the standard ENSv2 user registry, not something we write.
@@ -156,7 +156,7 @@ Estimates from storage, to be replaced by measured numbers from tests.
 | Arbitrum: 273 packages | ~70M | ~$1.90 |
 | Arbitrum: 3,115 versions | ~470M | ~$12.50 |
 | Ethereum: resolver | ~4M | ~$1.60 |
-| Ethereum: subregistry + `dnp`, `public` | ~1M | ~$0.40 |
+| Ethereum: subregistry + `dappnode` | ~1M | ~$0.40 |
 | Each new version (Arbitrum) | ~150k | ~$0.004 |
 
 ## 11. Repository layout
@@ -176,7 +176,7 @@ In this repo:
 
 ## 13. Decided vs. left to the builder
 
-**Decided with the user:** approach A; Blossom copies and holds keys until migration; no Durin; namespaces `dnp` and `public` under `blossomlabs.eth`; version labels `v<major>-<minor>-<patch>`; one contenthash per version; tags as names; non-upgradeable clones; `SET_REPO_ROLE` dropped; bulk import; separate L1 resolver without overrides.
+**Decided with the user:** approach A; Blossom copies and holds keys until migration; no Durin; namespaces `dnp` and `public` under `dappnode.blossomlabs.eth`; at handover `dappnode.blossomlabs.eth` goes to DAppNode; version labels `v<major>-<minor>-<patch>`; one contenthash per version; tags as names; non-upgradeable clones; `SET_REPO_ROLE` dropped; bulk import; separate L1 resolver without overrides.
 
 **My calls (check while reading):** `AccessControlEnumerable` (so the handover is checkable on-chain); `addPackage(existing repo)` removed; the version/tag/package character rules and lengths in §6; `latest` not moved implicitly; bare package name resolves to `latest`; contenthash is the only record; resolver ignores flags; unknown names return empty; IPFS and Swarm only; the L1 resolver needs no ENSv2 permission check; namespaces matched by label under any parent; mirror hosted on Deno Deploy cron; import from a local key after a fork dry run; skip malformed APM entries; launch order Arbitrum → fork test → mainnet.
 
