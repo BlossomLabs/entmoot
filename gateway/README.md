@@ -4,61 +4,73 @@
 the stock Unruggable gateway (`@unruggable/gateways`) pointed at the L1/L2 RPCs; its responses are
 verified on L1 by the ownerless verifiers deployed from `contracts/script`, so a gateway cannot lie.
 
-`gateway/serve.ts` is a thin wrapper equivalent to unruggable-gateways' `bun run serve <chain> <port>`
-with parameters read from `contracts/script/chains.json`, so they always match the deployed verifier:
+The gateway is a small Hono app (`gateway/app.ts`) wrapping the stock Unruggable `Gateway`, with
+rollup parameters read from `contracts/script/chains.json` so they always match the deployed verifier
+(`gateway/rollup.ts` aborts if Unruggable's rollup address differs from `chains.json`). One app serves
+every chain that is enabled in `chains.json` and has both RPC URLs set, each at its own path:
 
-> **Deployed chains: Arbitrum only** (`enabled: true` in `chains.json`). OP targets (`op`, `op-sepolia`)
-> are kept for later but are NOT currently usable, see "Known limitations".
+> **Deployed chains: Arbitrum only** (`enabled: true` in `chains.json`). OP routes (`/op`, `/op-sepolia`)
+> stay off until OP is enabled, see "Known limitations".
 
-| target        | rollup                            | min age (matches verifier) | other flags |
-|---------------|-----------------------------------|----------------------------|-------------|
-| `op`          | OP Mainnet, `OPFaultRollup`       | 3600 s                     | no `--gameTypes` (empty: the respected game type, or one that was respected when the game was created, per `OPFaultGameFinder`), no proposer filter |
-| `op-sepolia`  | OP Sepolia, `OPFaultRollup`       | 600 s                      | same |
-| `arb`         | Arbitrum One, `BoLDRollup`        | 300 L1 blocks              | |
-| `arb-sepolia` | Arbitrum Sepolia, `BoLDRollup`    | 50 L1 blocks               | |
+| path           | rollup                            | min age (matches verifier) | env |
+|----------------|-----------------------------------|----------------------------|-----|
+| `/arb`         | Arbitrum One, `BoLDRollup`        | 300 L1 blocks              | `RPC_URL_MAINNET`, `RPC_URL_ARB` |
+| `/arb-sepolia` | Arbitrum Sepolia, `BoLDRollup`    | 50 L1 blocks               | `RPC_URL_SEPOLIA`, `RPC_URL_ARB_SEPOLIA` |
+| `/op`          | OP Mainnet, `OPFaultRollup` (off) | 3600 s                     | `RPC_URL_MAINNET`, `RPC_URL_OP` |
+| `/op-sepolia`  | OP Sepolia, `OPFaultRollup` (off) | 600 s                      | `RPC_URL_SEPOLIA`, `RPC_URL_OP_SEPOLIA` |
 
-Anchor State Registry / Rollup addresses come from Unruggable's TS configs; `serve.ts` aborts on
-start if they differ from `chains.json`.
+- `GET /` lists the served chains and their parameters (health check).
+- `POST /<chain>` takes CCIP-Read JSON `{sender, data}` and answers `{data}` (raw, unsigned
+  `proveRequest` protocol). CORS is open (`*`), as CCIP-Read clients call it from browsers.
 
-## Run
+The verifier URL for a chain is `<origin>/<chain>`, e.g. `https://<your-app>.deno.net/arb`.
+
+## Deploy (Deno Deploy)
+
+Same pattern as a Hono app on Deno Deploy connected to the GitHub repo (Deploy builds and deploys
+`main` itself; no deploy job):
+
+| Setting         | Value                                                         |
+| --------------- | ------------------------------------------------------------- |
+| Root directory  | `/`                                                           |
+| Install command | `deno i`                                                      |
+| Build command   | (none)                                                        |
+| Entrypoint      | `gateway/main.ts`                                             |
+| Env             | `RPC_URL_MAINNET`, `RPC_URL_ARB` (archive/proof-capable; dRPC works for both) |
+
+The RPC URLs carry the provider key and stay server-side: the gateway never returns them. The
+gateway is public; anyone can make it spend RPC calls, so watch the provider's usage. Commits and
+proofs are cached in memory per isolate.
+
+## Run locally
 
 RPC URLs can live in a git-ignored `.env` at the repo root (`contracts/.env` links to it, so forge
-fork tests and scripts pick it up; bun loads it too). Keep values quoted (dRPC URLs contain `&`).
+fork tests and scripts pick it up; bun and deno load it too). Keep values quoted (dRPC URLs contain `&`).
 
 ```sh
-bun install
-export RPC_URL_SEPOLIA=...      # L1 RPC, must support eth_getProof with historical depth
-export RPC_URL_ARB_SEPOLIA=...  # L2 RPC, must support eth_getProof
-PORT=8000 bun run gateway:arb-sepolia    # or gateway:arb (gateway:op | gateway:op-sepolia: on hold)
+deno task gateway                     # Deno, like Deploy (PORT=8000 by default)
+bun run gateway                       # or Bun
+curl localhost:8000/                  # served chains
 ```
 
-Required env per target:
-
-| target        | env |
-|---------------|-----|
-| `op`          | `RPC_URL_MAINNET`, `RPC_URL_OP` |
-| `arb`         | `RPC_URL_MAINNET`, `RPC_URL_ARB` |
-| `op-sepolia`  | `RPC_URL_SEPOLIA`, `RPC_URL_OP_SEPOLIA` |
-| `arb-sepolia` | `RPC_URL_SEPOLIA`, `RPC_URL_ARB_SEPOLIA` |
-
-Port: second CLI argument or `PORT` (default 8000). The server speaks the raw (unsigned)
-`proveRequest` protocol; put it behind TLS and publish the URL.
+Tests: `bun run test:gateway` (HTTP layer, offline) and `bun run test:mainnet` (mainnet fork + live
+Arbitrum One through this app, real proofs).
 
 ## Pointing a verifier at your gateway
 
 Verifier URLs are fixed at deploy time (verifiers are ownerless). To use a different gateway, set a
 per-name URL list on the resolver with `setGatewayURLs(name, urls)` (name owner), or deploy a new
-verifier set. Deploy-time URLs come from `GATEWAY_URL_<CHAIN>` of each enabled chain
+verifier set. Deploy-time URLs come from `GATEWAY_URL_<CHAIN>` of each enabled chain, e.g.
+`GATEWAY_URL_ARB=https://<your-app>.deno.net/arb`
 (`GATEWAY_URL_ARB`, `GATEWAY_URL_ARB_SEPOLIA`; `GATEWAY_URL_OP*` once OP is enabled), which
 `DeployVerifiers` requires.
 
 ## Smoke test
 
-```sh
-curl -s localhost:8000 -X POST -d '{"sender":"0x0000000000000000000000000000000000000001","data":"0x..."}'
-```
-where `data` is an ABI-encoded `proveRequest(bytes context, (bytes))` (see `GATEWAY_ABI` in
-`@unruggable/gateways`); a 200 `{ "data": "0x..." }` is the proof witness.
+`POST /arb` with `data` = `proveRequest(bytes context, (bytes ops))`: for Arbitrum the context is
+`abi.encode(L1 block number - 300)` (what `ArbitrumVerifier.getLatestContext()` returns), and `ops`
+an encoded `GatewayRequest`. Measured 2026-12-05 under Deno against mainnet + Arbitrum One via dRPC:
+a one-slot proof is ~16 KB, ~1.2 s cold, ~10 ms cached; a 200 `{ "data": "0x..." }` is the witness.
 
 ## Known limitations
 

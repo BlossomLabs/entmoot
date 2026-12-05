@@ -5,16 +5,16 @@
   "scripts": {
     "test:contracts": "cd contracts && forge test",
     "test:e2e": "forge build --root contracts && vitest run test/e2e",
-    "gateway:op": "bun gateway/serve.ts op",
-    "gateway:arb": "bun gateway/serve.ts arb",
-    "gateway:op-sepolia": "bun gateway/serve.ts op-sepolia",
-    "gateway:arb-sepolia": "bun gateway/serve.ts arb-sepolia",
-    "test:mainnet": "forge build --root contracts && vitest run --config vitest.mainnet.config.ts"
+    "test:mainnet": "forge build --root contracts && vitest run --config vitest.mainnet.config.ts",
+    "gateway": "bun --env-file=.env gateway/main.ts",
+    "test:gateway": "vitest run --config vitest.gateway.config.ts"
   },
   "devDependencies": {
+    "@hono/node-server": "^2.1.11",
     "@namestone/ezccip": "^0.1.2",
     "@unruggable/gateways": "1.3.5",
     "ethers": "^6.17.0",
+    "hono": "^4.13.23",
     "prool": "^0.3.0",
     "viem": "^2.58.10",
     "vitest": "^5.1.2"

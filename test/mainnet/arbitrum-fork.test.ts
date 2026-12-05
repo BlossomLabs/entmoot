@@ -27,9 +27,8 @@ import {
 } from 'viem';
 import { mainnet } from 'viem/chains';
 import { labelhash, namehash } from 'viem/ens';
-import { JsonRpcProvider } from 'ethers';
-import { serve } from '@namestone/ezccip/serve';
-import { BoLDRollup, Gateway } from '@unruggable/gateways';
+import { serve } from '@hono/node-server';
+import { createApp } from '../../gateway/app';
 import { BATCH_GATEWAY, abis, artifact, dnsEncode, expectRevert } from '../e2e/setup';
 
 const RPC_L1 = process.env.RPC_URL_MAINNET;
@@ -99,8 +98,6 @@ run('mainnet fork + Arbitrum One (real proofs)', () => {
   let verifier: Address;
   let gatewayUrl: string;
   let shutdownGateway: () => Promise<void>;
-  let provider1: JsonRpcProvider;
-  let provider2: JsonRpcProvider;
   let deployer: Address;
 
   async function send(tx: any) {
@@ -136,14 +133,15 @@ run('mainnet fork + Arbitrum One (real proofs)', () => {
       .extend(walletActions);
     [deployer] = await client.getAddresses();
 
-    // gateway: stock Unruggable BoLD rollup, same min age as the verifier, L1 = the fork
-    provider1 = new JsonRpcProvider(rpcUrl, 1, { staticNetwork: true });
-    provider2 = new JsonRpcProvider(RPC_L2!, 42161, { staticNetwork: true });
-    const rollup = new BoLDRollup({ provider1, provider2 }, BoLDRollup.arb1MainnetConfig, ARB.minAge);
-    expect((await rollup.Rollup.getAddress()).toLowerCase()).toBe(ARB.rollupAddress.toLowerCase());
-    const ccip = await serve(new Gateway(rollup), { protocol: 'raw', log: false });
-    gatewayUrl = ccip.endpoint;
-    shutdownGateway = () => ccip.shutdown();
+    // gateway: the deployed Hono app (gateway/app.ts), L1 = the fork, L2 = live Arbitrum One
+    const gwEnv: Record<string, string> = { RPC_URL_MAINNET: rpcUrl, RPC_URL_ARB: RPC_L2! };
+    const app = createApp((k) => gwEnv[k]);
+    const gwPort = await freePort();
+    const server = serve({ fetch: app.fetch, port: gwPort, hostname: '127.0.0.1' });
+    gatewayUrl = `http://127.0.0.1:${gwPort}/arb`;
+    shutdownGateway = () => new Promise<void>((res) => server.close(() => res()));
+    const health = await (await fetch(`http://127.0.0.1:${gwPort}/`)).json();
+    expect(Object.keys(health.chains)).toEqual(['arb']);
 
     // our ownerless ArbitrumVerifier (chains.json mainnet params) + resolver (Arbitrum only, chainKey 0)
     const libs = {
@@ -170,8 +168,6 @@ run('mainnet fork + Arbitrum One (real proofs)', () => {
 
   afterAll(async () => {
     await shutdownGateway?.().catch(() => {});
-    provider1?.destroy();
-    provider2?.destroy();
     await anvil?.stop().catch(() => {});
   });
 
