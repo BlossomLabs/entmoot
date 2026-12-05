@@ -75,6 +75,7 @@ The user also chose: **Blossom copies the packages and holds the keys until DApp
 - **Allowed version strings (v1):** characters `[0-9a-z.-]`, starting with a digit, 1–60 chars. The contract derives the label and **rejects a version whose label already exists**, so two strings that map to the same label (`2.0.0-beta.0` vs `2.0.0-beta-0`) can't both be published; first wins.
 - **Tag label:** `[a-z0-9-]`, 1–32 chars, and must **not** start with `v` followed by a digit, so tags and versions never collide. Default tag: `latest`.
 - **Allowed package names:** `[a-z0-9-]`, 1–63 chars (DNS label). All 273 APM names fit; the import reports any that don't.
+- **ENSIP-15:** a label with `-` at both index 2 and 3 (e.g. `xn--…`) is not normalizable, so package names, tags, and versions whose derived label would have it (`1.-a` → `v1--a`) are rejected. APM versions are `x.y.z` integers (labels `vX-Y-Z`), so they never hit this; the mirror skips such package names as `invalid package name`.
 
 ## 7. Arbitrum contracts
 
@@ -86,25 +87,29 @@ Adapted from 2022 `Registry`.
 
 - **Roles** (`AccessControlEnumerable`): `DEFAULT_ADMIN_ROLE`, `ADD_PACKAGE_ROLE`, `SET_STATUS_ROLE`, `SET_LIST_ROLE`. `SET_REPO_ROLE` and `setPackageRepo` are **removed**.
 - **Kept from 2022:** `registryName` (e.g. `dnp.dappnode.blossomlabs.eth`), sequential `packages[idx] = {flags, repo, name}`, `getPackageCount()`, `getPackage(name)`, status flags (`setPackageStatus`), packed ordered `packageList` (`setList`), `addPackageAnyAddress` switch, events.
-- **Lookup by label:** `packageIdxByName` is keyed by `keccak256(bytes(name))` (= the ENS labelhash), which the 2022 code already does. The L1 resolver reads `packageIdxByName[labelhash]` then `packages[idx].repo`.
+- **Lookup by label:** `packageIdxByName` is keyed by `keccak256(bytes(name))` (= the ENS labelhash), which the 2022 code already does. For proofs the registry also keeps `repoByLabel[labelhash] → repo` (slot 6); the L1 resolver reads only that, never `packages[idx]`. Slots 0–7 are pinned: slot 6 `repoByLabel`, slot 7 `_texts`.
 - **Package creation:** `newPackage(name, admin, publisher, flags)` clones `PackageRepo`, initializes it with the given role holders, and records it. `newPackageWithVersions(name, admin, publisher, flags, versions[], latest)` does the same and publishes versions in the same transaction (used by the import). The 2022 `addPackage(name, existingRepo)` is **removed**: every repo must be a clone this registry created, so its code is known.
 - Names are validated (§6) and can never be reassigned.
-- **Namespace text records:** `setText(key, value)` by `DEFAULT_ADMIN_ROLE`, `text(key)` view; stored as `texts[keccak256(key)] → string`. These are the text records of the namespace name (`dnp.dappnode.blossomlabs.eth`). Empty value = unset.
+- **Namespace text records:** `setText(key, value)` by `DEFAULT_ADMIN_ROLE`, `text(key)` view; stored as `_texts[keccak256(key)] → string` (slot 7). These are the text records of the namespace name (`dnp.dappnode.blossomlabs.eth`). Empty value = unset.
 
 ### 7.2 `PackageRepo` (one per package, clone)
 
 Adapted from 2022 `Repo`.
 
 - **Roles:** `DEFAULT_ADMIN_ROLE`, `CREATE_VERSION_ROLE`.
-- **Storage:**
-  - `versions`: array of `{string version; bytes contenthash}` in publish order (index 0 = first version). For imports, the order is APM's version id order.
-  - `versionIdxByLabel[bytes32 labelhash] → index + 1`.
-  - `tags[bytes32 taglabelhash] → version index + 1`.
+- **Storage** (slots 0–5 pinned; slots 2–4 are read by storage proof from L1):
+  - slot 0 `_labels`: `bytes32[]` of version labelhashes in publish order (index 0 = first version). For imports, the order is APM's version id order.
+  - slot 1 `_versionOf[bytes32 versionLabelhash] → string version`.
+  - slot 2 `_contenthashOf[bytes32 versionLabelhash] → bytes contenthash`.
+  - slot 3 `_tags[bytes32 tagLabelhash] → bytes32 versionLabelhash` (zero = unset).
+  - slot 4 `_texts[keccak256(key)] → string` (package text records).
+  - slot 5 `registry` (the creating registry).
+  - The version labelhash is `keccak256` of the version's label (`v` + version with `.` → `-`, §6), so the L1 resolver needs no index: a version label hashes straight to its contenthash slot.
 - **Write functions** (`CREATE_VERSION_ROLE`): `newVersion(version, contenthash)`, `newVersions(Version[])` for batches, `setTag(tag, version)`. Publishing does **not** move `latest` implicitly; the publisher (or bot) sets it, mirroring APM's `getLatest`.
 - **No function changes or deletes a version.** Tags can move.
 - **Package text records:** `setText(key, value)` by the repo's `DEFAULT_ADMIN_ROLE`, `text(key)` view, same storage shape as the registry's. They're the text records of the package name (`prysm.dnp.dappnode.blossomlabs.eth`) and can change; they're metadata, not releases. Uses: `description`, `url`, `avatar`, `com.github`, and ENSIP-26 agent records (`agent-context`, `agent-endpoint[mcp]`, …). Version and tag names have no text records.
 - **Contenthash:** raw ENSIP-7 bytes, one per version (2022's list of URIs is dropped). Accepted codecs in v1: IPFS (`0xe3…`) and Swarm (`0xe4…`); anything else is rejected.
-- **Views:** `getVersionsCount()`, `getVersion(index)`, `getByVersion(string)`, `getTag(tag)`, for clients that read Arbitrum directly.
+- **Views:** `getVersionsCount()`, `getVersion(index)` (via `_labels[index]`), `getByVersion(string)`, `getTag(tag)`, for clients that read Arbitrum directly.
 
 ### 7.3 Roles at launch and handover
 
@@ -121,13 +126,13 @@ A second admin-less L1 resolver, separate from `UnruggableDurinResolver` (which 
 - **Construction (immutable):** ENSv2 root registry is **not** needed. Constructor takes the Arbitrum verifier and a fixed table of `(namespace label, Arbitrum PackageRegistry address)`, e.g. `"dnp" → 0x…`. The namespace is matched by the label just above the package, **whatever parent it sits under**: `v1-0-0.prysm.dnp.dappnode.blossomlabs.eth` and, later, `v1-0-0.prysm.dnp.dappnode.eth` resolve identically if DAppNode points `dnp.dappnode.eth` at this resolver. Anyone pointing their own `dnp.<x>` at it only gets the same public data. Adding a namespace means a new deployment. No config, no overrides, no ENSv2 permission check (nothing is writable).
 - **Interfaces:** `IExtendedResolver.resolve(name, data)` via CCIP-Read with `GatewayFetchTarget`, ERC-165, ERC-7996 advertised with no features (same as the Durin resolver, so UniversalResolverV2 calls profiles directly). `multicall` of supported profiles as in the Durin resolver.
 - **Name handling:** walk the DNS-encoded name until a suffix matches a namespace in the table.
-  - `<label>.<package>.<namespace>`: look up the package repo, then `label` as a version; if none, as a tag (tag → version index → contenthash).
+  - `<label>.<package>.<namespace>`: look up the package repo, then `label` as a version; if none, as a tag (tag labelhash → version labelhash → contenthash).
   - `<package>.<namespace>`: same as `latest.<package>.<namespace>`.
   - Parsing: find the right-most label that is a namespace in the table; 0 labels before it = the namespace name (text records only), 1 = `<package>`, 2 = `<version-or-tag>.<package>`. More labels before it, or no namespace label: no records.
   - Unknown package, version or tag: empty result (not a revert), like an unset record.
 - **Records:** `contenthash(node)` for version, tag and bare package names (bare = `latest`); `text(node, key)` for package names (repo texts) and namespace names (registry texts). Every other profile returns empty. `multicall` may mix both.
 - **Flags** (validated/banned) are **not** applied by the resolver; they're metadata for clients reading the registry.
-- **Proof request:** one `GatewayRequest` reading registry `repoByLabel[labelhash]` (a direct label → repo map kept for proofs) → repo `versionIdxByLabel` (or `tags`) → `versions[i].contenthash`; for `text`, registry or repo `texts[keccak256(key)]`. Storage layout is pinned to our implementation.
+- **Proof request:** one `GatewayRequest` reading registry `repoByLabel[packageLabelhash]` (slot 6, a direct label → repo map kept for proofs; zero = unknown package, the request exits early) → in the repo, for a `<label>.<package>` name both `_contenthashOf[labelhash]` (slot 2, `label` as a version) and `_contenthashOf[_tags[labelhash]]` (slot 3 then slot 2, `label` as a tag), the version taking precedence; for a bare `<package>` name `_contenthashOf[_tags[keccak256("latest")]]`. For `text`, registry `_texts[keccak256(key)]` (slot 7) or repo `_texts[keccak256(key)]` (slot 4). Storage layout is pinned to our implementation (slot tests in `PackageRegistry.t.sol` / `PackageRepo.t.sol`).
 - **Verifier and gateway:** the same ownerless Arbitrum verifier deployed for Unruggable Durin (deployed first, with the Durin deploy script and settings; if packages ever ship first, that script deploys it) and the same hosted gateway (`https://unruggable-durin.blossom.deno.net/arb`); no gateway changes. Freshness: ~2–3 h after an Arbitrum write (measured for Arbitrum One).
 
 ### 8.1 ENSv2 wiring on mainnet

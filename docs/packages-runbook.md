@@ -6,7 +6,7 @@ Config files: `contracts/script/packages.json` (admin, adder, registries; placeh
 
 ## 1. Durin verifier deployed
 
-`contracts/deployments/mainnet.json` must exist (written by `DeployVerifiers` on a real broadcast, `L1=mainnet`). The package resolver reuses `verifiers[0]`, the ownerless Arbitrum verifier. A `mainnet.dryrun.json` is not enough and is never read.
+`contracts/deployments/mainnet.json` must exist (written by `DeployVerifiers` on a real broadcast, `L1=mainnet`). The package resolver reuses the ownerless Arbitrum verifier: the entry of `verifiers` at the position of the enabled `arb` L2 among the enabled mainnet L2s of `script/chains.json` (index 0 while only `arb` is enabled). A `mainnet.dryrun.json` is not enough and is never read.
 
 ## 2. DeployPackages on Arbitrum One
 
@@ -16,10 +16,12 @@ Config files: `contracts/script/packages.json` (admin, adder, registries; placeh
 
 ## 3. Import from APM
 
-Export `REGISTRY_DNP`, `REGISTRY_PUBLIC` (from step 2) and `MIRROR_KEY` (needs ADD_PACKAGE_ROLE on both).
+Export `REGISTRY_DNP`, `REGISTRY_PUBLIC` (from step 2), `MIRROR_KEY` (the bot; needs ADD_PACKAGE_ROLE on both) and `MIRROR_ADMIN` (the Blossom Safe from step 2, `arb.admin`). Every mirrored repo is created with `MIRROR_ADMIN` as its DEFAULT_ADMIN_ROLE and the key only as its CREATE_VERSION_ROLE holder (spec §7.3).
+
+`import --live` and `sync` refuse unless all four are set, `MIRROR_ADMIN` is a valid address and is not the key's own address. Before writing anything they check on-chain that `MIRROR_ADMIN` holds DEFAULT_ADMIN_ROLE and the key holds ADD_PACKAGE_ROLE on both registries, and refuse otherwise.
 
 1. `bun run mirror:import import --fork` rehearses the whole import on an Arbitrum fork and verifies every contenthash against APM byte-for-byte. It must exit 0.
-2. `bun run mirror:import import --live --yes` runs it for real. Re-running is safe (it only adds what is missing).
+2. `bun run mirror:import import --live --yes [--chunk N]` runs it for real. Re-running is safe (it only adds what is missing). `--chunk` (default 64, else env `MIRROR_CHUNK`) is the number of versions per transaction; `mirror/out/report.json` records the one used.
 
 Measured on the fork: 283 transactions, ~510M gas (~$14 at 0.02 gwei, L1 data fee extra).
 
@@ -53,7 +55,7 @@ With the `blossomlabs.eth` owner key:
 
 ## 8. Deploy the mirror on Deno Deploy
 
-Separate project: `deno task mirror` (`mirror/main.ts`, `Deno.cron`). Env: `RPC_URL_MAINNET`, `RPC_URL_ARB`, `MIRROR_KEY`, `REGISTRY_DNP`, `REGISTRY_PUBLIC`. It stops being needed once DAppNode publishes directly.
+Separate project: `deno task mirror` (`mirror/main.ts`, `Deno.cron`). Env: `RPC_URL_MAINNET`, `RPC_URL_ARB`, `MIRROR_KEY`, `MIRROR_ADMIN` (required: the Blossom Safe that admins every new repo; never the key's address), `REGISTRY_DNP`, `REGISTRY_PUBLIC`; optional `MIRROR_CHUNK`. Each pass runs the same role pre-flight as step 3 and writes nothing if it fails. Each pass re-reads all of APM and both Arbitrum registries (about 1,000 mainnet calls plus `eth_getLogs` from block 0 every 10 minutes): size the RPC plan for that. It stops being needed once DAppNode publishes directly.
 
 ## 9. Handover (later)
 
@@ -64,10 +66,10 @@ bun --env-file=.env mirror/handover.ts --dnp $REGISTRY_DNP --public $REGISTRY_PU
   --from <current admin Safe> --admin <DAppNode admin> --publisher <DAppNode publisher> --out handover.safe.json
 ```
 
-Import `handover.safe.json` into the current admin's Safe (Transaction Builder) and execute. Per registry and per repo it grants the roles to DAppNode, removes every other member (the sender renounces, the rest are revoked), DEFAULT_ADMIN last. The batch is large (about 4 calls per registry and 3 per repo); split it if the Safe app complains. Then:
+Import `handover.safe.json` into the current admin's Safe (Transaction Builder) and execute. Per registry and per repo it first grants the roles to DAppNode, then revokes every other member, then the `--from` Safe renounces its own roles last (DEFAULT_ADMIN last within each group), so the Safe stays admin while it revokes. The batch is large (about 4 calls per registry and 3 per repo); split it if the Safe app complains. Then:
 
 ```
 bun --env-file=.env mirror/handover.ts --check --dnp $REGISTRY_DNP --public $REGISTRY_PUBLIC --admin <DAppNode admin> --publisher <DAppNode publisher>
 ```
 
-It lists every role member that is not the new admin or publisher and exits non-zero until the list is empty. Finally hand `dappnode.blossomlabs.eth` itself to DAppNode through ENSv2.
+It lists every role member that is not the new admin or publisher, every role that does not contain its new holder, and every contract without an admin, and exits non-zero until all three lists are empty. Finally hand `dappnode.blossomlabs.eth` itself to DAppNode through ENSv2.
