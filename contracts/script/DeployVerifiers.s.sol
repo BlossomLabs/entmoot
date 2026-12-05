@@ -32,6 +32,11 @@ contract DeployVerifiers is Script {
         string memory base = string.concat("$.", l1);
         require(json.keyExists(base), "DeployVerifiers: unknown L1");
 
+        require(
+            json.readAddress(string.concat(base, ".rootRegistry")) != address(0),
+            "DeployVerifiers: rootRegistry is a placeholder; fill in script/chains.json"
+        );
+
         EthVerifierHooks hooks = new EthVerifierHooks();
         OPFaultGameFinder finder = new OPFaultGameFinder();
 

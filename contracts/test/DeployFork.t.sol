@@ -41,11 +41,21 @@ contract DeployForkTest is Test {
         assertEq(IGatewayVerifier(v[1]).gatewayURLs()[0], "https://arb-sepolia-gateway.test");
 
         // live L1 state is readable through the deployed verifiers
+        // NOTE: this does NOT prove OP resolution works. OP games are currently respectedGameType 9
+        // (no l2BlockNumber()), so findGameIndex succeeds but gameAtIndex / proofs revert.
         assertGt(op.getLatestContext().length, 0);
         assertGt(arb.getLatestContext().length, 0);
 
         UnruggableDurinResolver r = new DeployResolver().deploy("sepolia", v);
         assertEq(r.chainCount(), 2);
+    }
+
+    function test_mainnetRootRegistryPlaceholderRefusesVerifierDeploy() public {
+        vm.setEnv("GATEWAY_URL_OP", "https://op-gateway.test");
+        vm.setEnv("GATEWAY_URL_ARB", "https://arb-gateway.test");
+        DeployVerifiers d = new DeployVerifiers();
+        vm.expectRevert(bytes("DeployVerifiers: rootRegistry is a placeholder; fill in script/chains.json"));
+        d.deploy("mainnet");
     }
 
     function test_mainnetRootRegistryPlaceholderRefusesDeploy() public {

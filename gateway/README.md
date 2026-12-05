@@ -7,6 +7,8 @@ verified on L1 by the ownerless verifiers deployed from `contracts/script`, so a
 `gateway/serve.ts` is a thin wrapper equivalent to unruggable-gateways' `bun run serve <chain> <port>`
 with parameters read from `contracts/script/chains.json`, so they always match the deployed verifier:
 
+> OP targets (`op`, `op-sepolia`) are NOT currently usable, see "Known limitations".
+
 | target        | rollup                            | min age (matches verifier) | other flags |
 |---------------|-----------------------------------|----------------------------|-------------|
 | `op`          | OP Mainnet, `OPFaultRollup`       | 3600 s                     | no `--gameTypes` (all), no proposer filter |
@@ -52,3 +54,37 @@ curl -s localhost:8000 -X POST -d '{"sender":"0x00000000000000000000000000000000
 ```
 where `data` is an ABI-encoded `proveRequest(bytes context, (bytes))` (see `GATEWAY_ABI` in
 `@unruggable/gateways`); a 200 `{ "data": "0x..." }` is the proof witness.
+
+## Known limitations
+
+- **OP is on hold.** OP Sepolia and OP Mainnet now use `respectedGameType` 9; those games expose
+  `l2SequenceNumber()` and have no `l2BlockNumber()`. Unruggable 1.3.5 (latest release) cannot use
+  them: the game finder selects such a game, then `gameAtIndex` and the gateway fail (500
+  `timeout _ensureRootClaim()`). OP resolution therefore fails today and OP deployment is ON HOLD
+  pending a decision. Arbitrum (BoLD) is unaffected.
+- **RPCs must be archive/proof-capable.** The gateway needs `eth_getProof` at historical blocks on
+  both L1 and L2. Public RPCs failed with "missing trie node"; use a provider with proof depth.
+
+## Pre-deploy checklist
+
+1. Confirm the canonical ENSv2 RootRegistry against https://docs.ens.domains/learn/deployments.
+   Sepolia currently has two live deployments: `0x11b5bfbe9078d826b1edbdd1cfc12f5828d9f50c`
+   (contracts-v2 `deployments/sepolia`, used in `chains.json`) and
+   `0xc960f7217d3643b525ef36bec8adf86953cd9ab8` (`sepolia-official-v1-20260525-r2`). Mainnet's
+   `rootRegistry` is a placeholder (0x0); both deploy scripts refuse to run until it is filled in.
+2. Do not deploy OP verifiers until the game type 9 limitation is resolved.
+3. Have gateways running and their public URLs ready.
+
+## Deploying (from `contracts/`)
+
+Never broadcast without an explicit go-ahead. Dry run first (no `--broadcast`), then broadcast:
+
+```sh
+export GATEWAY_URL_OP_SEPOLIA=https://... GATEWAY_URL_ARB_SEPOLIA=https://...
+L1=sepolia forge script script/DeployVerifiers.s.sol --rpc-url $SEPOLIA_RPC_URL --account <keystore>            # dry run
+L1=sepolia forge script script/DeployVerifiers.s.sol --rpc-url $SEPOLIA_RPC_URL --account <keystore> --broadcast
+L1=sepolia forge script script/DeployResolver.s.sol  --rpc-url $SEPOLIA_RPC_URL --account <keystore> --broadcast
+```
+
+Verifiers renounce ownership in the same script (URLs and params are frozen). Addresses are written
+to `contracts/deployments/<L1>.json`. Mainnet uses `L1=mainnet` with `GATEWAY_URL_OP` / `GATEWAY_URL_ARB`.
