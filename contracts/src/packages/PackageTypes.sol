@@ -10,3 +10,4 @@ error VersionExists(string label);
 error UnknownVersion(string version);
 error PackageExists(string name);
 error NoSetStatusRole();
+error UnknownPackage(string name);
