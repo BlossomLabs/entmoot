@@ -1,8 +1,11 @@
 // Usage (bun --env-file=.env mirror/cli.ts):
 //   plan                         write mirror/out/report.json (what a sync would do)
 //   import --fork [--chunk N]    anvil fork of Arbitrum, deploy registries, import all of APM, verify
-//   import --live --yes [--chunk N]   REFUSES unless MIRROR_KEY, REGISTRY_DNP, REGISTRY_PUBLIC are set
-//   sync --yes                   one mirror pass (same guard as import --live)
+//   import --live --yes [--chunk N]   REFUSES unless MIRROR_KEY, MIRROR_ADMIN, REGISTRY_DNP, REGISTRY_PUBLIC
+//                                are set (MIRROR_ADMIN a valid address != the key's), and, before writing,
+//                                unless MIRROR_ADMIN holds DEFAULT_ADMIN_ROLE and the key ADD_PACKAGE_ROLE
+//                                on both registries
+//   sync --yes [--chunk N]       one mirror pass (same guard as import --live)
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
@@ -20,10 +23,12 @@ import { DEFAULT_CHUNK, assertLiveAllowed, type Env, gasSummary, mainnetClient, 
 const env: Env = (k) => process.env[k];
 const args = process.argv.slice(2);
 const flag = (f: string) => args.includes(f);
-const chunk = (() => {
+/** --chunk N if given (undefined otherwise: the live path then falls back to MIRROR_CHUNK). */
+const chunkArg = (() => {
   const i = args.indexOf('--chunk');
-  return i >= 0 ? Number(args[i + 1]) : DEFAULT_CHUNK;
+  return i >= 0 ? Number(args[i + 1]) : undefined;
 })();
+const chunk = chunkArg ?? DEFAULT_CHUNK;
 const OUT = join(import.meta.dirname, 'out');
 const ARTIFACTS = join(import.meta.dirname, '../contracts/out');
 const log = (m: string) => console.log(redact(m, secretsOf(env)));
@@ -100,10 +105,10 @@ async function cmdFork() {
 
 async function cmdLive() {
   assertLiveAllowed(env, flag('--yes'));
-  const r = await sync(env, log);
+  const r = await sync(env, log, { chunk: chunkArg });
   const arb = createPublicClient({ chain: arbitrum, transport: http(need(env, 'RPC_URL_ARB')) });
   const mismatches = await verify(r.packages, arb, registriesFromEnv(env), r.skips);
-  writeReport({ mode: 'import-live', chunk, ...summarize(r.packages, r.actions, r.skips), mismatches: { count: mismatches.length, items: mismatches.slice(0, 100) }, gas: gasSummary(r.stats) });
+  writeReport({ mode: 'import-live', chunk: r.chunk, ...summarize(r.packages, r.actions, r.skips), mismatches: { count: mismatches.length, items: mismatches.slice(0, 100) }, gas: gasSummary(r.stats) });
   if (mismatches.length) process.exitCode = 1;
 }
 
@@ -112,7 +117,7 @@ async function main() {
   if (cmd === 'plan') return cmdPlan();
   if (cmd === 'sync') {
     assertLiveAllowed(env, flag('--yes'));
-    return void (await sync(env, log));
+    return void (await sync(env, log, { chunk: chunkArg }));
   }
   if (cmd === 'import' && flag('--fork')) return cmdFork();
   if (cmd === 'import' && flag('--live')) return cmdLive();

@@ -1,6 +1,8 @@
 import type { Action, ApmPackage, ArbState, Skip, VersionInput } from './types.ts';
 
 const NAME_RE = /^[a-z0-9-]{1,63}$/;
+/** Same rule as PackageNames.checkPackageName: ENSIP-15 also rejects '-' at both index 2 and 3. */
+const validName = (n: string) => NAME_RE.test(n) && n.slice(2, 4) !== '--';
 
 /** `extraSkips` (e.g. from readApm) are passed through to the returned skips. */
 export function planSync(apm: ApmPackage[], arb: ArbState, chunk: number, extraSkips: Skip[] = []): { actions: Action[]; skips: Skip[] } {
@@ -10,7 +12,7 @@ export function planSync(apm: ApmPackage[], arb: ArbState, chunk: number, extraS
   for (const p of apm) {
     const ns = p.namespace;
     const name = p.name;
-    if (!NAME_RE.test(name)) {
+    if (!validName(name)) {
       skips.push({ ns, name, reason: 'invalid package name' });
       continue;
     }
@@ -38,6 +40,7 @@ export function planSync(apm: ApmPackage[], arb: ArbState, chunk: number, extraS
       const inBatch = latest !== undefined && first.some((v) => v.version === latest);
       actions.push({ kind: 'create', ns, name, versions: first, latest: inBatch ? latest! : '' });
     }
+    if (p.latest && latest === undefined) skips.push({ ns, name, version: p.latest, reason: 'latest not moved: version unconvertible' });
     for (let i = 0; i < todo.length; i += chunk) {
       actions.push({ kind: 'append', ns, name, versions: todo.slice(i, i + chunk) });
     }

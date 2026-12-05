@@ -49,6 +49,26 @@ describe('planSync', () => {
     expect(skips).toMatchObject([{ name: 'p', version: '1.0.1' }]);
     expect((actions[0] as any).versions.map((v: any) => v.version)).toEqual(['1.0.0', '1.0.2']);
   });
+  test('latest pointing at an unconvertible version is reported, not tagged', () => {
+    const p = mk('p', 3);
+    p.versions[2].contenthash = null; // latest = 1.0.2
+    const { actions, skips } = planSync([p], new Map(), 64);
+    expect(actions).toEqual([{ kind: 'create', ns: 'dnp', name: 'p', versions: [p.versions[0], p.versions[1]].map((v) => ({ version: v.version, contenthash: v.contenthash })), latest: '' }]);
+    expect(skips).toEqual([
+      { ns: 'dnp', name: 'p', version: '1.0.2', reason: 'unconvertible contentURI' },
+      { ns: 'dnp', name: 'p', version: '1.0.2', reason: 'latest not moved: version unconvertible' },
+    ]);
+    // existing package: latest stays where it is, the skip is reported
+    const arb: ArbState = new Map([['dnp/p', { versions: new Set(['1.0.0', '1.0.1']), latest: '1.0.1' }]]);
+    const again = planSync([p], arb, 64);
+    expect(again.actions).toEqual([]);
+    expect(again.skips.map((s) => s.reason)).toEqual(['unconvertible contentURI', 'latest not moved: version unconvertible']);
+  });
+  test('ENSIP-15: names with "--" at index 2-3 are skipped', () => {
+    const { actions, skips } = planSync([mk('xn--a', 1), mk('a--b', 1)], new Map(), 64);
+    expect(skips).toEqual([{ ns: 'dnp', name: 'xn--a', reason: 'invalid package name' }]);
+    expect(actions).toMatchObject([{ kind: 'create', name: 'a--b' }]);
+  });
   test('create keeps latest when it is in the batch', () => {
     const { actions } = planSync([mk('s', 3)], new Map(), 64);
     expect(actions).toMatchObject([{ kind: 'create', latest: '1.0.2' }]);

@@ -1,4 +1,17 @@
-import { type Address, BaseError, HttpRequestError, type PublicClient, hexToBytes, parseAbi, parseAbiItem } from 'viem';
+import {
+  type Address,
+  BaseError,
+  ContractFunctionRevertedError,
+  ExecutionRevertedError,
+  HttpRequestError,
+  type PublicClient,
+  RpcRequestError,
+  TimeoutError,
+  WebSocketRequestError,
+  hexToBytes,
+  parseAbi,
+  parseAbiItem,
+} from 'viem';
 import { contentURIToContenthash } from './contenthash.ts';
 import type { ApmPackage, ApmVersion, Namespace, Skip } from './types.ts';
 
@@ -19,6 +32,20 @@ const decodeURI = (hex: `0x${string}`) => new TextDecoder().decode(hexToBytes(he
 
 /** Never include viem's full message: it contains the RPC URL (with API key). */
 const safeMsg = (e: unknown) => (e instanceof BaseError ? e.shortMessage : e instanceof Error ? e.name : 'unknown error').replace(/https?:\/\/\S+/g, '<url>');
+
+/**
+ * True if `e` (or anything in its `cause` chain) is a transport-level failure (timeout, HTTP/WebSocket
+ * error, JSON-RPC error response), not a bad name. A contract revert also travels as an RpcRequestError,
+ * so a chain containing a revert is a per-name failure.
+ */
+export function isTransportError(e: unknown): boolean {
+  const chain: unknown[] = [];
+  for (let x: unknown = e; x && chain.length < 32; x = (x as { cause?: unknown }).cause) chain.push(x);
+  if (chain.some((x) => x instanceof ContractFunctionRevertedError || x instanceof ExecutionRevertedError)) return false;
+  return chain.some(
+    (x) => x instanceof TimeoutError || x instanceof HttpRequestError || x instanceof RpcRequestError || x instanceof WebSocketRequestError,
+  );
+}
 
 /** Packages plus names that could not be read (reported as skips, never silently dropped). */
 export async function readApm(client: PublicClient, opts: { only?: string[] } = {}): Promise<{ packages: ApmPackage[]; skips: Skip[] }> {
@@ -42,7 +69,7 @@ async function readApmInner(client: PublicClient, opts: { only?: string[] }): Pr
       try {
         repo = await client.getEnsAddress({ name: `${name}.${ns}.dappnode.eth` });
       } catch (e) {
-        if (e instanceof BaseError && e.walk((x) => x instanceof HttpRequestError)) throw e; // transport failure, not a bad name
+        if (isTransportError(e)) throw e; // aborts the read (readApm redacts it); only per-name failures are skips
         skips.push({ ns, name, reason: `ENS resolution failed: ${safeMsg(e)}` });
         continue;
       }

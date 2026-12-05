@@ -6,12 +6,15 @@
 //   bun --env-file=.env mirror/handover.ts --check --dnp 0x.. --public 0x.. --admin 0x.. --publisher 0x..
 //
 // Roles (new holders): registry DEFAULT_ADMIN/SET_STATUS/SET_LIST -> admin, ADD_PACKAGE -> publisher;
-// repo DEFAULT_ADMIN -> admin, CREATE_VERSION -> publisher. Per contract the batch first grants, then
-// removes every other member (the sender renounces, the rest are revoked), DEFAULT_ADMIN last.
-// `--check` prints every role member that is neither the new admin nor the new publisher.
+// repo DEFAULT_ADMIN -> admin, CREATE_VERSION -> publisher. Per contract the batch emits all grants,
+// then every revokeRole of other members, then the `--from` account's own renounceRoles last (so the
+// sender keeps DEFAULT_ADMIN while it revokes); within each group DEFAULT_ADMIN comes last.
+// `--check` exits non-zero unless every role holds its new holder, every contract has an admin, and
+// no other member holds any role.
 import { writeFileSync } from 'node:fs';
 import { type Address, type Client, type Hex, encodeFunctionData, getAddress, keccak256, parseAbi, stringToBytes } from 'viem';
 import { readContract as read } from 'viem/actions';
+import { redact } from '../gateway/app.ts';
 import { REGISTRY_ABI } from './arb.ts';
 
 const ACL_ABI = parseAbi([
@@ -42,6 +45,7 @@ export type Registries = { dnp: Address; public: Address };
 export type NewHolders = { admin: Address; publisher: Address };
 export type SafeTx = { to: Address; value: '0'; data: Hex };
 export type Member = { contract: Address; kind: 'registry' | 'repo'; role: string; member: Address };
+export type Missing = { contract: Address; kind: 'registry' | 'repo'; role: string; holder: Address | null };
 
 async function inChunks<T, R>(items: T[], fn: (t: T) => Promise<R>, size = 50): Promise<R[]> {
   const out: R[] = [];
@@ -85,14 +89,18 @@ export async function buildHandover(client: Client, registries: Registries, from
       const holder = getAddress(to[r.to]);
       if (!current[i].some((m) => getAddress(m) === holder)) add(t.address, 'grantRole', [r.id, holder]);
     });
-    t.roles.forEach((r, i) => {
-      const holder = getAddress(to[r.to]);
-      for (const m of current[i]) {
-        if (getAddress(m) === holder) continue;
-        if (getAddress(m) === getAddress(from)) add(t.address, 'renounceRole', [r.id, m]);
-        else add(t.address, 'revokeRole', [r.id, m]);
-      }
-    });
+    // roles are listed with DEFAULT_ADMIN last, so each group below also ends with DEFAULT_ADMIN
+    const removals = (self: boolean) =>
+      t.roles.forEach((r, i) => {
+        const holder = getAddress(to[r.to]);
+        for (const m of current[i]) {
+          if (getAddress(m) === holder || (getAddress(m) === getAddress(from)) !== self) continue;
+          add(t.address, self ? 'renounceRole' : 'revokeRole', [r.id, m]);
+        }
+      });
+    removals(false); // revoke the others while `from` is still admin
+    removals(true); // then `from` renounces its own roles
+
   }
   return txs;
 }
@@ -108,17 +116,30 @@ export function safeBatch(txs: SafeTx[], name = 'DAppNode packages handover') {
   };
 }
 
-/** Role members that are neither the new admin nor the new publisher (empty = handover complete). */
-export async function remainingMembers(client: Client, registries: Registries, to: NewHolders): Promise<Member[]> {
+/**
+ * Handover audit. `remaining`: role members that are neither the new admin nor the new publisher.
+ * `missing`: roles that do not contain their new holder, and contracts with no DEFAULT_ADMIN at all
+ * (`holder: null`). Both empty = handover complete.
+ */
+export async function auditHandover(client: Client, registries: Registries, to: NewHolders): Promise<{ remaining: Member[]; missing: Missing[] }> {
   const allowed = new Set([getAddress(to.admin), getAddress(to.publisher)]);
-  const out: Member[] = [];
+  const remaining: Member[] = [];
+  const missing: Missing[] = [];
   for (const t of await targets(client, registries)) {
-    const all = await Promise.all(t.roles.map((r) => members(client, t.address, r.id)));
+    const all = (await Promise.all(t.roles.map((r) => members(client, t.address, r.id)))).map((ms) => ms.map((m) => getAddress(m)));
     t.roles.forEach((r, i) => {
-      for (const m of all[i]) if (!allowed.has(getAddress(m))) out.push({ contract: t.address, kind: t.kind, role: r.name, member: getAddress(m) });
+      const holder = getAddress(to[r.to]);
+      if (r.id === DEFAULT_ADMIN_ROLE && all[i].length === 0) missing.push({ contract: t.address, kind: t.kind, role: r.name, holder: null });
+      if (!all[i].includes(holder)) missing.push({ contract: t.address, kind: t.kind, role: r.name, holder });
+      for (const m of all[i]) if (!allowed.has(m)) remaining.push({ contract: t.address, kind: t.kind, role: r.name, member: m });
     });
   }
-  return out;
+  return { remaining, missing };
+}
+
+/** Role members that are neither the new admin nor the new publisher (empty = no one else left). */
+export async function remainingMembers(client: Client, registries: Registries, to: NewHolders): Promise<Member[]> {
+  return (await auditHandover(client, registries, to)).remaining;
 }
 
 async function main() {
@@ -140,10 +161,12 @@ async function main() {
   const registries = { dnp: req('--dnp'), public: req('--public') };
   const to = { admin: req('--admin'), publisher: req('--publisher') };
   if (args.includes('--check')) {
-    const left = await remainingMembers(client, registries, to);
-    for (const m of left) console.log(`${m.kind} ${m.contract} ${m.role} ${m.member}`);
-    console.log(left.length === 0 ? 'ok: only the new admin/publisher hold roles' : `${left.length} role member(s) remain`);
-    process.exit(left.length === 0 ? 0 : 1);
+    const { remaining, missing } = await auditHandover(client, registries, to);
+    for (const m of remaining) console.log(`remaining ${m.kind} ${m.contract} ${m.role} ${m.member}`);
+    for (const m of missing) console.log(m.holder ? `missing ${m.kind} ${m.contract} ${m.role} ${m.holder}` : `no-admin ${m.kind} ${m.contract}`);
+    const ok = remaining.length === 0 && missing.length === 0;
+    console.log(ok ? 'ok: every role is held by its new holder and by no one else' : `${remaining.length} role member(s) remain, ${missing.length} role(s) missing their new holder`);
+    process.exit(ok ? 0 : 1);
   }
   const txs = await buildHandover(client, registries, req('--from'), to);
   const file = opt('--out') ?? 'handover.safe.json';
@@ -152,6 +175,6 @@ async function main() {
 }
 
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop()!)) main().catch((e) => {
-  console.error(String(e?.message ?? e).replace(/dkey=[^&\s"']+/g, 'dkey=***'));
+  console.error(redact(String(e?.message ?? e), [process.env.RPC_URL_ARB ?? '']));
   process.exit(1);
 });
