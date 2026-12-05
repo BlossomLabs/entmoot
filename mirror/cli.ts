@@ -2,7 +2,7 @@
 //   plan                         write mirror/out/report.json (what a sync would do)
 //   import --fork [--chunk N]    anvil fork of Arbitrum, deploy registries, import all of APM, verify
 //   import --live --yes [--chunk N]   REFUSES unless MIRROR_KEY, REGISTRY_DNP, REGISTRY_PUBLIC are set
-//   sync                         one hosted-mirror pass (needs MIRROR_KEY + REGISTRY_*)
+//   sync --yes                   one mirror pass (same guard as import --live)
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
@@ -15,7 +15,7 @@ import { readApm } from './apm.ts';
 import { readArbState, type Registries } from './arb.ts';
 import { verify } from './execute.ts';
 import { planSync } from './plan.ts';
-import { DEFAULT_CHUNK, type Env, gasSummary, mainnetClient, need, registriesFromEnv, secretsOf, summarize, sync, syncPass } from './sync.ts';
+import { DEFAULT_CHUNK, assertLiveAllowed, type Env, gasSummary, mainnetClient, need, registriesFromEnv, secretsOf, summarize, sync, syncPass } from './sync.ts';
 
 const env: Env = (k) => process.env[k];
 const args = process.argv.slice(2);
@@ -99,10 +99,7 @@ async function cmdFork() {
 }
 
 async function cmdLive() {
-  const missing = ['MIRROR_KEY', 'REGISTRY_DNP', 'REGISTRY_PUBLIC'].filter((k) => !env(k));
-  if (!flag('--yes') || missing.length) {
-    throw new Error(`import --live refused: needs --yes and env ${['MIRROR_KEY', 'REGISTRY_DNP', 'REGISTRY_PUBLIC'].join(', ')}${missing.length ? ` (missing: ${missing.join(', ')})` : ''}`);
-  }
+  assertLiveAllowed(env, flag('--yes'));
   const r = await sync(env, log);
   const arb = createPublicClient({ chain: arbitrum, transport: http(need(env, 'RPC_URL_ARB')) });
   const mismatches = await verify(r.packages, arb, registriesFromEnv(env), r.skips);
@@ -113,7 +110,10 @@ async function cmdLive() {
 async function main() {
   const [cmd, sub] = args;
   if (cmd === 'plan') return cmdPlan();
-  if (cmd === 'sync') return void (await sync(env, log));
+  if (cmd === 'sync') {
+    assertLiveAllowed(env, flag('--yes'));
+    return void (await sync(env, log));
+  }
   if (cmd === 'import' && flag('--fork')) return cmdFork();
   if (cmd === 'import' && flag('--live')) return cmdLive();
   throw new Error(`usage: cli.ts plan | sync | import --fork | import --live --yes [--chunk N] (got: ${cmd ?? ''} ${sub ?? ''})`);

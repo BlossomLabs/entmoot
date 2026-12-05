@@ -23,6 +23,15 @@ export const registriesFromEnv = (env: Env): Registries => ({
   public: need(env, 'REGISTRY_PUBLIC') as Address,
 });
 
+/** Shared guard for anything that broadcasts from the CLI (`sync`, `import --live`). */
+export function assertLiveAllowed(env: Env, yes: boolean): void {
+  const keys = ['MIRROR_KEY', 'REGISTRY_DNP', 'REGISTRY_PUBLIC'];
+  const missing = keys.filter((k) => !env(k));
+  if (!yes || missing.length) {
+    throw new Error(`refused to broadcast: needs --yes and env ${keys.join(', ')}${missing.length ? ` (missing: ${missing.join(', ')})` : ''}`);
+  }
+}
+
 export const mainnetClient = (env: Env) => createPublicClient({ chain: mainnet, transport: http(need(env, 'RPC_URL_MAINNET')) });
 
 export function summarize(apm: ApmPackage[], actions: Action[], skips: Skip[]) {
