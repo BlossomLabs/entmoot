@@ -33,6 +33,43 @@ struct Query {
     uint256 contentType;
 }
 
+/// @dev A record an override targets. ADDR: `key == ""` (addr(bytes32) is coin 60);
+///      TEXT: `coinType == 0`; CONTENTHASH: both empty. ABI records are never overridden.
+enum RecordKind {
+    ADDR,
+    TEXT,
+    CONTENTHASH
+}
+
+struct RecordRef {
+    RecordKind kind;
+    uint256 coinType;
+    string key;
+}
+
+/// @dev Which path set an override. ENSV2-origin overrides can't be touched by the holder path
+///      while active.
+enum Origin {
+    NONE,
+    ENSV2,
+    HOLDER
+}
+
+/// @dev `value` is raw record bytes: ADDR = address bytes (as `addr(node,coin)` returns),
+///      TEXT = UTF-8, CONTENTHASH = raw contenthash.
+struct OverrideWrite {
+    RecordRef record;
+    bytes value;
+}
+
+/// @dev Active iff `expiresAt > block.timestamp`.
+struct Override {
+    bytes value;
+    uint64 expiresAt;
+    Origin origin;
+    address setBy;
+}
+
 error Unauthorized(bytes name);
 error UnknownChain(uint256 chainKey);
 error NoConfig(bytes name);
@@ -40,6 +77,11 @@ error ZeroRegistry();
 error UnsupportedResolverProfile(bytes4 selector);
 error BaseNodeMismatch(bytes32 baseNode);
 error TooManyRecords();
+error InvalidRecordRef();
+error InvalidExpiry(uint64 expiresAt);
+error OverrideLocked(bytes32 recordKey);
+error NotHolder(address owner);
+error NotCovered(bytes name);
 
 event ConfigSet(
     bytes32 indexed node,
@@ -51,3 +93,13 @@ event ConfigSet(
 );
 event ConfigCleared(bytes32 indexed node);
 event GatewayURLsSet(bytes32 indexed node, string[] urls);
+event OverrideSet(
+    bytes32 indexed node,
+    bytes32 indexed recordKey,
+    RecordRef record,
+    bytes value,
+    uint64 expiresAt,
+    Origin origin,
+    address setBy
+);
+event OverrideCleared(bytes32 indexed node, bytes32 indexed recordKey, Origin origin, address by);
