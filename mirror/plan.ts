@@ -1,4 +1,4 @@
-import type { Action, ApmPackage, ArbState, Skip, VersionInput } from './types';
+import type { Action, ApmPackage, ArbState, Skip, VersionInput } from './types.ts';
 
 const NAME_RE = /^[a-z0-9-]{1,63}$/;
 

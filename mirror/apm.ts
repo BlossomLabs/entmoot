@@ -1,6 +1,6 @@
-import { type Address, BaseError, HttpRequestError, type PublicClient, parseAbi, parseAbiItem } from 'viem';
-import { contentURIToContenthash } from './contenthash';
-import type { ApmPackage, ApmVersion, Namespace, Skip } from './types';
+import { type Address, BaseError, HttpRequestError, type PublicClient, hexToBytes, parseAbi, parseAbiItem } from 'viem';
+import { contentURIToContenthash } from './contenthash.ts';
+import type { ApmPackage, ApmVersion, Namespace, Skip } from './types.ts';
 
 export const REGISTRIES: Record<Namespace, Address> = {
   dnp: '0x266BFdb2124A68beB6769dC887BD655f78778923',
@@ -15,7 +15,7 @@ const REPO_ABI = parseAbi([
 ]);
 
 const semver = (v: readonly number[]) => `${v[0]}.${v[1]}.${v[2]}`;
-const decodeURI = (hex: `0x${string}`) => new TextDecoder().decode(Buffer.from(hex.slice(2), 'hex'));
+const decodeURI = (hex: `0x${string}`) => new TextDecoder().decode(hexToBytes(hex));
 
 /** Never include viem's full message: it contains the RPC URL (with API key). */
 const safeMsg = (e: unknown) => (e instanceof BaseError ? e.shortMessage : e instanceof Error ? e.name : 'unknown error').replace(/https?:\/\/\S+/g, '<url>');
