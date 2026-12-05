@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 import {NameCoder} from "@ens/contracts/utils/NameCoder.sol";
 import {PermissionedRegistry} from "@ensv2/registry/PermissionedRegistry.sol";
 import {IRegistry} from "@ensv2/registry/interfaces/IRegistry.sol";
+import {EACBaseRolesLib} from "@ensv2/access-control/libraries/EACBaseRolesLib.sol";
 import {RegistryRolesLib} from "@ensv2/registry/libraries/RegistryRolesLib.sol";
 import {ENSv2Auth} from "../src/ENSv2Auth.sol";
 import {ENSv2Fixture} from "./helpers/ENSv2Fixture.sol";
@@ -57,17 +58,35 @@ contract ENSv2AuthTest is ENSv2Fixture {
 
     function test_emancipatedParentLosesSubname() public {
         registerSub(aliceReg, "pay", bob, SET_RESOLVER);
-        // alice gives up every redirect role: root roles on her registry and her token roles
-        vm.startPrank(alice);
-        aliceReg.revokeRootRoles(
-            SET_RESOLVER | SET_SUBREGISTRY | RegistryRolesLib.ROLE_SET_RESOLVER_ADMIN
-                | RegistryRolesLib.ROLE_SET_SUBREGISTRY_ADMIN,
-            alice
-        );
-        ethRegistry.revokeRoles(_id("example"), SET_RESOLVER | SET_SUBREGISTRY, alice);
-        vm.stopPrank();
+        uint256 all = SET_RESOLVER | SET_SUBREGISTRY | RegistryRolesLib.ROLE_SET_RESOLVER_ADMIN
+            | RegistryRolesLib.ROLE_SET_SUBREGISTRY_ADMIN;
+        // step 1: drop her token roles on `example`; root roles on her registry alone still qualify
+        vm.prank(alice);
+        ethRegistry.revokeRoles(_id("example"), all, alice);
+        assertTrue(_can("pay.example.eth", alice));
+        // step 2: drop root roles (incl. admins) on her registry: fully emancipated
+        vm.prank(alice);
+        aliceReg.revokeRootRoles(all, alice);
         assertFalse(_can("pay.example.eth", alice));
         assertTrue(_can("pay.example.eth", bob));
+    }
+
+    /// @dev Registers `label.eth` whose token gives `holder` only `tokenRoles`; user registry roots belong to alice.
+    function _registerWithTokenRoles(string memory label, address holder, uint256 tokenRoles) internal {
+        PermissionedRegistry reg = new PermissionedRegistry(labelStore, alice, EACBaseRolesLib.ALL_ROLES);
+        ethRegistry.register(label, holder, reg, address(0), tokenRoles, uint64(block.timestamp) + TTL);
+    }
+
+    function test_resolverAdminRoleQualifies() public {
+        _registerWithTokenRoles("other", carol, RegistryRolesLib.ROLE_SET_RESOLVER_ADMIN);
+        assertTrue(_can("other.eth", carol));
+        assertFalse(_can("other.eth", bob));
+    }
+
+    function test_subregistryAdminOnAncestorQualifies() public {
+        _registerWithTokenRoles("other", carol, RegistryRolesLib.ROLE_SET_SUBREGISTRY_ADMIN);
+        assertTrue(_can("pay.other.eth", carol));
+        assertFalse(_can("other.eth", carol));
     }
 
     function test_ancestorResolverRoleBlockedByDeeperResolver() public {
