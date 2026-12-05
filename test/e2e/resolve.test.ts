@@ -85,6 +85,17 @@ describe('resolution through storage proofs', () => {
     expect(decodeFunctionResult({ abi: profiles, functionName: 'contenthash', data: ch })).toBe(CONTENTHASH);
   });
 
+  test('single profiles go direct (ERC-7996), no batch gateway needed', async () => {
+    await setBobRecords();
+    const [result] = (await env.client.readContract({
+      address: env.ur,
+      abi: abis.ur,
+      functionName: 'resolveWithGateways',
+      args: [dnsEncode(BOB), textCall(BOB, 'url'), []],
+    })) as [Hex, Address];
+    expect(decodeFunctionResult({ abi: profiles, functionName: 'text', data: result })).toBe(URL);
+  });
+
   test('record version bump clears records', async () => {
     await setBobRecords();
     await l2('clearRecords', [namehash(BOB)]);
@@ -133,7 +144,8 @@ describe('resolution through storage proofs', () => {
     const [directResults] = decodeAbiParameters([{ type: 'bytes[]' }], direct);
     expect(decodeAll(directResults)).toEqual(expected);
 
-    // and through UniversalResolverV2 (which splits the multicall for non-ERC7996 resolvers)
+    // and through UniversalResolverV2 (which splits the multicall: the resolver advertises
+    // ERC-7996 without RESOLVE_MULTICALL, so single calls go direct, multicalls via batch gateway)
     const viaUr = await urResolve(BOB, multicall);
     const [urResults] = decodeAbiParameters([{ type: 'bytes[]' }], viaUr);
     expect(decodeAll(urResults)).toEqual(expected);

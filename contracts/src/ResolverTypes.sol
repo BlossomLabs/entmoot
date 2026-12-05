@@ -9,11 +9,14 @@ struct Chain {
 }
 
 /// @dev `verifier == 0` means the chain default. Stored `l2Registry == 0` means no config.
+///      A stored config is effective only while `setBy` can still redirect its name
+///      (ENSv2Auth.canRedirect); otherwise lookups treat it as absent.
 struct Config {
     uint64 chainKey;
     bool wildcard;
     address l2Registry;
     IGatewayVerifier verifier;
+    address setBy;
 }
 
 /// @dev A single record lookup decoded from resolver calldata.
@@ -62,18 +65,26 @@ struct OverrideWrite {
     bytes value;
 }
 
-/// @dev Active iff `expiresAt > block.timestamp` and `generation` equals the current generation
-///      of the config node now covering the name (so config changes retire overrides).
+/// @dev Active iff all of:
+///      - `expiresAt > block.timestamp`;
+///      - `configGeneration` equals the current generation of the config node now covering the
+///        name (generations are globally unique, so this pins both the node and its version);
+///      - no node from the name up to and including the covering config node has a generation
+///        above `generation` (the global generation counter when written), so setting or
+///        clearing any config on that path after the write retires the override for good;
+///      - for ENSV2 origin: `setBy` can still redirect the name (ENSv2Auth.canRedirect).
 struct Override {
     bytes value;
     uint64 expiresAt;
     Origin origin;
     address setBy;
     uint64 generation;
+    uint64 configGeneration;
 }
 
 error Unauthorized(bytes name);
 error UnknownChain(uint256 chainKey);
+error InvalidChain(uint256 index);
 error NoConfig(bytes name);
 error ZeroRegistry();
 error UnsupportedResolverProfile(bytes4 selector);

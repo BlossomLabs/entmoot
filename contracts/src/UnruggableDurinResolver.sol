@@ -2,6 +2,8 @@
 pragma solidity ^0.8.20;
 
 import {NameCoder} from "@ens/contracts/utils/NameCoder.sol";
+import {BytesUtils} from "@ens/contracts/utils/BytesUtils.sol";
+import {IERC7996} from "@ens/contracts/utils/IERC7996.sol";
 import {IRegistry} from "@ensv2/registry/interfaces/IRegistry.sol";
 import {IGatewayVerifier} from "@unruggable/gateways/IGatewayVerifier.sol";
 import {GatewayRequest} from "@unruggable/gateways/GatewayRequest.sol";
@@ -38,6 +40,7 @@ import {
     OverrideCleared,
     Unauthorized,
     UnknownChain,
+    InvalidChain,
     NoConfig,
     ZeroRegistry,
     ConfigSet,
@@ -47,7 +50,7 @@ import {
 
 /// @notice Admin-less L1 resolver for Durin L2 subname records. No owner, no upgrade path;
 ///         every write is authorized by ENSv2 roles of msg.sender.
-contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
+contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7996 {
     /// @dev Max record outputs (excluding the baseNode output) in one request.
     uint256 internal constant MAX_RECORD_OUTPUTS = 32;
     /// @notice Longest an override may live per write (renewable any number of times).
@@ -60,15 +63,33 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
     mapping(bytes32 node => string[]) internal _gatewayURLs;
     mapping(bytes32 node => mapping(bytes32 recordKey => Override)) internal _overrides;
     /// @dev Generation of each config node, bumped on every setConfig/clearConfig of it (never
-    ///      reset). Values come from one global counter, so a generation also identifies the node:
-    ///      an override can't be revived by a different (e.g. closer) config node either.
+    ///      reset, also kept after clearConfig). Values come from one global counter
+    ///      (`_lastGeneration`), so a generation identifies both the node and its version.
+    ///      An override records the covering node's generation and the counter at write time; it
+    ///      stays active only while that same node+version still covers the name and no node on
+    ///      the path from the name up to it was set or cleared since (see `Override`). So an
+    ///      override can't be revived by re-setting, switching, or setting-then-clearing any
+    ///      config on that path. (A config becoming ineffective, see `Config`, bumps nothing; the
+    ///      covering-node pin is what stops its overrides moving to an ancestor config.)
     mapping(bytes32 node => uint64) internal _generations;
     uint64 internal _lastGeneration;
 
+    /// @dev What an override must match to be active for one name (see `Override`).
+    struct Scope {
+        uint64 configGeneration;
+        uint64 pathGeneration;
+    }
+
+    /// @param chains_ Chain table; each `chainId` and `verifier` non-zero, chainIds unique.
     constructor(IRegistry rootRegistry, Chain[] memory chains_) {
         root = rootRegistry;
         for (uint256 i; i < chains_.length; ++i) {
-            chains.push(chains_[i]);
+            Chain memory c = chains_[i];
+            if (c.chainId == 0 || address(c.verifier) == address(0)) revert InvalidChain(i);
+            for (uint256 j; j < i; ++j) {
+                if (chains_[j].chainId == c.chainId) revert InvalidChain(i);
+            }
+            chains.push(c);
         }
     }
 
@@ -87,7 +108,16 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
         if (chainKey >= chains.length) revert UnknownChain(chainKey);
         if (l2Registry == address(0)) revert ZeroRegistry();
         bytes32 node = NameCoder.namehash(name, 0);
-        _configs[node] = Config(chainKey, wildcard, l2Registry, verifier);
+        Config storage old = _configs[node];
+        // per-name gateway URLs belong to the previous chain / setter: drop them
+        if (
+            old.l2Registry != address(0) && (old.chainKey != chainKey || old.setBy != msg.sender)
+                && _gatewayURLs[node].length != 0
+        ) {
+            delete _gatewayURLs[node];
+            emit GatewayURLsSet(node, new string[](0));
+        }
+        _configs[node] = Config(chainKey, wildcard, l2Registry, verifier, msg.sender);
         _bumpGeneration(node);
         emit ConfigSet(node, name, chainKey, l2Registry, wildcard, address(verifier));
     }
@@ -120,7 +150,9 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
         return _gatewayURLs[node];
     }
 
-    /// @notice Nearest ancestor-or-self of `name` that has config (zero values if none).
+    /// @notice Nearest ancestor-or-self of `name` with an effective config (zero values if none):
+    ///         one whose `setBy` can still redirect the config's name. Ineffective configs are
+    ///         skipped as if absent.
     /// @return configNode Namehash of the config holder.
     /// @return configOffset Byte offset into `name` of the config holder (0 = exact name).
     /// @return cfg The config.
@@ -136,7 +168,12 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
             if (size == 0) break; // never look up the root node
             bytes32 node = NameCoder.namehash(name, offset);
             Config memory c = _configs[node];
-            if (c.l2Registry != address(0)) {
+            if (
+                c.l2Registry != address(0)
+                    && ENSv2Auth.canRedirect(
+                        root, offset == 0 ? name : BytesUtils.substring(name, offset, name.length - offset), c.setBy
+                    )
+            ) {
                 return (node, offset, c, c.wildcard || offset == 0);
             }
             offset = next;
@@ -149,7 +186,14 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
     }
 
     function supportsInterface(bytes4 interfaceId) external pure returns (bool) {
-        return interfaceId == type(IExtendedResolver).interfaceId || interfaceId == 0x01ffc9a7; // ERC-165
+        return interfaceId == type(IExtendedResolver).interfaceId || interfaceId == type(IERC7996).interfaceId
+            || interfaceId == 0x01ffc9a7; // ERC-165
+    }
+
+    /// @notice ERC-7996: no features. Advertising the interface makes UniversalResolverV2 call
+    ///         single profiles directly (no batch gateway); multicalls are still split by it.
+    function supportsFeature(bytes4) external pure returns (bool) {
+        return false;
     }
 
     // ------------------------------------------------------------------ resolution
@@ -172,12 +216,7 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
             return _wrap(multi, empty);
         }
         bytes32 node = NameCoder.namehash(name, 0);
-        // One entry per record; non-empty = already-encoded answer from an active override,
-        // which skips the L2 read (an empty override value still encodes non-empty).
-        bytes[] memory overridden = new bytes[](qs.length);
-        for (uint256 i; i < qs.length; ++i) {
-            overridden[i] = _overriddenResult(node, _generations[configNode], qs[i]);
-        }
+        bytes[] memory overridden = _overriddenResults(name, node, _scope(name, configOffset, configNode), qs);
         Query[] memory pending = _pending(qs, overridden);
         if (pending.length == 0) return _wrap(multi, overridden);
         _lookup(
@@ -188,8 +227,21 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
         );
     }
 
+    /// @dev One entry per record; non-empty = already-encoded answer from an active override,
+    ///      which skips the L2 read (an empty override value still encodes non-empty).
+    function _overriddenResults(bytes memory name, bytes32 node, Scope memory scope, Query[] memory qs)
+        internal
+        view
+        returns (bytes[] memory overridden)
+    {
+        overridden = new bytes[](qs.length);
+        for (uint256 i; i < qs.length; ++i) {
+            overridden[i] = _overriddenResult(name, node, scope, qs[i]);
+        }
+    }
+
     /// @dev Profile-encoded answer from an active override for `q`, or empty if none.
-    function _overriddenResult(bytes32 node, uint64 generation, Query memory q)
+    function _overriddenResult(bytes memory name, bytes32 node, Scope memory scope, Query memory q)
         internal
         view
         returns (bytes memory result)
@@ -207,7 +259,7 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
             return ""; // ABI is never overridden
         }
         Override storage o = _overrides[node][recordKey(ref)];
-        if (_isActive(o, generation)) {
+        if (_isActive(o, scope, name)) {
             bytes[] memory values = new bytes[](1);
             values[0] = o.value;
             (result, ) = _encodeResult(q, values, 0);
@@ -226,7 +278,7 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
     ///      in request order. Results are merged with `overridden` in call order.
     function resolveCallback(bytes[] memory values, uint8, bytes memory carry)
         external
-        view
+        pure
         returns (bytes memory)
     {
         (bytes memory name, uint256 configOffset, bytes memory data, bytes[] memory overridden) =
@@ -363,13 +415,25 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
         return keccak256(abi.encode(r.kind, r.coinType, r.key));
     }
 
-    /// @notice Current generation of a config node; overrides written under another one are inactive.
+    /// @notice Current generation of a config node (see `Override` for how overrides use it).
     function configGeneration(bytes32 node) external view returns (uint64) {
         return _generations[node];
     }
 
     function _bumpGeneration(bytes32 node) internal {
         _generations[node] = ++_lastGeneration;
+    }
+
+    /// @notice The stored override for `name`'s `record` and whether resolution would use it now.
+    function activeOverride(bytes calldata name, RecordRef calldata record)
+        external
+        view
+        returns (Override memory o, bool active)
+    {
+        (bytes32 configNode, uint256 configOffset, , bool covers) = findConfig(name);
+        Override storage stored = _overrides[NameCoder.namehash(name, 0)][recordKey(record)];
+        o = stored;
+        active = covers && _isActive(stored, _scope(name, configOffset, configNode), name);
     }
 
     function getOverride(bytes32 node, RecordRef calldata record) external view returns (Override memory) {
@@ -382,9 +446,9 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
         _auth(name);
         _checkExpiry(expiresAt);
         bytes32 node = NameCoder.namehash(name, 0);
-        uint64 generation = _generations[configNode];
+        uint64 coverGeneration = _generations[configNode];
         for (uint256 i; i < writes.length; ++i) {
-            _write(node, _validWrite(writes[i]), writes[i], expiresAt, Origin.ENSV2, generation);
+            _write(node, _validWrite(writes[i]), writes[i], expiresAt, Origin.ENSV2, coverGeneration);
         }
     }
 
@@ -406,24 +470,24 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
         uint64 expiresAt,
         bytes calldata proof
     ) external {
-        (bytes32 node, uint64 generation) = _authHolder(name, proof);
+        (bytes32 node, Scope memory scope) = _authHolder(name, proof);
         _checkExpiry(expiresAt);
         for (uint256 i; i < writes.length; ++i) {
             bytes32 key = _validWrite(writes[i]);
-            if (_lockedForHolder(node, key, generation)) revert OverrideLocked(key);
-            _write(node, key, writes[i], expiresAt, Origin.HOLDER, generation);
+            if (_lockedForHolder(name, node, key, scope)) revert OverrideLocked(key);
+            _write(node, key, writes[i], expiresAt, Origin.HOLDER, scope.configGeneration);
         }
     }
 
     /// @notice Holder path: clears HOLDER-origin overrides only; reverts on active ENSv2 ones,
-    ///         and leaves anything else (none, expired ENSv2) untouched.
+    ///         and leaves anything else (none, inactive ENSv2) untouched.
     function clearOverridesAsHolder(bytes calldata name, RecordRef[] calldata records, bytes calldata proof)
         external
     {
-        (bytes32 node, uint64 generation) = _authHolder(name, proof);
+        (bytes32 node, Scope memory scope) = _authHolder(name, proof);
         for (uint256 i; i < records.length; ++i) {
             bytes32 key = _validRecordKey(records[i]);
-            if (_lockedForHolder(node, key, generation)) revert OverrideLocked(key);
+            if (_lockedForHolder(name, node, key, scope)) revert OverrideLocked(key);
             if (_overrides[node][key].origin == Origin.HOLDER) _clear(node, records[i]);
         }
     }
@@ -460,15 +524,15 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
     /// @dev Proves msg.sender owns `name`'s token in the covering config's L2Registry, using the
     ///      verifier's latest context (never a caller-supplied one).
     /// @return node `namehash(name)`.
-    /// @return generation Current generation of the covering config node.
+    /// @return scope Override scope of `name` under its covering config.
     function _authHolder(bytes calldata name, bytes calldata proof)
         internal
         view
-        returns (bytes32 node, uint64 generation)
+        returns (bytes32 node, Scope memory scope)
     {
         (bytes32 configNode, uint256 configOffset, Config memory cfg, ) = _requireCovered(name);
         node = NameCoder.namehash(name, 0);
-        generation = _generations[configNode];
+        scope = _scope(name, configOffset, configNode);
         IGatewayVerifier verifier = effectiveVerifier(cfg);
         (bytes[] memory values, ) = verifier.getStorageValues(
             verifier.getLatestContext(), DurinRequests.forOwner(cfg.l2Registry, node), proof
@@ -478,14 +542,37 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
         if (owner != msg.sender) revert NotHolder(owner);
     }
 
-    function _lockedForHolder(bytes32 node, bytes32 key, uint64 generation) internal view returns (bool) {
+    function _lockedForHolder(bytes memory name, bytes32 node, bytes32 key, Scope memory scope)
+        internal
+        view
+        returns (bool)
+    {
         Override storage o = _overrides[node][key];
-        return o.origin == Origin.ENSV2 && _isActive(o, generation);
+        return o.origin == Origin.ENSV2 && _isActive(o, scope, name);
     }
 
-    /// @dev Unexpired and written under the current generation of the covering config node.
-    function _isActive(Override storage o, uint64 generation) internal view returns (bool) {
-        return o.expiresAt > block.timestamp && o.generation == generation;
+    /// @dev `name` is covered by the config at `configOffset` (`configNode`). Collects the covering
+    ///      node's generation and the highest generation of any node from `name` up to it.
+    function _scope(bytes memory name, uint256 configOffset, bytes32 configNode)
+        internal
+        view
+        returns (Scope memory s)
+    {
+        s.configGeneration = _generations[configNode];
+        uint256 offset;
+        while (true) {
+            uint64 g = _generations[NameCoder.namehash(name, offset)];
+            if (g > s.pathGeneration) s.pathGeneration = g;
+            if (offset >= configOffset) break;
+            (, offset) = NameCoder.nextLabel(name, offset);
+        }
+    }
+
+    /// @dev See `Override` for the rules. `name` is the overridden name.
+    function _isActive(Override storage o, Scope memory scope, bytes memory name) internal view returns (bool) {
+        return o.expiresAt > block.timestamp && o.configGeneration == scope.configGeneration
+            && o.generation >= scope.pathGeneration
+            && (o.origin != Origin.ENSV2 || ENSv2Auth.canRedirect(root, name, o.setBy));
     }
 
     function _validRecordKey(RecordRef calldata r) internal pure returns (bytes32) {
@@ -507,16 +594,17 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver {
         ) revert InvalidOverrideValue();
     }
 
-    /// @dev `key` must come from `_validWrite(w)`.
+    /// @dev `key` must come from `_validWrite(w)`; `coverGeneration` is the covering config
+    ///      node's current generation.
     function _write(
         bytes32 node,
         bytes32 key,
         OverrideWrite calldata w,
         uint64 expiresAt,
         Origin origin,
-        uint64 generation
+        uint64 coverGeneration
     ) internal {
-        _overrides[node][key] = Override(w.value, expiresAt, origin, msg.sender, generation);
+        _overrides[node][key] = Override(w.value, expiresAt, origin, msg.sender, _lastGeneration, coverGeneration);
         emit OverrideSet(node, key, w.record, w.value, expiresAt, origin, msg.sender);
     }
 

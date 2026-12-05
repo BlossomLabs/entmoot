@@ -10,6 +10,8 @@ import {IContentHashResolver} from "@ens/contracts/resolvers/profiles/IContentHa
 import {IABIResolver} from "@ens/contracts/resolvers/profiles/IABIResolver.sol";
 import {IInterfaceResolver} from "@ens/contracts/resolvers/profiles/IInterfaceResolver.sol";
 import {IMulticallable} from "@ens/contracts/resolvers/IMulticallable.sol";
+import {IERC7996} from "@ens/contracts/utils/IERC7996.sol";
+import {ResolverFeatures} from "@ens/contracts/resolvers/ResolverFeatures.sol";
 import {IGatewayVerifier} from "@unruggable/gateways/IGatewayVerifier.sol";
 import {GatewayFetchTarget, OffchainLookup} from "@unruggable/gateways/GatewayFetchTarget.sol";
 import {UnruggableDurinResolver} from "../src/UnruggableDurinResolver.sol";
@@ -284,6 +286,7 @@ contract ResolveTest is ENSv2Fixture {
     function test_supportsInterface() public view {
         assertTrue(r.supportsInterface(type(IExtendedResolver).interfaceId));
         assertTrue(r.supportsInterface(0x01ffc9a7));
+        assertTrue(r.supportsInterface(type(IERC7996).interfaceId));
         assertFalse(r.supportsInterface(0xffffffff));
     }
 
@@ -335,5 +338,49 @@ contract ResolveTest is ENSv2Fixture {
         assertEq(vm.load(address(reg), bytes32(s)), _short(hex"aabb"));
         s = _follow(DurinRequests.SLOT_OWNERS, abi.encode(node));
         assertEq(vm.load(address(reg), bytes32(s)), bytes32(uint256(uint160(bob))));
+    }
+
+    /// @dev ERC-7996 advertised with no features: URv2 calls single profiles directly and splits
+    ///      multicalls into single calls.
+    function test_supportsNoFeatures() public view {
+        assertFalse(IERC7996(address(r)).supportsFeature(ResolverFeatures.RESOLVE_MULTICALL));
+        assertFalse(IERC7996(address(r)).supportsFeature(ResolverFeatures.SINGULAR));
+        assertFalse(IERC7996(address(r)).supportsFeature(bytes4(0)));
+        assertFalse(IERC7996(address(r)).supportsFeature(0xffffffff));
+    }
+
+    /// @dev After example.eth changes hands, pay.example.eth follows the new owner's wildcard
+    ///      config, not the old owner's exact config.
+    function test_resolutionFollowsNewOwnerAfterSale() public {
+        address dave = makeAddr("dave");
+        address daveReg = makeAddr("daveReg");
+        bytes memory data = abi.encodeCall(ITextResolver.text, (bytes32(0), "url"));
+        _config("pay.example.eth", false);
+        Lookup memory l = _captureLookup(_enc("pay.example.eth"), data);
+        Query[] memory qs = new Query[](1);
+        qs[0] = Query(Kind.TEXT, 0, "url", 0);
+        assertEq(
+            l.callData,
+            abi.encodeCall(
+                IGatewayProtocol.proveRequest, (CTX, DurinRequests.forRecords(l2Reg, _node("pay.example.eth"), qs))
+            )
+        );
+
+        expire(ethRegistry, "example");
+        registerEth("example", dave);
+        // alice's config is dead: uncovered until dave configures
+        assertEq(r.resolve(_enc("pay.example.eth"), data), abi.encode(""));
+
+        vm.prank(dave);
+        r.setConfig(_enc("example.eth"), 0, daveReg, true, IGatewayVerifier(address(0)));
+        l = _captureLookup(_enc("pay.example.eth"), data);
+        assertEq(
+            l.callData,
+            abi.encodeCall(
+                IGatewayProtocol.proveRequest, (CTX, DurinRequests.forRecords(daveReg, _node("pay.example.eth"), qs))
+            )
+        );
+        GatewayFetchTarget.Session memory ses = abi.decode(l.extraData, (GatewayFetchTarget.Session));
+        assertEq(ses.carry, _carry("pay.example.eth", 4, data, 1));
     }
 }

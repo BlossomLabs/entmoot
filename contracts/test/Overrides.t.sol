@@ -32,6 +32,7 @@ import {
     OverrideSet,
     OverrideCleared
 } from "../src/ResolverTypes.sol";
+import {RegistryRolesLib} from "@ensv2/registry/libraries/RegistryRolesLib.sol";
 import {ENSv2Fixture} from "./helpers/ENSv2Fixture.sol";
 
 contract OverridesTest is ENSv2Fixture {
@@ -362,7 +363,7 @@ contract OverridesTest is ENSv2Fixture {
 
     function test_overrideInactiveAfterRegistrySwitch() public {
         _aliceSets(_text("url"), bytes("https://rescue"));
-        assertEq(r.getOverride(_node(BOB), _text("url")).generation, r.configGeneration(_node("example.eth")));
+        assertEq(r.getOverride(_node(BOB), _text("url")).configGeneration, r.configGeneration(_node("example.eth")));
         vm.prank(alice);
         r.setConfig(_enc("example.eth"), 0, makeAddr("otherReg"), true, IGatewayVerifier(address(0)));
         _expectLookup(_enc(BOB), abi.encodeCall(ITextResolver.text, (bytes32(0), "url")));
@@ -412,5 +413,149 @@ contract OverridesTest is ENSv2Fixture {
         vm.prank(bob);
         vm.expectRevert(InvalidOverrideValue.selector);
         r.setOverridesAsHolder(_enc(BOB), _one(_addr(60), hex"aabb"), _exp(), PROOF);
+    }
+
+    // ------------------------------------------------------------------ setter re-check / revival
+
+    function _grantOp(address op) internal {
+        vm.prank(alice);
+        ethRegistry.grantRoles(uint256(keccak256("example")), RegistryRolesLib.ROLE_SET_RESOLVER, op);
+    }
+
+    function _revokeOp(address op) internal {
+        vm.prank(alice);
+        ethRegistry.revokeRoles(uint256(keccak256("example")), RegistryRolesLib.ROLE_SET_RESOLVER, op);
+    }
+
+    function test_ensv2OverrideDeadAfterSetterLosesRights() public {
+        address op = makeAddr("op");
+        _grantOp(op);
+        vm.prank(op);
+        r.setOverrides(_enc(BOB), _one(_text("url"), bytes("op-set")), _exp());
+        bytes memory data = abi.encodeCall(ITextResolver.text, (bytes32(0), "url"));
+        assertEq(abi.decode(r.resolve(_enc(BOB), data), (string)), "op-set");
+
+        _revokeOp(op);
+        // alice's config still covers; op's override no longer applies
+        _expectLookup(_enc(BOB), data);
+        // and it no longer locks the holder
+        _bobSets(_text("url"), bytes("bob"));
+        assertEq(uint8(r.getOverride(_node(BOB), _text("url")).origin), uint8(Origin.HOLDER));
+    }
+
+    function test_overrideNotRevivedAfterCloserConfigSetThenCleared() public {
+        _aliceSets(_text("url"), bytes("https://rescue"));
+        vm.startPrank(alice);
+        r.setConfig(_enc(BOB), 0, l2Reg, false, IGatewayVerifier(address(0)));
+        r.clearConfig(_enc(BOB));
+        vm.stopPrank();
+        // example.eth's config (unchanged) covers again, but the override must stay retired
+        _expectLookup(_enc(BOB), abi.encodeCall(ITextResolver.text, (bytes32(0), "url")));
+        (, bool active) = r.activeOverride(_enc(BOB), _text("url"));
+        assertFalse(active);
+    }
+
+    function test_overrideNotRevivedWhenCloserConfigDies() public {
+        // a holder override written under op's pay.example.eth config must not become active
+        // under alice's example.eth config once op's config stops being effective
+        address op = makeAddr("op");
+        _grantOp(op);
+        vm.prank(op);
+        r.setConfig(_enc("pay.example.eth"), 0, makeAddr("opReg"), true, IGatewayVerifier(address(0)));
+        string memory name = "x.pay.example.eth";
+        _mockOwner(_node("example.eth"), bob);
+        vm.prank(bob);
+        r.setOverridesAsHolder(_enc(name), _one(_text("url"), bytes("bob")), _exp(), PROOF);
+        (, bool active) = r.activeOverride(_enc(name), _text("url"));
+        assertTrue(active);
+
+        _revokeOp(op);
+        (bytes32 cn, , , ) = r.findConfig(_enc(name));
+        assertEq(cn, _node("example.eth"));
+        (, active) = r.activeOverride(_enc(name), _text("url"));
+        assertFalse(active);
+        _expectLookup(_enc(name), abi.encodeCall(ITextResolver.text, (bytes32(0), "url")));
+    }
+
+    function test_overrideWrittenAfterCloserConfigClearedIsActive() public {
+        // a closer node's generation bumped BEFORE the write does not retire the override
+        vm.startPrank(alice);
+        r.setConfig(_enc(BOB), 0, l2Reg, false, IGatewayVerifier(address(0)));
+        r.clearConfig(_enc(BOB));
+        vm.stopPrank();
+        _aliceSets(_text("url"), bytes("https://rescue"));
+        bytes memory res = r.resolve(_enc(BOB), abi.encodeCall(ITextResolver.text, (bytes32(0), "url")));
+        assertEq(abi.decode(res, (string)), "https://rescue");
+    }
+
+    // ------------------------------------------------------------------ activeOverride
+
+    function test_activeOverrideActive() public {
+        _aliceSets(_text("url"), bytes("https://rescue"));
+        (Override memory o, bool active) = r.activeOverride(_enc(BOB), _text("url"));
+        assertTrue(active);
+        assertEq(o.value, bytes("https://rescue"));
+        assertEq(o.setBy, alice);
+    }
+
+    function test_activeOverrideExpired() public {
+        _aliceSets(_text("url"), bytes("https://rescue"));
+        vm.warp(_exp());
+        (Override memory o, bool active) = r.activeOverride(_enc(BOB), _text("url"));
+        assertFalse(active);
+        assertEq(o.value, bytes("https://rescue"));
+    }
+
+    function test_activeOverrideGenerationRetired() public {
+        _aliceSets(_text("url"), bytes("https://rescue"));
+        vm.prank(alice);
+        r.setConfig(_enc("example.eth"), 0, makeAddr("otherReg"), true, IGatewayVerifier(address(0)));
+        (, bool active) = r.activeOverride(_enc(BOB), _text("url"));
+        assertFalse(active);
+    }
+
+    function test_activeOverrideSetterLost() public {
+        address op = makeAddr("op");
+        _grantOp(op);
+        vm.prank(op);
+        r.setOverrides(_enc(BOB), _one(_text("url"), bytes("op-set")), _exp());
+        (, bool active) = r.activeOverride(_enc(BOB), _text("url"));
+        assertTrue(active);
+        _revokeOp(op);
+        (, active) = r.activeOverride(_enc(BOB), _text("url"));
+        assertFalse(active);
+    }
+
+    function test_activeOverrideNoneOrUncovered() public view {
+        (Override memory o, bool active) = r.activeOverride(_enc(BOB), _text("url"));
+        assertFalse(active);
+        assertEq(uint8(o.origin), uint8(Origin.NONE));
+        (, active) = r.activeOverride(_enc("x.other.eth"), _text("url"));
+        assertFalse(active);
+    }
+
+    // ------------------------------------------------------------------ holder clear on stale ENSv2
+
+    function test_holderClearLeavesExpiredEnsv2Override() public {
+        _aliceSets(_text("url"), bytes("alice"));
+        vm.warp(_exp());
+        _mockOwner(_node("example.eth"), bob);
+        vm.prank(bob);
+        r.clearOverridesAsHolder(_enc(BOB), _refs(_text("url")), PROOF);
+        Override memory o = r.getOverride(_node(BOB), _text("url"));
+        assertEq(uint8(o.origin), uint8(Origin.ENSV2));
+        assertEq(o.value, bytes("alice"));
+    }
+
+    function test_holderClearLeavesRetiredEnsv2Override() public {
+        _aliceSets(_text("url"), bytes("alice"));
+        vm.prank(alice);
+        r.setConfig(_enc("example.eth"), 0, l2Reg, true, IGatewayVerifier(address(0)));
+        _mockOwner(_node("example.eth"), bob);
+        vm.prank(bob);
+        r.clearOverridesAsHolder(_enc(BOB), _refs(_text("url")), PROOF);
+        Override memory o = r.getOverride(_node(BOB), _text("url"));
+        assertEq(uint8(o.origin), uint8(Origin.ENSV2));
+        assertEq(o.value, bytes("alice"));
     }
 }
