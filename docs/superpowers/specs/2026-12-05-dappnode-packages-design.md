@@ -123,11 +123,11 @@ A second admin-less L1 resolver, separate from `UnruggableDurinResolver` (which 
 - **Name handling:** walk the DNS-encoded name until a suffix matches a namespace in the table.
   - `<label>.<package>.<namespace>`: look up the package repo, then `label` as a version; if none, as a tag (tag → version index → contenthash).
   - `<package>.<namespace>`: same as `latest.<package>.<namespace>`.
-  - Parsing: find the right-most label that is a namespace in the table and has at least one label before it; the one label before it is `<package>`, and an optional second is `<version-or-tag>`. The namespace name itself, or anything with more labels before it: no records.
+  - Parsing: find the right-most label that is a namespace in the table; 0 labels before it = the namespace name (text records only), 1 = `<package>`, 2 = `<version-or-tag>.<package>`. More labels before it, or no namespace label: no records.
   - Unknown package, version or tag: empty result (not a revert), like an unset record.
 - **Records:** `contenthash(node)` for version, tag and bare package names (bare = `latest`); `text(node, key)` for package names (repo texts) and namespace names (registry texts). Every other profile returns empty. `multicall` may mix both.
 - **Flags** (validated/banned) are **not** applied by the resolver; they're metadata for clients reading the registry.
-- **Proof request:** one `GatewayRequest` reading registry `packageIdxByName[labelhash]` → `packages[idx].repo` → repo `versionIdxByLabel` (or `tags`) → `versions[i].contenthash`; for `text`, registry or repo `texts[keccak256(key)]`. Storage layout is pinned to our implementation.
+- **Proof request:** one `GatewayRequest` reading registry `repoByLabel[labelhash]` (a direct label → repo map kept for proofs) → repo `versionIdxByLabel` (or `tags`) → `versions[i].contenthash`; for `text`, registry or repo `texts[keccak256(key)]`. Storage layout is pinned to our implementation.
 - **Verifier and gateway:** the same ownerless Arbitrum verifier deployed for Unruggable Durin (deployed first, with the Durin deploy script and settings; if packages ever ship first, that script deploys it) and the same hosted gateway (`https://unruggable-durin.blossom.deno.net/arb`); no gateway changes. Freshness: ~2–3 h after an Arbitrum write (measured for Arbitrum One).
 
 ### 8.1 ENSv2 wiring on mainnet
