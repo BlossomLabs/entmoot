@@ -13,7 +13,7 @@ import { redact } from '../../gateway/app.ts';
 import { NETWORK, createApp } from './app.ts';
 import { defaultRun } from './checks/vulns.ts';
 import { DEFAULT_GATEWAY, DEFAULT_MAX_BYTES } from './ipfs.ts';
-import { JobStore, defaultChecks } from './jobs.ts';
+import { DEFAULT_JOB_TIMEOUT_MS, DEFAULT_SECRETS_TIMEOUT_MS, JobStore, defaultChecks } from './jobs.ts';
 import { anthropicReviewer } from './model.ts';
 import { checkBaseNodes } from './resolve.ts';
 import { pinnerFromEnv } from './pin.ts';
@@ -95,9 +95,10 @@ async function main() {
     store: new JobStore(join(dataDir, 'reviewer-jobs.json')),
     job: {
       ipfs: { gateway: env.IPFS_GATEWAY ?? DEFAULT_GATEWAY, maxBytes: positiveInt('MAX_RELEASE_BYTES', DEFAULT_MAX_BYTES) },
-      checks: defaultChecks({ run: defaultRun, fetch }),
+      checks: defaultChecks({ run: defaultRun, fetch }, { secretsTimeoutMs: positiveInt('REVIEW_SECRETS_TIMEOUT_MS', DEFAULT_SECRETS_TIMEOUT_MS) }),
       review: anthropicReviewer(new Anthropic({ apiKey: need('ANTHROPIC_API_KEY') })),
       pin: pinnerFromEnv(env),
+      timeoutMs: positiveInt('REVIEW_JOB_TIMEOUT_MS', DEFAULT_JOB_TIMEOUT_MS),
     },
     secrets,
     maxConcurrentJobs: positiveInt('MAX_CONCURRENT_JOBS', 1),

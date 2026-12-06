@@ -253,7 +253,7 @@ function mocks(): Mocks {
 }
 
 async function makeApp(
-  o: { m?: Mocks; rpcUrl?: string; storeFile?: string; maxBytes?: number; reg?: Address; agentId?: bigint; client?: any; account?: any; minGasWei?: bigint; concurrency?: number; onRpc?: () => void; receiptTimeoutMs?: number; breakRpc?: { on: boolean; methods: string[] } } = {},
+  o: { m?: Mocks; rpcUrl?: string; storeFile?: string; maxBytes?: number; timeoutMs?: number; reg?: Address; agentId?: bigint; client?: any; account?: any; minGasWei?: bigint; concurrency?: number; onRpc?: () => void; receiptTimeoutMs?: number; breakRpc?: { on: boolean; methods: string[] } } = {},
 ) {
   const m = o.m ?? mocks();
   const x402 = new x402ResourceServer(new HTTPFacilitatorClient({ url: facilitatorUrl })).register('eip155:42161', new ExactEvmScheme());
@@ -290,6 +290,7 @@ async function makeApp(
       checks: m.checks,
       review: m.review,
       pin: m.pin,
+      timeoutMs: o.timeoutMs,
     },
     secrets: [url],
     minGasBalanceWei: o.minGasWei ?? 0n,
@@ -771,6 +772,39 @@ describe('job failures never attest', () => {
 
   it('a release over the download cap fails the job', async () => {
     await failing('toolarge', () => {}, { maxBytes: 2048 });
+  });
+
+  describe('job wall-clock timeout (REVIEW_JOB_TIMEOUT_MS)', () => {
+    const never = () => new Promise<never>(() => {});
+    async function timedOut(tag: string, setup: (m: Mocks) => void) {
+      const m = mocks();
+      setup(m);
+      const { app, store } = await makeApp({ m, timeoutMs: 400 });
+      const dir = variant('clean', bumpDescription(tag));
+      const car = await carOf(dir, releaseFiles(dir));
+      host(car);
+      const res = await post(app, { contenthash: car.contenthash }, await pay(await post(app, { contenthash: car.contenthash })));
+      expect(res.status).toBe(202);
+      const { jobId } = await res.json();
+      const started = Date.now();
+      const job = await waitJob(app, jobId, 10_000);
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(job.status).toBe('failed');
+      expect(job.error).toMatch(/timed out after 400 ms/);
+      expect(job.attestationTx).toBeUndefined();
+      expect((await attestation(car.contenthash)).timestamp).toBe(0n);
+      // recorded for a refund like any other failure: the settled payment stays on the failed job
+      expect(store.get(jobId)?.payment?.key).toBeTruthy();
+      expect(m.pin).not.toHaveBeenCalled();
+      return m;
+    }
+    it('checks that never finish fail the job at the deadline, no attest, payment kept for refund', async () => {
+      await timedOut('slowchecks', (m) => m.checks.mockImplementation(never));
+    });
+    it('a model that never answers fails the job at the deadline', async () => {
+      const m = await timedOut('slowmodel', (m) => m.review.mockImplementation(never));
+      expect(m.checks).toHaveBeenCalled();
+    });
   });
 });
 

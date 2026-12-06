@@ -9,6 +9,7 @@ import { checkManifest } from '../../../agents/reviewer/checks/manifest.ts';
 import { buildReport, type Finding } from '../../../agents/reviewer/checks/report.ts';
 import { checkSecrets, pemHits } from '../../../agents/reviewer/checks/secrets.ts';
 import { checkVulns, type VulnDeps } from '../../../agents/reviewer/checks/vulns.ts';
+import { defaultChecks } from '../../../agents/reviewer/jobs.ts';
 import { loadRelease } from '../../../agents/reviewer/release.ts';
 
 const FIX = join(import.meta.dirname, '../fixtures/releases');
@@ -666,6 +667,19 @@ describe('checkSecrets', () => {
     const fs = await checkSecrets({ ...r, archives: r.archives.filter((a) => a.name.startsWith('big')) }, { maxUnpackedBytes: 100_000 });
     expect(fs.map((f) => [f.severity, f.title])).toEqual([['medium', 'Archive too large to scan']]);
     expect(fs.every((x) => x.incomplete === true)).toBe(true);
+  });
+});
+
+describe('secrets scan deadline', () => {
+  it('an aborted signal stops checkSecrets with the abort reason', async () => {
+    const r = await loadRelease(join(FIX, 'oldcve'));
+    await expect(checkSecrets(r, { signal: AbortSignal.abort(new Error('stop now')) })).rejects.toThrow('stop now');
+  });
+  it('defaultChecks gives the secrets scan its own deadline inside the job', async () => {
+    const r = await loadRelease(join(FIX, 'oldcve'));
+    const vuln: VulnDeps = { run: async (cmd) => (cmd === 'syft' ? '{"artifacts":[]}' : '{"matches":[]}'), fetch };
+    await expect(defaultChecks(vuln, { secretsTimeoutMs: 1 })(r, new Date())).rejects.toThrow(/secrets scan timed out after 1 ms/);
+    expect(await defaultChecks(vuln, { secretsTimeoutMs: 60_000 })(r, new Date())).toBeInstanceOf(Array);
   });
 });
 

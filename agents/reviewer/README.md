@@ -87,6 +87,11 @@ The facilitator is Coinbase's hosted one, with CDP API keys. Tests use a local s
    sent only if that transaction reverted and no attestation exists. The same check runs before a job is given up
    after two attempts, so the refund ledger never lists an attested review.
 
+Steps 2–5 (fetch, checks, model) run under one wall-clock deadline, `REVIEW_JOB_TIMEOUT_MS` (default 15 minutes).
+Past it the job fails at once with `review timed out after … ms`, nothing is pinned or attested, and the job keeps its
+payer and settlement transaction for a refund like any other failed job. The secrets scan has its own deadline inside
+that one, `REVIEW_SECRETS_TIMEOUT_MS` (default 10 minutes); past it the scan stops and the job fails the same way.
+
 Any failure in steps 2–7 marks the job `failed`, and nothing is attested. A `Pass` is written only when the full
 report exists and is pinned.
 
@@ -116,6 +121,8 @@ a truncated reply or invalid JSON fails the job. No fallback model is used, beca
 | `IPFS_GATEWAY` | trustless gateway, default `https://gateway.ipfs.dappnode.io` |
 | `MAX_RELEASE_BYTES` | download cap, default 1 GiB (the unpacked size has the same cap) |
 | `MAX_CONCURRENT_JOBS` | default 1 |
+| `REVIEW_JOB_TIMEOUT_MS` | wall-clock limit on one job's fetch, checks and model review, default `900000` (15 minutes); past it the job fails without attesting |
+| `REVIEW_SECRETS_TIMEOUT_MS` | the secrets scan's own limit inside the job's, default `600000` (10 minutes) |
 | `MIN_GAS_WEI` | agent-wallet balance below which payments are refused (`503`), default `500000000000000` (0.0005 ETH); checked at startup (warning) and on every request that would ask for payment |
 | `DATA_DIR` | where `reviewer-jobs.json` (jobs and used payments) lives, default `.` |
 | `PORT` | default 8080 |
@@ -152,7 +159,8 @@ Resource limits and their reasons:
   one decompressed image archive (≤ 2 GiB, the checks' unpack budget). The secrets scan also unpacks layers under
   the same 2 GiB budget. The service deletes each work directory when the job ends.
 - **Memory (4 GiB).** `xz` is limited to 512 MiB. syft and grype on a ~200 MB image use about 1–2 GiB.
-- **CPU and time.** Each external tool times out after 10 minutes, and the IPFS download after 15 minutes.
+- **CPU and time.** Each external tool times out after 10 minutes, and the IPFS download after 15 minutes; the
+  whole job (fetch, checks, model) after `REVIEW_JOB_TIMEOUT_MS`, and the secrets scan after `REVIEW_SECRETS_TIMEOUT_MS`.
 - Raise `MAX_CONCURRENT_JOBS` only together with these limits.
 
 ## Tests

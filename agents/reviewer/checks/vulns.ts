@@ -8,8 +8,8 @@ import { Budget, DEFAULT_MAX_UNPACKED_BYTES, type Decompress, decompressXzWithBi
 import type { Finding } from './report.ts';
 
 export type VulnDeps = {
-  /** Runs `cmd` with an argument array (no shell) and returns stdout. */
-  run: (cmd: string, args: string[]) => Promise<string>;
+  /** Runs `cmd` with an argument array (no shell) and returns stdout; killed when `signal` aborts. */
+  run: (cmd: string, args: string[], signal?: AbortSignal) => Promise<string>;
   fetch: typeof fetch;
   decompressXz?: Decompress;
   maxUnpackedBytes?: number;
@@ -20,7 +20,7 @@ const FETCH_TIMEOUT_MS = 30_000;
 const TOOL_TIMEOUT_MS = 10 * 60 * 1000;
 export const OSV_URL = 'https://api.osv.dev/v1/vulns/';
 
-export const defaultRun: VulnDeps['run'] = async (cmd, args) => (await execFileP(cmd, args, { maxBuffer: 512 * 1024 * 1024, timeout: TOOL_TIMEOUT_MS })).stdout;
+export const defaultRun: VulnDeps['run'] = async (cmd, args, signal) => (await execFileP(cmd, args, { maxBuffer: 512 * 1024 * 1024, timeout: TOOL_TIMEOUT_MS, signal })).stdout;
 
 /** OSV record for an advisory id, or undefined when OSV does not know it. */
 async function osvRecord(id: string, deps: VulnDeps, cache: Map<string, any>): Promise<any | undefined> {
@@ -50,14 +50,14 @@ export function vulnSeverity(scanner: unknown): Finding['severity'] {
 const osvFixed = (rec: any): string[] =>
   (rec?.affected ?? []).flatMap((a: any) => (a.ranges ?? []).flatMap((r: any) => (r.events ?? []).map((e: any) => e.fixed))).filter(Boolean);
 
-async function scanImage(a: ImageArchive, at: Date, deps: VulnDeps, cache: Map<string, any>): Promise<Finding[]> {
+async function scanImage(a: ImageArchive, at: Date, deps: VulnDeps, cache: Map<string, any>, signal?: AbortSignal): Promise<Finding[]> {
   const work = await mkdtemp(join(tmpdir(), 'review-vulns-'));
   try {
     const budget = new Budget(deps.maxUnpackedBytes ?? DEFAULT_MAX_UNPACKED_BYTES);
     const tar = await toPlainTar(a.path, join(work, 'image.tar'), budget, deps.decompressXz ?? decompressXzWithBinary);
     const sbom = join(work, 'sbom.json');
-    await writeFile(sbom, await deps.run('syft', [`docker-archive:${tar}`, '-o', 'syft-json', '-q']));
-    const grype = JSON.parse(await deps.run('grype', [`sbom:${sbom}`, '-o', 'json', '-q']));
+    await writeFile(sbom, await deps.run('syft', [`docker-archive:${tar}`, '-o', 'syft-json', '-q'], signal));
+    const grype = JSON.parse(await deps.run('grype', [`sbom:${sbom}`, '-o', 'json', '-q'], signal));
     const out: Finding[] = [];
     const seen = new Set<string>();
     for (const m of grype.matches ?? []) {
@@ -98,9 +98,12 @@ async function scanImage(a: ImageArchive, at: Date, deps: VulnDeps, cache: Map<s
  * syft then grype on every image archive. Keeps vulnerabilities whose OSV record was published before `at` and
  * that have a fixed version, at the severity `vulnSeverity` maps the scanner's to. A scanner or OSV failure throws: a failed scan must not read as a clean one.
  */
-export async function checkVulns(r: Release, at: Date, deps: VulnDeps): Promise<Finding[]> {
+export async function checkVulns(r: Release, at: Date, deps: VulnDeps, signal?: AbortSignal): Promise<Finding[]> {
   const cache = new Map<string, any>();
   const out: Finding[] = [];
-  for (const a of r.archives) out.push(...(await scanImage(a, at, deps, cache)));
+  for (const a of r.archives) {
+    signal?.throwIfAborted();
+    out.push(...(await scanImage(a, at, deps, cache, signal)));
+  }
   return out;
 }
