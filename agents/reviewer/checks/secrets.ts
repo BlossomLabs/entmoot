@@ -7,12 +7,14 @@ import {
   Budget,
   BudgetError,
   DEFAULT_MAX_UNPACKED_BYTES,
+  MAX_UNPACKED_FILES,
   type Decompress,
   decompressXzWithBinary,
   gunzipTo,
   sniff,
   toPlainTar,
   unpackTar,
+  type UnpackResult,
 } from './archive.ts';
 import type { Finding } from './report.ts';
 
@@ -27,7 +29,7 @@ const MAX_SCAN_FILE = 2 * 1024 * 1024;
 const MAX_LINE = 4000;
 
 type Rule = { title: string; severity: Finding['severity']; re: RegExp };
-const KEY_NAME = String.raw`(?:priv(?:ate)?[_\-. ]?key|secret[_\-. ]?key|signing[_\-. ]?key|keystore|secret|seed)[\w.\-]*`;
+const KEY_NAME = String.raw`(?:priv(?:ate)?[_\-. ]?key|secret[_\-. ]?key|signing[_\-. ]?key|keystore|secret|seed)[\w.\-]{0,40}`;
 const RULES: Rule[] = [
   { title: 'Private key (PEM)', severity: 'critical', re: /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----/ },
   { title: 'Private key (hex)', severity: 'critical', re: new RegExp(String.raw`${KEY_NAME}["']?\s*[:=]\s*["']?(?:0x)?[0-9a-fA-F]{64}(?![0-9a-fA-F])`, 'i') },
@@ -58,10 +60,11 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
 }
 
 async function scanTree(dir: string, label: string, out: Finding[], seen: Set<string>): Promise<void> {
-  for (const f of await walkFiles(dir)) await scanFile(join(dir, f), `${label}${f}`, out, seen);
+  for (const f of await walkFiles(dir, MAX_UNPACKED_FILES)) await scanFile(join(dir, f), `${label}${f}`, out, seen);
 }
 
-const info = (a: ImageArchive, why: string): Finding => ({ check: 'secrets', severity: 'info', title: 'Unscannable archive', detail: `${a.name} was not scanned for secrets: ${why}`, file: a.name });
+/** Fail closed: an archive that could not be scanned is a problem, not a pass. */
+const unscannable = (a: ImageArchive, why: string, file = a.name): Finding => ({ check: 'secrets', severity: 'medium', title: 'Unscannable archive', detail: `${file} was not scanned for secrets: ${why}`, file });
 
 /** Unpacks a docker-save archive (and its layer tars) into `work` and scans every file. */
 async function scanArchive(a: ImageArchive, work: string, o: Required<SecretOptions>, out: Finding[], seen: Set<string>): Promise<void> {
@@ -69,33 +72,44 @@ async function scanArchive(a: ImageArchive, work: string, o: Required<SecretOpti
   const budget = new Budget(o.maxUnpackedBytes);
   const outer = join(work, 'outer');
   const plain = await toPlainTar(a.path, join(work, 'plain.tar'), decompressBudget, o.decompressXz);
-  const escapes = await unpackTar(plain, outer, budget);
-  if (escapes.length) {
-    const shown = escapes.slice(0, 5).map((e) => JSON.stringify(e.slice(0, 120))).join(', ');
-    out.push({ check: 'secrets', severity: 'high', title: 'Archive entry escapes extraction directory', detail: `${a.name} has ${escapes.length} entries with paths outside the archive root, e.g. ${shown}. They were not unpacked.`, file: a.name });
-  }
+  reportUnpack(a, a.name, await unpackTar(plain, outer, budget), out);
   let n = 0;
-  for (const f of await walkFiles(outer)) {
+  for (const f of await walkFiles(outer, MAX_UNPACKED_FILES)) {
     const p = join(outer, f);
+    const label = `${a.name}!/${f}`;
     const kind = await sniff(p);
     if (kind === 'other') {
-      await scanFile(p, `${a.name}!/${f}`, out, seen);
+      await scanFile(p, label, out, seen);
+      continue;
+    }
+    if (kind === 'unsupported') {
+      out.push(unscannable(a, 'it contains a layer or blob in a compression format this tool cannot open (zstd, xz or bzip2).', label));
       continue;
     }
     // A layer: unpack it (gunzip first when compressed) and scan its files. One level only.
     const layerTar = kind === 'gzip' ? join(work, `layer-${n}.tar`) : p;
     if (kind === 'gzip') {
       await gunzipTo(p, layerTar, decompressBudget);
-      if ((await sniff(layerTar)) !== 'tar') {
-        await scanFile(layerTar, `${a.name}!/${f}`, out, seen);
+      const inner = await sniff(layerTar);
+      if (inner === 'unsupported') {
+        out.push(unscannable(a, 'a gzip blob wraps a format this tool cannot open.', label));
+        continue;
+      }
+      if (inner !== 'tar') {
+        await scanFile(layerTar, label, out, seen);
         continue;
       }
     }
     const dest = join(work, `layer-${n++}`);
-    const layerEscapes = await unpackTar(layerTar, dest, budget);
-    if (layerEscapes.length) out.push({ check: 'secrets', severity: 'high', title: 'Archive entry escapes extraction directory', detail: `Layer ${f} of ${a.name} has ${layerEscapes.length} entries with paths outside the layer root. They were not unpacked.`, file: `${a.name}!/${f}` });
-    await scanTree(dest, `${a.name}!/${f}!/`, out, seen);
+    reportUnpack(a, label, await unpackTar(layerTar, dest, budget), out);
+    await scanTree(dest, `${label}!/`, out, seen);
   }
+}
+
+function reportUnpack(a: ImageArchive, label: string, r: UnpackResult, out: Finding[]): void {
+  const show = (xs: string[]) => xs.slice(0, 5).map((e) => JSON.stringify(e.slice(0, 120))).join(', ');
+  if (r.escapes.length) out.push({ check: 'secrets', severity: 'high', title: 'Archive entry escapes extraction directory', detail: `${label} has ${r.escapes.length} entries with paths outside the archive root, e.g. ${show(r.escapes)}. They were not unpacked.`, file: label });
+  if (r.conflicts.length) out.push(unscannable(a, `${r.conflicts.length} entries conflict with other entries (file against directory), e.g. ${show(r.conflicts)}. They were not unpacked.`, label));
 }
 
 /** Secrets in the release's files and in the unpacked image layers. */
@@ -110,7 +124,7 @@ export async function checkSecrets(r: Release, opts: SecretOptions = {}): Promis
     try {
       await scanArchive(a, work, o, out, seen);
     } catch (e: any) {
-      out.push(e instanceof BudgetError ? { check: 'secrets', severity: 'medium', title: 'Archive too large to scan', detail: `${a.name}: ${e.message}. It was not fully scanned.`, file: a.name } : info(a, String(e?.message ?? e).slice(0, 200)));
+      out.push(e instanceof BudgetError ? { check: 'secrets', severity: 'medium', title: 'Archive too large to scan', detail: `${a.name}: ${e.message}. It was not fully scanned.`, file: a.name } : unscannable(a, String(e?.message ?? e).slice(0, 200)));
     } finally {
       await rm(work, { recursive: true, force: true });
     }

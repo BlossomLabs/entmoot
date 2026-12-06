@@ -16,14 +16,16 @@ export type VulnDeps = {
 };
 
 const execFileP = promisify(execFile);
+const FETCH_TIMEOUT_MS = 30_000;
+const TOOL_TIMEOUT_MS = 10 * 60 * 1000;
 export const OSV_URL = 'https://api.osv.dev/v1/vulns/';
 
-export const defaultRun: VulnDeps['run'] = async (cmd, args) => (await execFileP(cmd, args, { maxBuffer: 512 * 1024 * 1024 })).stdout;
+export const defaultRun: VulnDeps['run'] = async (cmd, args) => (await execFileP(cmd, args, { maxBuffer: 512 * 1024 * 1024, timeout: TOOL_TIMEOUT_MS })).stdout;
 
 /** OSV record for an advisory id, or undefined when OSV does not know it. */
 async function osvRecord(id: string, deps: VulnDeps, cache: Map<string, any>): Promise<any | undefined> {
   if (cache.has(id)) return cache.get(id);
-  const res = await deps.fetch(OSV_URL + encodeURIComponent(id));
+  const res = await deps.fetch(OSV_URL + encodeURIComponent(id), { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   if (res.status === 404) {
     cache.set(id, undefined);
     return undefined;
@@ -61,6 +63,10 @@ async function scanImage(a: ImageArchive, at: Date, deps: VulnDeps, cache: Map<s
         continue;
       }
       const published = new Date(rec.published);
+      if (!rec.published || Number.isNaN(published.getTime())) {
+        out.push({ check: 'vulns', severity: 'info', title: `${id} in ${pkg}: publication date unverified`, detail: `The OSV record for ${id} has no usable published date, so it cannot be shown to predate the review.`, file: a.name });
+        continue;
+      }
       const fixed = [...new Set([...grypeFix, ...osvFixed(rec)])];
       if (!(published < at) || !fixed.length) continue;
       out.push({

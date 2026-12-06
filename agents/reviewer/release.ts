@@ -10,12 +10,12 @@ export type ImageArchive = { name: string; path: string; platform?: Platform };
 export type Release = {
   dir: string;
   manifest: Record<string, any>;
-  compose: { raw: string; services: Record<string, any> };
+  compose: { raw: string; services: Record<string, any>; volumes?: unknown };
   wizard?: Record<string, any>;
   /** Relative paths (forward slashes) of every regular file in the release directory. */
   files: string[];
   archives: ImageArchive[];
-  /** Lower-cased text the manifest uses to disclose risks: warnings, descriptions and disclaimer. */
+  /** Lower-cased text of the manifest `warnings` only: the one place a release may disclose risks. */
   disclosure: string;
 };
 
@@ -29,12 +29,12 @@ const MAX_FILES = 5000;
 const MAX_JSON_BYTES = 5 * 1024 * 1024;
 
 /** Walks `dir` without following symlinks; returns relative regular-file paths. */
-export async function walkFiles(dir: string, prefix = '', out: string[] = []): Promise<string[]> {
+export async function walkFiles(dir: string, max = MAX_FILES, prefix = '', out: string[] = []): Promise<string[]> {
   for (const e of await readdir(join(dir, prefix), { withFileTypes: true })) {
     const rel = prefix ? `${prefix}/${e.name}` : e.name;
-    if (e.isDirectory()) await walkFiles(dir, rel, out);
+    if (e.isDirectory()) await walkFiles(dir, max, rel, out);
     else if (e.isFile()) out.push(rel);
-    if (out.length > MAX_FILES) throw new Error(`release has more than ${MAX_FILES} files`);
+    if (out.length > max) throw new Error(`more than ${max} files`);
   }
   return out;
 }
@@ -58,11 +58,10 @@ export async function loadRelease(dir: string): Promise<Release> {
   const manifest = JSON.parse((await readText(join(dir, MANIFEST_FILE), true))!);
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw new Error(`${MANIFEST_FILE} is not an object`);
   const raw = (await readText(join(dir, COMPOSE_FILE), true))!;
-  const doc = parseYaml(raw);
+  const doc = parseYaml(raw, { merge: true });
   const services = doc?.services;
   if (!services || typeof services !== 'object') throw new Error(`${COMPOSE_FILE} has no services`);
   const wizardText = await readText(join(dir, WIZARD_FILE), false);
-  const disclaimer = (await readText(join(dir, 'disclaimer.md'), false)) ?? '';
   const files = (await walkFiles(dir)).sort();
   const archives = files
     .filter((f) => !f.includes('/') && ARCHIVE_EXT.test(f))
@@ -70,11 +69,11 @@ export async function loadRelease(dir: string): Promise<Release> {
       const m = PLATFORM.exec(name);
       return { name, path: join(dir, name), platform: m ? (`linux/${m[1].toLowerCase()}` as Platform) : undefined };
     });
-  const disclosure = [manifest.warnings, manifest.description, manifest.shortDescription, disclaimer].map(textOf).join('\n').toLowerCase();
+  const disclosure = textOf(manifest.warnings).toLowerCase();
   return {
     dir,
     manifest,
-    compose: { raw, services },
+    compose: { raw, services, volumes: doc.volumes },
     wizard: wizardText === undefined ? undefined : JSON.parse(wizardText),
     files,
     archives,

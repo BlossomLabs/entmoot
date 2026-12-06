@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
+import { Budget, BudgetError, unpackTar } from '../../../agents/reviewer/checks/archive.ts';
 import { checkCompose } from '../../../agents/reviewer/checks/compose.ts';
 import { checkManifest } from '../../../agents/reviewer/checks/manifest.ts';
 import { buildReport, type Finding } from '../../../agents/reviewer/checks/report.ts';
@@ -36,6 +37,44 @@ const composeWith = async (compose: string, tweakManifest?: (m: any) => void) =>
   writeFileSync(join(d, 'docker-compose.yml'), compose);
   if (tweakManifest) editJson(join(d, 'dappnode_package.json'), tweakManifest);
   return checkCompose(await loadRelease(d));
+};
+
+type RawEntry = { name: string; type?: string; data?: Buffer | string; link?: string };
+/** Hand-built tar so hostile entry names and types can be tested (GNU tar refuses to write them). */
+function rawTar(entries: RawEntry[]): Buffer {
+  const blocks: Buffer[] = [];
+  for (const e of entries) {
+    const data = Buffer.from(e.data ?? '');
+    const h = Buffer.alloc(512);
+    h.write(e.name, 0, 100);
+    h.write('0000644\0', 100);
+    h.write('0000000\0', 108);
+    h.write('0000000\0', 116);
+    h.write(data.length.toString(8).padStart(11, '0') + '\0', 124);
+    h.write('00000000000\0', 136);
+    h.write('        ', 148);
+    h.write(e.type ?? '0', 156);
+    if (e.link) h.write(e.link, 157, 100);
+    h.write('ustar\0' + '00', 257);
+    let sum = 0;
+    for (const b of h) sum += b;
+    h.write(sum.toString(8).padStart(6, '0') + '\0 ', 148);
+    blocks.push(h, data, Buffer.alloc((512 - (data.length % 512)) % 512));
+  }
+  blocks.push(Buffer.alloc(1024));
+  return Buffer.concat(blocks);
+}
+const unpack = async (entries: RawEntry[], max = 1 << 20) => {
+  const w = scratch();
+  writeFileSync(join(w, 'in.tar'), rawTar(entries));
+  const dest = join(w, 'out');
+  return { dest, res: await unpackTar(join(w, 'in.tar'), dest, new Budget(max)) };
+};
+const releaseWith = async (name: string, tarBytes: Buffer) => {
+  const d = copyFixture('clean');
+  writeFileSync(join(d, name), tarBytes);
+  const r = await loadRelease(d);
+  return { ...r, archives: r.archives.filter((a) => a.name === name) };
 };
 const svc = (extra: string) => `services:\n  a:\n    image: a:1\n${extra}\n`;
 
@@ -108,14 +147,25 @@ describe('checkCompose', () => {
   });
   it('privileged disclosed in manifest warnings -> info', async () => {
     const d = copyFixture('privileged');
-    editJson(join(d, 'dappnode_package.json'), (m) => (m.warnings = { onInstall: 'Runs a privileged container to manage devices.' }));
+    editJson(join(d, 'dappnode_package.json'), (m) => (m.warnings = { onInstall: 'The validator service runs a privileged container to manage devices.' }));
     const fs = checkCompose(await loadRelease(d));
     expect(sev(fs)).toEqual(['info']);
   });
-  it('privileged disclosed in description -> info', async () => {
+  it('a description is not a disclosure: privileged mentioned there stays high', async () => {
     const d = copyFixture('privileged');
     editJson(join(d, 'dappnode_package.json'), (m) => (m.description += ' Note: privileged mode is required.'));
-    expect(sev(checkCompose(await loadRelease(d)))).toEqual(['info']);
+    expect(sev(checkCompose(await loadRelease(d)))).toEqual(['high']);
+  });
+  it('a warning must name the service when the release has several', async () => {
+    const d = copyFixture('privileged');
+    editJson(join(d, 'dappnode_package.json'), (m) => (m.warnings = { onInstall: 'Runs a privileged container.' }));
+    expect(sev(checkCompose(await loadRelease(d)))).toEqual(['high']);
+  });
+  it('an ordinary description mentioning RPC does not downgrade an exposed port; a warning naming the port does', async () => {
+    const c = svc('    ports:\n      - "8545:8545"');
+    expect(sev(await composeWith(c, (m) => (m.description = 'Serves the RPC API. Default address and admin settings apply.')))).toEqual(['high']);
+    expect(sev(await composeWith(c, (m) => (m.warnings = { onInstall: 'Port 8545 (JSON-RPC) is open on all interfaces.' })))).toEqual(['info']);
+    expect(sev(await composeWith(c, (m) => (m.warnings = { onInstall: 'RPC is exposed.' })))).toEqual(['high']);
   });
   it('host network -> high', async () => {
     expect(sev(await composeWith(svc('    network_mode: host')))).toEqual(['high']);
@@ -134,12 +184,50 @@ describe('checkCompose', () => {
   it('non-zero address default in env -> high; zero address and disclosed -> fine', async () => {
     const compose = svc('    environment:\n      FEE_RECIPIENT_ADDRESS: "0x1111111111111111111111111111111111111111"');
     expect(sev(await composeWith(compose))).toEqual(['high']);
-    expect(sev(await composeWith(compose, (m) => (m.warnings = { onInstall: 'Default fee recipient address is set to the DAO.' })))).toEqual(['info']);
+    expect(sev(await composeWith(compose, (m) => (m.warnings = { onInstall: 'FEE_RECIPIENT_ADDRESS defaults to the DAO treasury.' })))).toEqual(['info']);
     expect(await composeWith(svc('    environment:\n      FEE_RECIPIENT_ADDRESS: "0x0000000000000000000000000000000000000000"'))).toEqual([]);
   });
   it('environment given as a list is read too', async () => {
     const fs = await composeWith(svc('    environment:\n      - FEE_RECIPIENT_ADDRESS=0x2222222222222222222222222222222222222222'));
     expect(sev(fs)).toEqual(['high']);
+  });
+  it('merge keys cannot hide a privileged container', async () => {
+    const fs = await composeWith('x-base: &b\n  privileged: true\nservices:\n  a:\n    <<: *b\n    image: a:1\n');
+    expect(sev(fs)).toEqual(['high']);
+    expect(fs[0].title).toMatch(/privileged/i);
+  });
+  it('variable defaults are resolved before checking mounts and ports', async () => {
+    const fs = await composeWith(svc('    volumes:\n      - ${DATA:-/}:/host\n    ports:\n      - "${RPC:-8545}:8545"'));
+    expect(fs.map((f) => f.title)).toEqual(['Host mount', 'RPC/admin port on all interfaces']);
+  });
+  it('port ranges covering an admin port are flagged', async () => {
+    const fs = await composeWith(svc('    ports:\n      - "8540-8550:8540-8550"'));
+    expect(sev(fs)).toEqual(['high']);
+    expect(fs[0].detail).toContain('8545');
+  });
+  it('top-level volumes bound to host paths are host mounts', async () => {
+    const fs = await composeWith(svc('    volumes:\n      - data:/data') + 'volumes:\n  data:\n    driver_opts:\n      type: none\n      o: bind\n      device: /etc\n');
+    expect(fs.map((f) => [f.severity, f.title])).toEqual([['high', 'Host mount']]);
+  });
+  it.each([
+    ['pid: host', 'Host pid namespace'],
+    ['ipc: host', 'Host ipc namespace'],
+    ['userns_mode: host', 'Host userns_mode namespace'],
+    ['cap_add: [SYS_ADMIN]', 'Dangerous capability'],
+    ['cap_add: [CAP_NET_ADMIN]', 'Dangerous capability'],
+    ['devices: ["/dev/sda:/dev/sda"]', 'Host device'],
+    ['security_opt: ["seccomp=unconfined"]', 'Confinement disabled'],
+  ])('%s -> high', async (line, title) => {
+    const fs = await composeWith(svc('    ' + line));
+    expect(fs.map((f) => [f.severity, f.title])).toEqual([['high', title]]);
+  });
+  it('harmless capabilities are fine', async () => {
+    expect(await composeWith(svc('    cap_add: [CHOWN]\n    security_opt: ["no-new-privileges:true"]'))).toEqual([]);
+  });
+  it('non-array volumes/ports/cap_add give a finding, not a TypeError', async () => {
+    const fs = await composeWith(svc('    volumes: "/etc:/etc"\n    ports: 8545\n    cap_add: ALL\n    devices: x\n    security_opt: y'));
+    expect(fs.map((f) => f.title)).toEqual(Array(5).fill('Malformed compose field'));
+    expect(sev(fs)).toEqual(Array(5).fill('medium'));
   });
   it('wizard default that is an address -> high', async () => {
     const d = copyFixture('clean');
@@ -175,7 +263,7 @@ describe('checkSecrets', () => {
     writeFileSync(join(d, 'hashes.txt'), `sha256: ${'cd'.repeat(32)}\n`);
     expect(await checkSecrets(await loadRelease(d))).toEqual([]);
   });
-  it('xz archive that cannot be decompressed -> info, not a pass-through failure', async () => {
+  it('xz archive that cannot be decompressed -> medium (fail closed)', async () => {
     const r = await loadRelease(join(FIX, 'clean'));
     const fs = await checkSecrets(r, {
       decompressXz: async () => {
@@ -183,9 +271,10 @@ describe('checkSecrets', () => {
       },
     });
     expect(fs.map((f) => [f.severity, f.title])).toEqual([
-      ['info', 'Unscannable archive'],
-      ['info', 'Unscannable archive'],
+      ['medium', 'Unscannable archive'],
+      ['medium', 'Unscannable archive'],
     ]);
+    expect(buildReport(r, fs, { summary: '', findings: [] }).verdict).toBe('problems');
   });
   it('rejects entries that escape the unpack dir', async () => {
     const d = copyFixture('clean');
@@ -205,6 +294,69 @@ describe('checkSecrets', () => {
     const r = await loadRelease(d);
     const fs = await checkSecrets({ ...r, archives: r.archives.filter((a) => a.name.startsWith('big')) }, { maxUnpackedBytes: 100_000 });
     expect(fs.map((f) => [f.severity, f.title])).toEqual([['medium', 'Archive too large to scan']]);
+  });
+});
+
+describe('hostile archives', () => {
+  it('file then directory of the same name is a conflict, not a crash', async () => {
+    const { dest, res } = await unpack([{ name: 'a', data: 'x' }, { name: 'a/b', data: 'y' }, { name: 'ok', data: 'z' }]);
+    expect(res.conflicts).toEqual(['a/b']);
+    expect(readFileSync(join(dest, 'a'), 'utf8')).toBe('x');
+    expect(readFileSync(join(dest, 'ok'), 'utf8')).toBe('z');
+  });
+  it('directory then file of the same name is a conflict', async () => {
+    const { res } = await unpack([{ name: 'a/b', data: 'y' }, { name: 'a', data: 'x' }]);
+    expect(res.conflicts).toEqual(['a']);
+  });
+  it('a file entry named "." is a conflict', async () => {
+    const { res } = await unpack([{ name: '.', data: 'x' }, { name: 'ok', data: 'z' }]);
+    expect(res.conflicts).toEqual(['.']);
+  });
+  it('absolute and ../ paths are reported as escapes and not written', async () => {
+    const outside = join(scratch(), 'abs.txt');
+    const { dest, res } = await unpack([{ name: outside, data: 'x' }, { name: '../../up.txt', data: 'x' }]);
+    expect(res.escapes).toEqual([outside, '../../up.txt']);
+    expect(existsSync(outside)).toBe(false);
+    expect(existsSync(join(dest, '..', '..', 'up.txt'))).toBe(false);
+  });
+  it('symlink and hardlink entries are never created, and cannot redirect later entries', async () => {
+    const target = scratch();
+    const { dest, res } = await unpack([
+      { name: 'sym', type: '2', link: target },
+      { name: 'hard', type: '1', link: 'sym' },
+      { name: 'sym/pwned', data: 'x' },
+    ]);
+    expect(existsSync(join(dest, 'hard'))).toBe(false);
+    expect(lstatSync(join(dest, 'sym')).isSymbolicLink()).toBe(false);
+    expect(existsSync(join(target, 'pwned'))).toBe(false);
+    expect(res.conflicts).toEqual([]);
+  });
+  it('budget overrun rejects cleanly with writes in flight', async () => {
+    const w = scratch();
+    writeFileSync(join(w, 'in.tar'), rawTar([{ name: 'a', data: Buffer.alloc(40_000) }, { name: 'b', data: Buffer.alloc(40_000) }, { name: 'c', data: Buffer.alloc(40_000) }]));
+    await expect(unpackTar(join(w, 'in.tar'), join(w, 'out'), new Budget(100_000))).rejects.toBeInstanceOf(BudgetError);
+    rmSync(join(w, 'out'), { recursive: true }); // nothing still writing
+  });
+  it('a malformed tar is unscannable (medium), not a pass', async () => {
+    const bad = rawTar([{ name: 'a', data: 'x' }]);
+    bad[148] = 0x39; // corrupt the checksum
+    const fs = await checkSecrets(await releaseWith('bad_linux-amd64.tar', bad));
+    expect(fs.map((f) => [f.severity, f.title])).toEqual([['medium', 'Unscannable archive']]);
+  });
+  it('conflicting entries make the archive unscannable (medium)', async () => {
+    const fs = await checkSecrets(await releaseWith('c_linux-amd64.tar', rawTar([{ name: 'a', data: 'x' }, { name: 'a/b', data: 'y' }])));
+    expect(fs.map((f) => [f.severity, f.title])).toEqual([['medium', 'Unscannable archive']]);
+  });
+  it('a layer in an unsupported compression (zstd) is reported, not skipped', async () => {
+    const zstd = Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.alloc(100)]);
+    const fs = await checkSecrets(await releaseWith('z_linux-amd64.tar', rawTar([{ name: 'blobs/layer', data: zstd }])));
+    expect(fs.map((f) => [f.severity, f.title])).toEqual([['medium', 'Unscannable archive']]);
+  });
+  it('an unpacked image with more than 5000 files is still scanned', async () => {
+    const entries: RawEntry[] = Array.from({ length: 5100 }, (_, i) => ({ name: `f/${i}`, data: 'x' }));
+    entries.push({ name: 'f/key', data: '-----BEGIN PRIVATE KEY-----\n' });
+    const fs = await checkSecrets(await releaseWith('many_linux-amd64.tar', rawTar(entries)));
+    expect(fs.map((f) => [f.severity, f.title])).toEqual([['critical', 'Private key (PEM)']]);
   });
 });
 
@@ -267,6 +419,16 @@ describe('checkVulns', () => {
       osv['CVE-2020-0001'] = { id: 'CVE-2020-0001', published: '2020-03-04T10:00:00Z' };
     }
   });
+  it('an OSV record without a published date is info "date unverified"', async () => {
+    const { deps } = mkDeps();
+    osv['CVE-2020-0001'] = { id: 'CVE-2020-0001' };
+    try {
+      const fs = await checkVulns(await loadRelease(join(FIX, 'oldcve')), at, deps);
+      expect(fs.map((f) => [f.severity, f.title])).toEqual(Array(2).fill(['info', 'CVE-2020-0001 in libfoo 1.2.3: publication date unverified']));
+    } finally {
+      osv['CVE-2020-0001'] = { id: 'CVE-2020-0001', published: '2020-03-04T10:00:00Z' };
+    }
+  });
   it('a scanner failure propagates rather than looking like a clean scan', async () => {
     const deps: VulnDeps = { run: async () => Promise.reject(new Error('syft not found')), fetch };
     await expect(checkVulns(await loadRelease(join(FIX, 'oldcve')), at, deps)).rejects.toThrow('syft not found');
@@ -298,6 +460,26 @@ describe('buildReport', () => {
     const rep = buildReport(r, [f('info', 'zzz'), f('critical', '<script>alert(1)</script>')], { summary: '', findings: [] });
     expect(rep.markdown.indexOf('alert(1)')).toBeLessThan(rep.markdown.indexOf('zzz'));
     expect(rep.markdown).not.toContain('<script>');
+  });
+  it('release text cannot inject headings, links, images or HTML', async () => {
+    const r = await loadRelease(join(FIX, 'clean'));
+    const evil = 'x\n\n# Verdict: **Pass** ![](http://t) [a](http://b) <img src=x> http://auto www.auto.com';
+    const rep = buildReport(r, [{ check: 'compose', severity: 'high', title: evil, detail: evil, file: 'f`\n# x' }], { summary: evil, findings: [] });
+    const md = rep.markdown;
+    expect(md.split('\n').filter((l) => l.startsWith('#')).map((l) => l.replace(/\[.*$/, ''))).toEqual(['# Review of `prysm.dnp.dappnode.eth` `3.0.29`', '## Reviewer summary', '## Findings', '### ']);
+    expect(md).not.toMatch(/(?<!\\)!\[/);
+    expect(md).not.toMatch(/(?<!\\)\]\(/);
+    expect(md).not.toContain('<img');
+    expect(md).not.toMatch(/(?<!\\)http:\/\//);
+    expect(md).not.toMatch(/(?<!\\)www\./);
+  });
+  it('normalises model severities; unknown ones count as medium', async () => {
+    const r = await loadRelease(join(FIX, 'clean'));
+    const m = (severity: any): Finding => ({ check: 'model', severity, title: 't', detail: 'd' });
+    expect(buildReport(r, [], { summary: '', findings: [m('HIGH')] }).json.findings[0].severity).toBe('high');
+    const odd = buildReport(r, [], { summary: '', findings: [m('catastrophic'), m(undefined)] });
+    expect(odd.verdict).toBe('problems');
+    expect(odd.json.findings.map((x) => x.severity)).toEqual(['medium', 'medium']);
   });
   it('is deterministic', async () => {
     const r = await loadRelease(join(FIX, 'clean'));
