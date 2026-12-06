@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { decodePaymentSignatureHeader } from '@x402/core/http';
 import type { ReactNode } from 'react';
 import { type Address, type Hex, keccak256 } from 'viem';
@@ -171,6 +171,30 @@ describe('Request a review', () => {
     expect(posts().map((c) => c.paid)).toEqual([false, true]);
     const stored = JSON.parse(localStorage.getItem(KEY)!);
     expect(stored).toMatchObject({ state: 'job', jobId: 'job-1', endpoint: ENDPOINT });
+  });
+
+  it('labels the reviewer server\'s "Attested" answer as From the reviewer, not yet proven (I4)', async () => {
+    serve(
+      (paid) => (paid ? json(202, { jobId: 'job-1' }) : r402()),
+      () => json(200, { status: 'done', releaseHash: RELEASE_HASH, attestationTx: TX, reportURI: 'ipfs://bafyreport', verdict: 'pass' }),
+    );
+    open();
+    fireEvent.click(await screen.findByRole('button', { name: 'Request a review' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign and pay 1 USDC' }));
+    const attested = await screen.findByText('Attested');
+    const box = attested.closest('div')!;
+    const label = within(box).getByText('From the reviewer');
+    expect(label.closest('[data-trust]')).toHaveAttribute('data-trust', 'not-yet-proven');
+  });
+
+  it('labels the reviewer server\'s "Already reviewed — free" answer as From the reviewer (I4)', async () => {
+    serve(() => json(200, { attestation: { releaseHash: RELEASE_HASH, agentId: '7', verdict: 'pass', timestamp: 1_800_000_000, reportURI: 'ipfs://r' } }));
+    open();
+    fireEvent.click(await screen.findByRole('button', { name: 'Request a review' }));
+    const heading = await screen.findByText('Already reviewed — free');
+    const label = within(heading.parentElement!).getByText('From the reviewer');
+    expect(label.closest('[data-trust]')).toHaveAttribute('data-trust', 'not-yet-proven');
+    expect(within(heading.parentElement!).queryByText('Verified')).toBeNull();
   });
 
   it('resumes polling a stored job after a reload and never pays again', async () => {

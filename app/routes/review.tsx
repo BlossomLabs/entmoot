@@ -408,6 +408,7 @@ function ReviewerPanel({ c, contenthash, hint }: { c: Ready; contenthash: Hex; h
                 Read report
               </a>
             )}
+            <TrustLabel kind="not-yet-proven">From the reviewer</TrustLabel>
           </span>
           <p className="m-0 text-sm text-muted">The reviewer says it already attested this release. Nothing was charged.</p>
         </div>
@@ -528,6 +529,7 @@ function JobView({ phase, pollError, retry }: { phase: Extract<Phase, { k: 'job'
         <span className="flex flex-wrap items-center gap-2">
           <strong>Attested</strong>
           {s.verdict && <Verdict verdict={s.verdict} />}
+          <TrustLabel kind="not-yet-proven">From the reviewer</TrustLabel>
         </span>
       ) : s?.status === 'failed' ? (
         <strong>The review failed{s.error ? `: ${s.error}` : ''}</strong>
