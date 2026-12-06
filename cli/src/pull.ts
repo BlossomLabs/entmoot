@@ -12,7 +12,7 @@
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { constants, existsSync } from 'node:fs';
-import { copyFile, link, mkdir, mkdtemp, open, readFile, rm, stat } from 'node:fs/promises';
+import { copyFile, link, mkdir, mkdtemp, open, readFile, rename, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -104,20 +104,40 @@ export function show(s: string, max = 300): string {
   return cut.replace(/[\p{Cc}\u202A-\u202E\u2066-\u2069]/gu, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
-/** An error's message for printing: URLs (which may carry keys) replaced, unsafe characters escaped. */
-function detail(e: unknown): string {
-  const m = typeof e === 'string' ? e : e instanceof Error ? ((e as { shortMessage?: string }).shortMessage ?? e.message) : String(e);
-  return show(m.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'\\]+/gi, '<url>'));
+type Detail = (e: unknown) => string;
+
+/**
+ * Error text for printing: URLs (which may carry keys) replaced, and so is any scheme-less `host[:port]/path?query`
+ * fragment of the configured prover and gateway hosts; unsafe characters escaped.
+ */
+export function redactor(hosts: string[]): Detail {
+  const escaped = hosts.filter((h) => h.length > 0).map((h) => h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const hostRe = escaped.length ? new RegExp(`(?:${escaped.join('|')})(?::\\d+)?[^\\s"'\\\\]*`, 'gi') : undefined;
+  return (e) => {
+    const m = typeof e === 'string' ? e : e instanceof Error ? ((e as { shortMessage?: string }).shortMessage ?? e.message) : String(e);
+    let out = m.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'\\]+/gi, '<url>');
+    if (hostRe) out = out.replace(hostRe, '<host>');
+    return show(out);
+  };
 }
 
-/** viem's `details` of the error behind a failed step (e.g. an HTTP status), redacted like `detail`. */
-function causeDetail(e: unknown): string {
+/** viem's `details` of the error behind a failed step (e.g. an HTTP status), redacted like the message. */
+function causeDetail(e: unknown, detail: Detail): string {
   const d = (e as { details?: unknown } | undefined)?.details;
   // short ones only: a revert's details repeat the whole call
   return typeof d === 'string' && d.length > 0 && d.length <= 200 ? ` (${detail(d)})` : '';
 }
 
-/** An https URL without credentials or query, for printing and use. */
+/** A URL's origin only (never its path or query), or undefined if it is not a URL. */
+function origin(v: string): URL | undefined {
+  try {
+    return new URL(v);
+  } catch {
+    return undefined;
+  }
+}
+
+/** An https URL without credentials or query, for use (only its origin is printed). */
 function proverUrl(v: string): string {
   let u: URL;
   try {
@@ -141,32 +161,34 @@ function mb(n: number): string {
   return n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KiB` : `${(n / 1024 / 1024).toFixed(1)} MiB`;
 }
 
-/** The image archive for `platform` the manifest names, among the verified release files. */
-export function imageArchives(manifest: Uint8Array | undefined, files: string[], platform: string): string[] {
-  if (!manifest) return [];
+export const MAX_MANIFEST_BYTES = 512 * 1024;
+const MANIFEST_NAME = /^[a-z0-9][a-z0-9.-]{0,127}$/;
+const MANIFEST_VERSION = /^[0-9][0-9A-Za-z.+-]{0,63}$/;
+
+/**
+ * The one image archive `docker load` may get (ruling R19): `<manifest name>_<version>_linux-<host arch>.txz`, only
+ * if the manifest declares the host's platform in `architectures` and that exact file is in the verified listing.
+ * Nothing else: no `image.path`, no legacy `.tar.xz`, no default architecture. Otherwise `reason` says why.
+ */
+export function imageArchives(manifest: Uint8Array | undefined, files: string[], platform: string): { file: string } | { reason: string } {
+  if (!manifest) return { reason: `the release has no ${MANIFEST_FILE}` };
   let m: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(new TextDecoder().decode(manifest));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { reason: `${MANIFEST_FILE} is not a JSON object` };
     m = parsed as Record<string, unknown>;
   } catch {
-    return [];
+    return { reason: `${MANIFEST_FILE} is not JSON` };
   }
-  const have = new Set(files);
-  const str = (v: unknown) => (typeof v === 'string' && v.length > 0 ? v : undefined);
-  const name = str(m.name);
-  const version = str(m.version);
-  const archs = Array.isArray(m.architectures) ? m.architectures.filter((a): a is string => typeof a === 'string') : ['linux/amd64'];
-  // DAppNode SDK names: `<name>_<version>_<os>-<arch>.txz` per declared platform; legacy `<name>_<version>.tar.xz`
-  // or the manifest's `image.path`
-  if (name && version && archs.includes(platform)) {
-    const f = `${name}_${version}_${platform.replace('/', '-')}.txz`;
-    if (have.has(f)) return [f];
-  }
-  const image = m.image && typeof m.image === 'object' ? str((m.image as Record<string, unknown>).path)?.replace(/^\.\//, '') : undefined;
-  const legacy = name && version ? `${name}_${version}.tar.xz` : undefined;
-  for (const f of [image, legacy]) if (f && have.has(f)) return [f];
-  return [];
+  const arch = /^linux\/([a-z0-9]{1,16})$/.exec(platform)?.[1];
+  if (!arch) return { reason: `no image archives exist for ${platform}` };
+  if (typeof m.name !== 'string' || !MANIFEST_NAME.test(m.name)) return { reason: `${MANIFEST_FILE} has no valid name` };
+  if (typeof m.version !== 'string' || !MANIFEST_VERSION.test(m.version)) return { reason: `${MANIFEST_FILE} has no valid version` };
+  if (!Array.isArray(m.architectures)) return { reason: `${MANIFEST_FILE} declares no architectures` };
+  if (!m.architectures.includes(platform)) return { reason: `${MANIFEST_FILE} does not declare ${platform} in its architectures` };
+  const file = `${m.name}_${m.version}_linux-${arch}.txz`;
+  if (!files.includes(file)) return { reason: `the release has no ${file} for ${platform}` };
+  return { file };
 }
 
 /** Downloads `file` CID-checked into `dir` under a temporary name; gives it its own name only once verified. */
@@ -216,7 +238,7 @@ async function saveVerified(file: ReleaseFile, dir: string, deps: PullDeps, sign
 type DockerResult = { missing: true } | { missing?: false; code: number; stdout: string; stderr: string };
 const MAX_DOCKER_OUTPUT = 64 * 1024;
 
-function dockerLoad(spawn: Spawn, archive: string): Promise<DockerResult> {
+function dockerLoad(spawn: Spawn, archive: string, detail: Detail): Promise<DockerResult> {
   return new Promise((done) => {
     let child: ChildProcess;
     try {
@@ -239,6 +261,9 @@ function dockerLoad(spawn: Spawn, archive: string): Promise<DockerResult> {
 export async function pull(argv: string[], deps: PullDeps): Promise<number> {
   const say = (s = '') => deps.write(s + '\n');
   const signal = deps.signal ?? new AbortController().signal;
+
+  // Before the prover and gateway are known, only URLs are redacted.
+  let detail = redactor([]);
 
   // ---- arguments, all checked before anything touches the network
   let positionals: string[];
@@ -279,6 +304,10 @@ export async function pull(argv: string[], deps: PullDeps): Promise<number> {
     say(`entmoot: ${detail(e)}`);
     return EXIT.usage;
   }
+  const gateway = deps.gateway ?? DEFAULT_GATEWAY;
+  const proverAt = prover ? origin(prover) : undefined;
+  const gatewayAt = origin(gateway);
+  detail = redactor([proverAt?.host ?? '', gatewayAt?.host ?? '']);
   let checkpoint: { root: Hex; source: string };
   if (values.checkpoint !== undefined) {
     if (!isCheckpointRoot(values.checkpoint)) {
@@ -296,32 +325,35 @@ export async function pull(argv: string[], deps: PullDeps): Promise<number> {
     }
   }
 
-  // ---- the release directory: new, ours, refused if it exists
+  // ---- where the release goes. With --out: staged in a hidden `<out>/.<ens name>.partial-XXXX` and renamed to
+  // `<out>/<ens name>` only once everything verified (an interrupted run leaves only the hidden directory).
+  // Without: a temporary directory, removed after docker load. Either way the directory is new and ours.
   const base = values.out !== undefined ? resolve(values.out) : undefined;
-  if (base && existsSync(join(base, target.ensName))) {
-    say(`entmoot: ${join(base, target.ensName)} already exists; refusing to overwrite it`);
+  const finalDir = base ? join(base, target.ensName) : undefined;
+  if (finalDir && existsSync(finalDir)) {
+    say(`entmoot: ${finalDir} already exists; refusing to overwrite it`);
     return EXIT.usage;
   }
-  let tempBase: string | undefined;
+  let workDir: string;
   let releaseDir: string;
   try {
-    if (base) await mkdir(base, { recursive: true });
-    else {
+    if (base) {
+      await mkdir(base, { recursive: true });
+      workDir = releaseDir = await mkdtemp(join(base, `.${target.ensName}.partial-`));
+    } else {
       const t = deps.tmpDir ?? tmpdir();
       await mkdir(t, { recursive: true });
-      tempBase = await mkdtemp(join(t, 'entmoot-'));
+      workDir = await mkdtemp(join(t, 'entmoot-'));
+      releaseDir = join(workDir, target.ensName);
+      await mkdir(releaseDir);
     }
-    releaseDir = join(base ?? tempBase!, target.ensName);
-    await mkdir(releaseDir); // not recursive: fails if it exists
   } catch (e) {
-    if (tempBase) await rm(tempBase, { recursive: true, force: true });
-    const exists = (e as NodeJS.ErrnoException).code === 'EEXIST';
-    say(`entmoot: ${exists ? `${join(base ?? '', target.ensName)} already exists; refusing to overwrite it` : `cannot create the output directory: ${detail(e)}`}`);
+    say(`entmoot: cannot create the output directory: ${detail(e)}`);
     return EXIT.usage;
   }
   /** On a failed check nothing of the release is kept: the directory is ours and holds only its files. */
   const discard = async () => {
-    await rm(tempBase ?? releaseDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true });
   };
   const fail = async (step: string, why: string) => {
     say(`✗ ${step}: ${why}`);
@@ -333,8 +365,8 @@ export async function pull(argv: string[], deps: PullDeps): Promise<number> {
   say(`entmoot pull ${target.ensName}`);
   say('Trusting:');
   say(`  Ethereum checkpoint ${checkpoint.root} (${checkpoint.source})`);
-  say(`  Colibri prover: ${prover ?? "Colibri's default provers"} (it supplies proofs; the light client checks them)`);
-  say(`Not trusted: the IPFS gateway ${show(deps.gateway ?? DEFAULT_GATEWAY)} (every block is checked against its CID)`);
+  say(`  Colibri prover: ${proverAt ? proverAt.origin : "Colibri's default provers"} (it supplies proofs; the light client checks them)`);
+  say(`Not trusted: the IPFS gateway ${gatewayAt ? gatewayAt.origin : '(invalid URL)'} (every block is checked against its CID)`);
   say();
 
   // ---- checks 1 and 2: Colibri and the resolver proof
@@ -359,7 +391,7 @@ export async function pull(argv: string[], deps: PullDeps): Promise<number> {
     const failed = e.steps.find((s) => s.status === 'failed');
     for (const s of e.steps) {
       if (s.status === 'ok') say(`✓ ${STEP_LABEL[s.id]}: ${STEP_OK[s.id]}`);
-      else if (s === failed) say(`✗ ${STEP_LABEL[s.id]}: ${detail(s.detail ?? e.message)}${causeDetail(e.cause)}`);
+      else if (s === failed) say(`✗ ${STEP_LABEL[s.id]}: ${detail(s.detail ?? e.message)}${causeDetail(e.cause, detail)}`);
       else if (failed) say(`· ${STEP_LABEL[s.id]}: not checked`);
     }
     if (failed) {
@@ -371,7 +403,7 @@ export async function pull(argv: string[], deps: PullDeps): Promise<number> {
   }
 
   // ---- check 3: the release directory listing, CID-checked
-  const ipfs = { gateway: deps.gateway ?? DEFAULT_GATEWAY, signal, ...(deps.fetch ? { fetch: deps.fetch } : {}) };
+  const ipfs = { gateway, signal, ...(deps.fetch ? { fetch: deps.fetch } : {}) };
   let files: ReleaseFile[];
   try {
     files = await releaseFiles(cid, ipfs);
@@ -385,45 +417,58 @@ export async function pull(argv: string[], deps: PullDeps): Promise<number> {
     try {
       await saveVerified(f, releaseDir, deps, signal);
     } catch (e) {
-      return fail(`File ${f.name}`, signal.aborted ? 'interrupted' : detail(e));
+      return fail(`File ${show(f.name)}`, signal.aborted ? 'interrupted' : detail(e));
     }
-    say(`✓ File ${f.name}  ${mb(f.size)}  ${f.cid}`);
+    say(`✓ File ${show(f.name)}  ${mb(f.size)}  ${f.cid}`);
   }
   say(`All ${files.length} files verified.`);
 
-  if (base) {
-    say(`Saved in ${releaseDir}`);
+  if (finalDir) {
+    // checked again: rename() would replace an empty directory created meanwhile
+    if (existsSync(finalDir)) {
+      say(`entmoot: ${finalDir} appeared while downloading; the verified files are kept in ${releaseDir}`);
+      return EXIT.usage;
+    }
+    try {
+      await rename(releaseDir, finalDir);
+    } catch (e) {
+      say(`entmoot: cannot rename to ${finalDir}: ${detail(e)}; the verified files are kept in ${releaseDir}`);
+      return EXIT.usage;
+    }
+    say(`Saved in ${finalDir}`);
     return EXIT.ok;
   }
 
-  // ---- docker load: only now, only the manifest's image archive
+  // ---- docker load: only now, and only the R19 image archive for this host
   let manifest: Uint8Array | undefined;
-  const manifestPath = join(releaseDir, MANIFEST_FILE);
-  if (files.some((f) => f.name === MANIFEST_FILE) && (await stat(manifestPath)).size <= 512 * 1024) manifest = await readFile(manifestPath);
-  const images = imageArchives(manifest, files.map((f) => f.name), deps.platform);
-  if (images.length === 0) {
-    say(`No image archive for ${show(deps.platform)} is named in ${MANIFEST_FILE}; the verified files are in ${releaseDir}`);
-    return EXIT.ok;
+  if (files.some((f) => f.name === MANIFEST_FILE)) {
+    const manifestPath = join(releaseDir, MANIFEST_FILE);
+    if ((await stat(manifestPath)).size > MAX_MANIFEST_BYTES) return fail('Manifest', `${MANIFEST_FILE} is over ${MAX_MANIFEST_BYTES / 1024} KiB`);
+    manifest = await readFile(manifestPath);
   }
-  for (const image of images) {
-    say(`docker load ${image}`);
-    const r = await dockerLoad(deps.spawn, join(releaseDir, image));
-    if (r.missing) {
-      say(`docker was not found. The verified files are kept in ${releaseDir}`);
-      return EXIT.ok;
-    }
-    if (r.code !== 0) {
-      say(`✗ docker load failed (exit code ${r.code}): ${show(r.stderr.trim(), 500)}`);
-      say(`The verified files are kept in ${releaseDir}`);
-      return EXIT.docker;
-    }
-    const loaded = r.stdout.split('\n').flatMap((l) => {
-      const m = /^Loaded image(?: ID)?: (.+)$/.exec(l.trim());
-      return m ? [m[1]] : [];
-    });
-    for (const tag of loaded) say(`  loaded ${show(tag, 200)}`);
-    if (loaded.length === 0) say('  docker reported no image tags');
+  const image = imageArchives(manifest, files.map((f) => f.name), deps.platform);
+  if ('reason' in image) {
+    say(`✗ Nothing to load into Docker: ${show(image.reason)}`);
+    say(`The verified files are kept in ${releaseDir}`);
+    return EXIT.docker;
   }
-  await rm(tempBase!, { recursive: true, force: true });
+  say(`docker load ${show(image.file)}`);
+  const r = await dockerLoad(deps.spawn, join(releaseDir, image.file), detail);
+  if (r.missing) {
+    say(`✗ docker was not found. The verified files are kept in ${releaseDir}`);
+    return EXIT.docker;
+  }
+  if (r.code !== 0) {
+    say(`✗ docker load failed (exit code ${r.code}): ${show(r.stderr.trim(), 500)}`);
+    say(`The verified files are kept in ${releaseDir}`);
+    return EXIT.docker;
+  }
+  const loaded = r.stdout.split('\n').flatMap((l) => {
+    const m = /^Loaded image(?: ID)?: (.+)$/.exec(l.trim());
+    return m ? [m[1]] : [];
+  });
+  for (const tag of loaded) say(`  loaded ${show(tag, 200)}`);
+  if (loaded.length === 0) say('  docker reported no image tags');
+  await discard();
   return EXIT.ok;
 }

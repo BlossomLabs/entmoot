@@ -31,6 +31,7 @@ const stub = vi.hoisted(() => {
   const state = {
     rpcUrl: '',
     fail: false,
+    failMessage: 'stub: proof did not verify',
     heads: new Set<string>(),
     calls: [] as { method: string; block?: unknown }[],
     configs: [] as Record<string, unknown>[],
@@ -49,7 +50,7 @@ const stub = vi.hoisted(() => {
     }
     async request({ method, params }: { method: string; params?: unknown[] }) {
       state.calls.push({ method, block: params?.[1] });
-      if (state.fail) throw new Error('stub: proof did not verify');
+      if (state.fail) throw new Error(state.failMessage);
       if (method === 'eth_call') {
         const block = params?.[1];
         if (typeof block !== 'string' || !state.heads.has(block)) throw new Error(`stub: eth_call not pinned to a verified head (${String(block)})`);
@@ -79,7 +80,7 @@ vi.mock('@corpus-core/colibri-stateless', () => ({
 }));
 
 // imported after the mock is registered (vi.mock is hoisted)
-const { pull, parseTarget } = await import('../../cli/src/pull.ts');
+const { pull, parseTarget, imageArchives } = await import('../../cli/src/pull.ts');
 const { fileStateStore } = await import('../../cli/src/state.ts');
 
 const ROOT = 'dappnode.blossomlabs.eth';
@@ -103,6 +104,8 @@ const manifest = JSON.stringify({
 });
 let release: Awaited<ReturnType<Ipfs['release']>>;
 let older: Awaited<ReturnType<Ipfs['release']>>;
+let hostile: Awaited<ReturnType<Ipfs['release']>>;
+let oversize: Awaited<ReturnType<Ipfs['release']>>;
 let work: string;
 
 type Spawned = { cmd: string; args: string[]; opts: Record<string, unknown>; existed: Record<string, boolean> };
@@ -168,11 +171,23 @@ beforeAll(async () => {
     { chunk: 16 * 1024 },
   );
   older = await ipfs.release({ 'dappnode_package.json': JSON.stringify({ shortDescription: 'older' }) });
+  // no `architectures`, and an image.path naming a file that is not the R19 archive
+  hostile = await ipfs.release({
+    'dappnode_package.json': JSON.stringify({ name: 'prysm.dnp.dappnode.eth', version: '3.0.30', image: { path: DECOY } }),
+    [DECOY]: decoy,
+    'prysm.dnp.dappnode.eth_3.0.30_linux-amd64.txz': image,
+  });
+  oversize = await ipfs.release({
+    'dappnode_package.json': JSON.stringify({ name: 'prysm.dnp.dappnode.eth', version: '3.0.31', architectures: ['linux/amd64'], pad: 'x'.repeat(600 * 1024) }),
+    'prysm.dnp.dappnode.eth_3.0.31_linux-amd64.txz': image,
+  });
   tree = await env.newPackageTree(ROOT, ['dnp', 'public'], alice);
   await pc('createPackage', ['prysm', bob, []]);
   await pc('publishBatch', ['prysm', [
     { version: '3.0.28', contenthash: older.contenthash },
     { version: '3.0.29', contenthash: release.contenthash },
+    { version: '3.0.30', contenthash: hostile.contenthash },
+    { version: '3.0.31', contenthash: oversize.contenthash },
   ]], bob);
   await pc('setTag', ['prysm', 'latest', '3.0.29'], bob);
   await env.registerEthSub('blossomlabs', 'dappnode', alice);
@@ -193,6 +208,8 @@ beforeEach(() => {
   stub.state.configs.length = 0;
   stub.state.storage.length = 0;
   stub.state.fail = false;
+  stub.state.failMessage = 'stub: proof did not verify';
+  ipfs.onPull = undefined;
   ipfs.tampered.clear();
   ipfs.requests.length = 0;
   return () => rmSync(work, { recursive: true, force: true });
@@ -243,7 +260,9 @@ describe('entmoot pull (stub Colibri, real storage proofs)', () => {
     // what is trusted
     expect(text).toContain(CHECKPOINT);
     expect(text).toMatch(/--checkpoint/);
-    expect(text).toContain('https://prover.test/x');
+    // only the prover's origin is printed
+    expect(text).toContain('https://prover.test');
+    expect(text).not.toContain('prover.test/x');
     expect(stub.state.configs[0]).toMatchObject({ trusted_checkpoint: CHECKPOINT, prover: ['https://prover.test/x'], proofStrategy: 'verified-only' });
     // the four checks, in order
     const colibri = lineIndex(text, /✓ Colibri/);
@@ -313,6 +332,22 @@ describe('entmoot pull (stub Colibri, real storage proofs)', () => {
     const { code } = await run([NAME, '--out', out]);
     expect(code).not.toBe(0);
     expect(existsSync(join(out, NAME))).toBe(false);
+    expect(readdirSync(out)).toEqual([]);
+  });
+
+  test('--out stages the release in a hidden partial directory and renames it only at the end', async () => {
+    const out = join(work, 'out');
+    const seen: string[][] = [];
+    ipfs.onPull = () => void seen.push(existsSync(out) ? readdirSync(out) : []);
+    const { code } = await run([NAME, '--out', out]);
+    expect(code).toBe(0);
+    expect(seen.length).toBeGreaterThan(0);
+    // while files download, only the hidden staging directory exists
+    for (const entries of seen) {
+      expect(entries).not.toContain(NAME);
+      for (const e of entries) expect(e).toMatch(new RegExp(`^\\.${NAME.replace(/\./g, '\\.')}\\.partial-`));
+    }
+    expect(readdirSync(out)).toEqual([NAME]);
   });
 
   test.each([
@@ -380,14 +415,55 @@ describe('entmoot pull (stub Colibri, real storage proofs)', () => {
     expect(text).toMatch(/no release/i);
   });
 
-  test('docker missing: says so, keeps the verified files, exit 0', async () => {
+  test('docker missing: says so, keeps the verified files, exit 3', async () => {
     const docker = dockerStub({ missing: true });
     const { code, out: text } = await run([NAME], { docker });
-    expect(code).toBe(0);
+    expect(code).toBe(3);
     expect(text).toMatch(/docker was not found/i);
     const kept = readdirSync(join(work, 'tmp'));
     expect(kept).toHaveLength(1);
     expect(readdirSync(join(work, 'tmp', kept[0], NAME)).sort()).toEqual(Object.keys(release.files).sort());
+  });
+
+  test('R19: a hostile image.path and no architectures: nothing is loaded, the reason is printed, exit 3', async () => {
+    const docker = dockerStub();
+    const { code, out: text } = await run(['dnp/prysm/3.0.30'], { docker });
+    expect(code).toBe(3);
+    expect(text).toMatch(/architectures/);
+    expect(docker.calls).toEqual([]);
+  });
+
+  test('R19: the host architecture is not in the release: nothing is loaded, exit 3', async () => {
+    const docker = dockerStub();
+    const { code, out: text } = await run([NAME], { docker, platform: 'linux/riscv64' });
+    expect(code).toBe(3);
+    expect(text).toMatch(/linux\/riscv64/);
+    expect(docker.calls).toEqual([]);
+  });
+
+  test('a manifest over 512 KiB is a failed check: exit 1, nothing loaded or kept', async () => {
+    const docker = dockerStub();
+    const { code, out: text } = await run(['dnp/prysm/3.0.31'], { docker });
+    expect(code).toBe(1);
+    expect(text).toMatch(/✗ Manifest: .*512 KiB/);
+    expect(docker.calls).toEqual([]);
+    expect(readdirSync(join(work, 'tmp'))).toEqual([]);
+  });
+
+  test('error text never shows prover or gateway paths and queries, even without a scheme', async () => {
+    stub.state.fail = true;
+    stub.state.failMessage = 'fetch failed: prover.test/v1/proof?dkey=SECRET1';
+    const a = await run([NAME, '--prover', 'https://prover.test']);
+    expect(a.code).toBe(1);
+    expect(a.out).not.toMatch(/SECRET1|prover\.test\/v1/);
+    stub.state.fail = false;
+    const failing = (async () => {
+      throw new Error('getaddrinfo ENOTFOUND gw.test/ipfs/bafy?key=SECRET2');
+    }) as unknown as typeof fetch;
+    const b = await run([NAME], { fetch: failing });
+    expect(b.code).toBe(1);
+    expect(b.out).toMatch(/✗ Release directory/);
+    expect(b.out).not.toMatch(/SECRET2|gw\.test\/ipfs/);
   });
 
   test('docker load failing: non-zero exit, files kept', async () => {
@@ -396,6 +472,40 @@ describe('entmoot pull (stub Colibri, real storage proofs)', () => {
     expect(code).not.toBe(0);
     expect(text).toMatch(/docker load failed/i);
     expect(readdirSync(join(work, 'tmp'))).toHaveLength(1);
+  });
+});
+
+describe('imageArchives (ruling R19)', () => {
+  const enc = (m: unknown) => new TextEncoder().encode(JSON.stringify(m));
+  const m = { name: 'prysm.dnp.dappnode.eth', version: '3.0.29', architectures: ['linux/amd64', 'linux/arm64'] };
+  const files = [IMAGE, ARM_IMAGE, DECOY, 'dappnode_package.json'];
+
+  test("only the host arch's <name>_<version>_linux-<arch>.txz", () => {
+    expect(imageArchives(enc(m), files, 'linux/amd64')).toEqual({ file: IMAGE });
+    expect(imageArchives(enc(m), files, 'linux/arm64')).toEqual({ file: ARM_IMAGE });
+  });
+
+  test('a hostile image.path is never used', () => {
+    expect(imageArchives(enc({ ...m, image: { path: DECOY } }), [DECOY, 'dappnode_package.json'], 'linux/amd64')).toHaveProperty('reason');
+    expect(imageArchives(enc({ ...m, architectures: undefined, image: { path: IMAGE } }), files, 'linux/amd64')).toHaveProperty('reason');
+  });
+
+  test('no architectures: no default, nothing loaded', () => {
+    expect(imageArchives(enc({ name: m.name, version: m.version }), files, 'linux/amd64')).toEqual({ reason: expect.stringMatching(/architectures/) });
+  });
+
+  test('the legacy <name>_<version>.tar.xz is never used', () => {
+    expect(imageArchives(enc(m), ['prysm.dnp.dappnode.eth_3.0.29.tar.xz'], 'linux/amd64')).toHaveProperty('reason');
+  });
+
+  test('host arch not declared, or its file not in the verified listing', () => {
+    expect(imageArchives(enc({ ...m, architectures: ['linux/arm64'] }), files, 'linux/amd64')).toHaveProperty('reason');
+    expect(imageArchives(enc(m), [ARM_IMAGE], 'linux/amd64')).toHaveProperty('reason');
+    expect(imageArchives(enc(m), files, 'linux/riscv64')).toHaveProperty('reason');
+  });
+
+  test('a name or version that could build a path is refused', () => {
+    expect(imageArchives(enc({ ...m, name: '../x' }), ['../x_3.0.29_linux-amd64.txz'], 'linux/amd64')).toHaveProperty('reason');
   });
 });
 
