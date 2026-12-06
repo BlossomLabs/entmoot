@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
+pragma solidity ^0.8.24;
 
+import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {NameCoder} from "@ens/contracts/utils/NameCoder.sol";
 import {LibLabel} from "@ensv2/utils/LibLabel.sol";
 import {PermissionedRegistry} from "@ensv2/registry/PermissionedRegistry.sol";
@@ -16,7 +17,8 @@ import {L2NamesFactory} from "./L2NamesFactory.sol";
 ///
 /// Roles it takes (no admin bits on any registry, so nobody can be granted root roles there):
 ///   tree registry root: REGISTRAR (issue, re-register on recovery), UNREGISTER (recovery);
-///   apex resolver root: the record roles, shared with `apexAdmin` (no admin bits anywhere);
+///   apex resolver, base node only (nothing at its root): the record roles and their admin bits (to rotate
+///   `apexAdmin`, who holds the record roles on the base node only);
 ///   each connected user clone root: the record roles and their admin bits.
 ///
 /// A user (token owner) holds, on the token: SET_RESOLVER, SET_SUBREGISTRY and the transfer role; on its
@@ -37,7 +39,9 @@ import {L2NamesFactory} from "./L2NamesFactory.sol";
 /// the clone, and recovery restores the clone.
 ///
 /// Records are keyed by namehash(label . baseName); the apex resolver holds the base name's own records.
-contract NamesController {
+/// Every state-changing entry point is `nonReentrant`: registry.register mints the ERC-1155 token and calls
+/// the receiver, which must not be able to re-enter the controller mid-action.
+contract NamesController is ReentrancyGuardTransient {
     uint64 internal constant NEVER_EXPIRES = type(uint64).max;
     uint256 internal constant TREE_ROOT_ROLES = RegistryRolesLib.ROLE_REGISTRAR | RegistryRolesLib.ROLE_UNREGISTER;
     uint256 internal constant TOKEN_ROLES = RegistryRolesLib.ROLE_SET_RESOLVER | RegistryRolesLib.ROLE_SET_SUBREGISTRY
@@ -59,7 +63,7 @@ contract NamesController {
     L2NamesFactory public immutable factory;
     PermissionedRegistry public immutable registry;
     FixedPermissionedResolver public immutable apexResolver;
-    address public immutable apexAdmin;
+    address public apexAdmin;
     bytes32 public immutable baseNode;
     bytes public baseName;
 
@@ -74,6 +78,7 @@ contract NamesController {
     event NameEmancipated(string label);
     event RegistrarSet(address registrar, bool enabled);
     event AppAdminSet(address account, bool enabled);
+    event ApexAdminSet(address oldAdmin, address newAdmin);
 
     error NoAppAdmins();
     error LastAppAdmin();
@@ -97,7 +102,7 @@ contract NamesController {
     /// @param apexAdmin_ May write the base name's own records on the apex resolver directly.
     constructor(L2NamesFactory factory_, bytes memory baseName_, address[] memory appAdmins, address apexAdmin_) {
         if (appAdmins.length == 0) revert NoAppAdmins();
-        if (apexAdmin_ == address(0)) revert ZeroAddress();
+        if (apexAdmin_ == address(0) || apexAdmin_ == address(this)) revert ZeroAddress();
         factory = factory_;
         if (baseName_.length < 2) revert InvalidBaseName(); // "" or the root name
         baseName = baseName_;
@@ -106,11 +111,12 @@ contract NamesController {
         baseNode = node;
         apexAdmin = apexAdmin_;
         registry = factory_.newRegistry(address(this), TREE_ROOT_ROLES);
-        // Admin bits only long enough to share the record roles with apexAdmin, then renounced.
+        // Root roles only long enough to scope everything to the base node, then renounced.
         FixedPermissionedResolver apex =
             factory_.newResolver(address(this), RECORD_ROLES | RECORD_ADMIN_ROLES, new bytes[](0));
-        apex.authorizeNameRoles(ANY_NAME, RECORD_ROLES, apexAdmin_, true);
-        apex.authorizeNameRoles(ANY_NAME, RECORD_ADMIN_ROLES, address(this), false);
+        apex.authorizeNameRoles(baseName_, RECORD_ROLES | RECORD_ADMIN_ROLES, address(this), true);
+        apex.authorizeNameRoles(baseName_, RECORD_ROLES, apexAdmin_, true);
+        apex.authorizeNameRoles(ANY_NAME, RECORD_ROLES | RECORD_ADMIN_ROLES, address(this), false);
         apexResolver = apex;
         for (uint256 i; i < appAdmins.length; ++i) {
             if (appAdmins[i] == address(0)) revert ZeroAddress();
@@ -121,33 +127,44 @@ contract NamesController {
     // ------------------------------------------------------------------ app
 
     /// @notice Adds or removes an app admin. The last one can't be removed: add the new admin first.
-    function setAppAdmin(address account, bool enabled) external onlyAppAdmin {
+    function setAppAdmin(address account, bool enabled) external nonReentrant onlyAppAdmin {
         if (account == address(0)) revert ZeroAddress();
         _setAppAdmin(account, enabled);
     }
 
     function _setAppAdmin(address account, bool enabled) internal {
-        if (isAppAdmin[account] != enabled) {
-            if (enabled) {
-                ++appAdminCount;
-            } else {
-                if (appAdminCount == 1) revert LastAppAdmin();
-                --appAdminCount;
-            }
-            isAppAdmin[account] = enabled;
+        if (isAppAdmin[account] == enabled) return;
+        if (enabled) {
+            ++appAdminCount;
+        } else {
+            if (appAdminCount == 1) revert LastAppAdmin();
+            --appAdminCount;
         }
+        isAppAdmin[account] = enabled;
         emit AppAdminSet(account, enabled);
     }
 
     /// @notice Allows `registrar` (e.g. a Durin compat registry) to issue names, and nothing else.
-    function setRegistrar(address registrar, bool enabled) external onlyAppAdmin {
+    function setRegistrar(address registrar, bool enabled) external nonReentrant onlyAppAdmin {
         if (registrar == address(0)) revert ZeroAddress();
+        if (isRegistrar[registrar] == enabled) return;
         isRegistrar[registrar] = enabled;
         emit RegistrarSet(registrar, enabled);
     }
 
+    /// @notice Moves the apex record roles (base node only) from the current `apexAdmin` to `account`.
+    function setApexAdmin(address account) external nonReentrant onlyAppAdmin {
+        if (account == address(0) || account == address(this)) revert ZeroAddress();
+        address old = apexAdmin;
+        bytes memory base = baseName;
+        apexResolver.authorizeNameRoles(base, RECORD_ROLES, old, false);
+        apexResolver.authorizeNameRoles(base, RECORD_ROLES, account, true);
+        apexAdmin = account;
+        emit ApexAdminSet(old, account);
+    }
+
     /// @notice Writes the base name's own records. `setters`: record setters on `baseNode` only.
-    function setApexRecords(bytes[] calldata setters) external onlyAppAdmin {
+    function setApexRecords(bytes[] calldata setters) external nonReentrant onlyAppAdmin {
         _checkSetters(baseNode, setters);
         apexResolver.multicall(setters);
     }
@@ -159,6 +176,7 @@ contract NamesController {
     /// role holder is `owner` and the app never has power over the name.
     function issue(string calldata label, address owner, bytes[] calldata recordSetters, bool emancipated)
         external
+        nonReentrant
         returns (FixedPermissionedResolver res)
     {
         if (!isAppAdmin[msg.sender] && !isRegistrar[msg.sender]) revert NotAppAdminOrRegistrar();
@@ -184,7 +202,7 @@ contract NamesController {
     /// @notice App admin, only while connected. Re-registers `label` to `newOwner`: fresh token, same
     /// resolver clone (records kept), no subregistry. The previous owner, its operators and its record
     /// roles on the clone lose every power over the name.
-    function recoverName(string calldata label, address newOwner) external onlyAppAdmin {
+    function recoverName(string calldata label, address newOwner) external nonReentrant onlyAppAdmin {
         Name storage n = _connected(label);
         if (newOwner == address(0) || newOwner == address(this)) revert InvalidOwner();
         uint256 id = LibLabel.id(label);
@@ -197,7 +215,7 @@ contract NamesController {
 
     /// @notice Name owner. The app loses recovery and record power over the name, forever: the owner gets
     /// the record admin bits on its clone and the controller renounces all its roles there.
-    function emancipate(string calldata label) external {
+    function emancipate(string calldata label) external nonReentrant {
         Name storage n = _known(label);
         if (registry.getOwner(LibLabel.id(label)) != msg.sender) revert NotNameOwner();
         if (n.emancipated) revert NotConnected(label);
@@ -214,14 +232,14 @@ contract NamesController {
 
     /// @notice Anyone, while connected: moves the user record roles on the clone to the current token
     /// owner (after a transfer).
-    function syncRecordHolder(string calldata label) external {
+    function syncRecordHolder(string calldata label) external nonReentrant {
         Name storage n = _connected(label);
         address owner = registry.getOwner(LibLabel.id(label));
         if (owner != n.recordHolder) _moveRecordRoles(n, owner);
     }
 
     /// @notice App admin, only while connected. `setters`: record setters on the name's own node only.
-    function setRecordsAsApp(string calldata label, bytes[] calldata setters) external onlyAppAdmin {
+    function setRecordsAsApp(string calldata label, bytes[] calldata setters) external nonReentrant onlyAppAdmin {
         Name storage n = _connected(label);
         _checkSetters(_child(label), setters);
         n.resolver.multicall(setters);

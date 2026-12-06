@@ -17,6 +17,8 @@ import {FixedPermissionedResolver} from "../../src/l2/FixedPermissionedResolver.
 import {L2NamesFactory} from "../../src/l2/L2NamesFactory.sol";
 import {NamesController} from "../../src/l2/NamesController.sol";
 import {RoleAsserts} from "./helpers/RoleAsserts.sol";
+import {ReentrantAdmin} from "./helpers/ReentrantAdmin.sol";
+import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 
 contract NamesControllerTest is RoleAsserts {
     event NameIssued(string label, address owner, FixedPermissionedResolver resolver, bool emancipated);
@@ -25,6 +27,7 @@ contract NamesControllerTest is RoleAsserts {
     event RegistrarSet(address registrar, bool enabled);
     event AppAdminSet(address account, bool enabled);
     event ResolverCreated(address resolver, address admin);
+    event ApexAdminSet(address oldAdmin, address newAdmin);
 
     string constant BASE = "example.eth";
     bytes constant CH = hex"e3010170122029f2d17be6139079dc48696d1f582a8530eb9805b561eda517e22a892c7e3f1f";
@@ -121,8 +124,7 @@ contract NamesControllerTest is RoleAsserts {
     }
 
     /// After every action: on the tree registry only the controller holds root roles (REGISTRAR and
-    /// UNREGISTER, no admin bits); on the apex resolver only the controller and apexAdmin (record roles, no
-    /// admin bits); on each user clone, while connected, the controller holds record roles + their admin
+    /// UNREGISTER, no admin bits); on the apex resolver see below; on each user clone, while connected, the controller holds record roles + their admin
     /// bits and the current record holder holds the record roles only; once emancipated, the controller
     /// holds nothing and the holder holds record roles + admin bits. Each token owner holds exactly the
     /// user token roles.
@@ -130,10 +132,15 @@ contract NamesControllerTest is RoleAsserts {
         assertNoForeignRootRoles(IEnhancedAccessControl(address(reg)), _arr(address(ctl)));
         assertEq(reg.roles(0, address(ctl)), RegistryRolesLib.ROLE_REGISTRAR | RegistryRolesLib.ROLE_UNREGISTER);
 
+        // apex: nobody at the root; on the base node only the controller (record roles + admin bits, to
+        // rotate apexAdmin) and the current apexAdmin (record roles), and the count proves nobody else
         FixedPermissionedResolver apex = ctl.apexResolver();
-        assertNoForeignRootRoles(IEnhancedAccessControl(address(apex)), _arr(address(ctl), apexAdmin));
-        assertEq(apex.roles(0, address(ctl)), RECORD_ROLES, "controller apex roles");
-        assertEq(apex.roles(0, apexAdmin), RECORD_ROLES, "apexAdmin apex roles");
+        assertNoForeignRootRoles(IEnhancedAccessControl(address(apex)), new address[](0));
+        uint256 baseRes = PermissionedResolverLib.resource(_baseNode(), 0);
+        address apexA = ctl.apexAdmin();
+        assertEq(apex.roles(baseRes, address(ctl)), RECORD_ROLES | RECORD_ADMIN, "controller apex roles");
+        assertEq(apex.roles(baseRes, apexA), RECORD_ROLES, "apexAdmin apex roles");
+        assertEq(apex.roleCount(baseRes), apex.roles(baseRes, address(ctl)) + RECORD_ROLES, "apex foreign holder");
 
         for (uint256 i; i < issued.length; ++i) {
             string memory label = issued[i];
@@ -149,7 +156,9 @@ contract NamesControllerTest is RoleAsserts {
                 assertEq(r.roles(0, holder), RECORD_ROLES, "holder clone roles");
             }
             assertEq(r.roleCount(PermissionedResolverLib.resource(_node(label), 0)), 0, "role on name node");
-            assertEq(reg.roles(_tok(label), owner), TOKEN_ROLES, "token roles");
+            uint256 tok = _tok(label);
+            assertEq(reg.roles(tok, owner), TOKEN_ROLES, "token roles");
+            assertEq(reg.roleCount(tok), TOKEN_ROLES, "foreign token role holder");
         }
     }
 
@@ -190,7 +199,12 @@ contract NamesControllerTest is RoleAsserts {
         vm.expectRevert(NamesController.NotAppAdmin.selector);
         ctl.setAppAdmin(stranger, true);
         vm.startPrank(app);
-        ctl.setAppAdmin(stranger, false); // non-admin removal doesn't skew the count
+        // no-ops: no event, and a non-admin removal doesn't skew the count
+        vm.expectEmit(address(ctl), 0);
+        emit AppAdminSet(stranger, false);
+        ctl.setAppAdmin(stranger, false);
+        vm.expectEmit(address(ctl), 0);
+        emit AppAdminSet(app, true);
         ctl.setAppAdmin(app, true);
         vm.expectRevert(NamesController.ZeroAddress.selector);
         ctl.setAppAdmin(address(0), true);
@@ -235,6 +249,19 @@ contract NamesControllerTest is RoleAsserts {
         vm.prank(apexAdmin);
         vm.expectPartialRevert(IEnhancedAccessControl.EACCannotRevokeRoles.selector);
         apex.authorizeNameRoles(hex"00", RECORD_ROLES, address(ctl), false);
+        vm.prank(apexAdmin);
+        vm.expectPartialRevert(IEnhancedAccessControl.EACCannotGrantRoles.selector);
+        apex.authorizeNameRoles(NameCoder.encode(BASE), RECORD_ROLES, stranger, true);
+        vm.prank(apexAdmin);
+        vm.expectPartialRevert(IEnhancedAccessControl.EACCannotRevokeRoles.selector);
+        apex.authorizeNameRoles(NameCoder.encode(BASE), RECORD_ROLES, address(ctl), false);
+        // apexAdmin's roles cover the base name only, not other nodes in the apex clone
+        vm.prank(apexAdmin);
+        vm.expectPartialRevert(IEnhancedAccessControl.EACUnauthorizedAccountRoles.selector);
+        apex.setText(_node("alice"), "description", "x");
+        vm.prank(apexAdmin);
+        vm.expectPartialRevert(IEnhancedAccessControl.EACUnauthorizedAccountRoles.selector);
+        apex.setText(bytes32(0), "description", "x");
         // the app writes only the base name's records, and only record setters
         vm.startPrank(app);
         vm.expectRevert(abi.encodeWithSelector(NamesController.InvalidSetter.selector, 0));
@@ -484,6 +511,7 @@ contract NamesControllerTest is RoleAsserts {
         reg.setSubregistry(oldTok, IRegistry(address(sub)));
         reg.setResolver(oldTok, mate);
         vm.stopPrank();
+        _checkRoles();
 
         vm.prank(stranger);
         vm.expectRevert(NamesController.NotAppAdmin.selector);
@@ -617,6 +645,10 @@ contract NamesControllerTest is RoleAsserts {
         vm.prank(app);
         ctl.setRegistrar(registrar, true);
         assertTrue(ctl.isRegistrar(registrar));
+        vm.expectEmit(address(ctl), 0); // no-op: no event
+        emit RegistrarSet(registrar, true);
+        vm.prank(app);
+        ctl.setRegistrar(registrar, true);
 
         vm.prank(registrar);
         ctl.issue("alice", alice, _setters(_node("alice"), alice), false);
@@ -639,6 +671,7 @@ contract NamesControllerTest is RoleAsserts {
         vm.prank(registrar);
         vm.expectRevert(NamesController.NotAppAdminOrRegistrar.selector);
         ctl.issue("bob", bob, new bytes[](0), false);
+        _checkRoles();
     }
 
     // ------------------------------------------------------------------ nested names
@@ -681,6 +714,135 @@ contract NamesControllerTest is RoleAsserts {
         vm.expectPartialRevert(IEnhancedAccessControl.EACUnauthorizedAccountRoles.selector);
         reg.setURI("x", IRegistryURIRenderer(address(0)));
         vm.stopPrank();
+        _checkRoles();
+    }
+
+    // ------------------------------------------------------------------ apexAdmin rotation (M2)
+
+    function test_setApexAdmin() public {
+        FixedPermissionedResolver apex = ctl.apexResolver();
+        bytes32 base = _baseNode();
+        address[3] memory nope = [apexAdmin, registrar, stranger];
+        for (uint256 i; i < nope.length; i++) {
+            vm.prank(nope[i]);
+            vm.expectRevert(NamesController.NotAppAdmin.selector);
+            ctl.setApexAdmin(nope[i]);
+        }
+        vm.startPrank(app);
+        vm.expectRevert(NamesController.ZeroAddress.selector);
+        ctl.setApexAdmin(address(0));
+        vm.expectRevert(NamesController.ZeroAddress.selector);
+        ctl.setApexAdmin(address(ctl));
+        vm.expectEmit();
+        emit ApexAdminSet(apexAdmin, mate);
+        ctl.setApexAdmin(mate);
+        vm.stopPrank();
+        assertEq(ctl.apexAdmin(), mate);
+        _checkRoles();
+        vm.prank(apexAdmin);
+        vm.expectPartialRevert(IEnhancedAccessControl.EACUnauthorizedAccountRoles.selector);
+        apex.setText(base, "description", "old");
+        vm.prank(mate);
+        apex.setText(base, "description", "new");
+        assertEq(apex.text(base, "description"), "new");
+        vm.prank(app);
+        ctl.setApexAdmin(mate); // same admin: roles unchanged
+        _checkRoles();
+        vm.prank(app);
+        ctl.setApexRecords(_one(_text(base, "description", "app")));
+        assertEq(apex.text(base, "description"), "app");
+    }
+
+    // ------------------------------------------------------------------ recovery edge cases (M3)
+
+    function test_recoverName_afterTransferWithoutSync() public {
+        FixedPermissionedResolver r = _issue("alice", alice, false);
+        uint256 tok = _tok("alice");
+        vm.prank(alice);
+        reg.safeTransferFrom(alice, bob, tok, 1, "");
+        _checkRoles(); // alice still the record holder, bob the token owner
+        vm.prank(app);
+        ctl.recoverName("alice", newOwner);
+        expectedHolder[keccak256("alice")] = newOwner;
+        _checkRoles();
+        assertEq(r.roles(0, alice), 0, "stale holder kept record roles");
+        assertEq(r.roles(0, bob), 0);
+        vm.prank(alice);
+        vm.expectPartialRevert(IEnhancedAccessControl.EACUnauthorizedAccountRoles.selector);
+        r.setText(_node("alice"), "url", "x");
+        vm.prank(newOwner);
+        r.setText(_node("alice"), "url", "ok");
+    }
+
+    function test_recoverName_dropsDelegatedTransferBit() public {
+        _issue("alice", alice, false);
+        uint256 tok = _tok("alice");
+        uint256 transferBit = RegistryRolesLib.ROLE_CAN_TRANSFER_ADMIN >> 128;
+        vm.prank(alice);
+        reg.grantRoles(tok, transferBit, mate);
+        tok = _tok("alice"); // regenerated
+        assertEq(reg.roles(tok, mate), transferBit);
+        vm.prank(app);
+        ctl.recoverName("alice", newOwner);
+        expectedHolder[keccak256("alice")] = newOwner;
+        tok = _tok("alice");
+        assertEq(reg.roles(tok, mate), 0);
+        _checkRoles();
+    }
+
+    // ------------------------------------------------------------------ re-entrancy (C1)
+
+    /// Review PoC: an app-admin contract issues a name to itself and, in the mint callback, recovers it to a
+    /// victim; the outer register would then grant the attacker token roles on the victim's resource.
+    function test_reentrancy_issueCallbackRecover() public {
+        ReentrantAdmin evil = new ReentrantAdmin();
+        vm.prank(app);
+        ctl.setAppAdmin(address(evil), true);
+        evil.arm(address(ctl), abi.encodeCall(ctl.recoverName, ("alice", alice)));
+        vm.expectRevert(ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
+        evil.exec(address(ctl), abi.encodeCall(ctl.issue, ("alice", address(evil), new bytes[](0), false)));
+        (FixedPermissionedResolver r,,) = ctl.nameOf("alice");
+        assertEq(address(r), address(0));
+        _checkRoles();
+    }
+
+    /// Same through recoverName(newOwner = the attacker contract).
+    function test_reentrancy_recoverCallbackRecover() public {
+        _issue("alice", alice, false);
+        ReentrantAdmin evil = new ReentrantAdmin();
+        vm.prank(app);
+        ctl.setAppAdmin(address(evil), true);
+        evil.arm(address(ctl), abi.encodeCall(ctl.recoverName, ("alice", bob)));
+        vm.expectRevert(ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
+        evil.exec(address(ctl), abi.encodeCall(ctl.recoverName, ("alice", address(evil))));
+        assertEq(reg.findOwner("alice"), alice);
+        _checkRoles();
+    }
+
+    /// Every state-changing entry point refuses re-entry from the mint callback.
+    function test_reentrancy_everyEntryPointLocked() public {
+        _issue("alice", alice, false);
+        ReentrantAdmin evil = new ReentrantAdmin();
+        vm.prank(app);
+        ctl.setAppAdmin(address(evil), true);
+        bytes[8] memory reentries = [
+            abi.encodeCall(ctl.issue, ("bob", bob, new bytes[](0), false)),
+            abi.encodeCall(ctl.recoverName, ("alice", bob)),
+            abi.encodeCall(ctl.emancipate, ("evil")),
+            abi.encodeCall(ctl.syncRecordHolder, ("alice")),
+            abi.encodeCall(ctl.setRecordsAsApp, ("alice", new bytes[](0))),
+            abi.encodeCall(ctl.setApexRecords, (new bytes[](0))),
+            abi.encodeCall(ctl.setRegistrar, (stranger, true)),
+            abi.encodeCall(ctl.setAppAdmin, (stranger, true))
+        ];
+        for (uint256 i; i < reentries.length; i++) {
+            evil.arm(address(ctl), reentries[i]);
+            vm.expectRevert(ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
+            evil.exec(address(ctl), abi.encodeCall(ctl.issue, ("evil", address(evil), new bytes[](0), false)));
+        }
+        evil.arm(address(ctl), abi.encodeCall(ctl.setApexAdmin, (stranger)));
+        vm.expectRevert(ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
+        evil.exec(address(ctl), abi.encodeCall(ctl.issue, ("evil", address(evil), new bytes[](0), false)));
         _checkRoles();
     }
 }
