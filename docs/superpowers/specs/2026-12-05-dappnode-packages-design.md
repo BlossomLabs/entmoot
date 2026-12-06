@@ -73,7 +73,7 @@ The user also chose: **Blossom copies the packages and holds the keys until DApp
 - **Namespaces:** `dnp` mirrors `dnp.dappnode.eth`, `public` mirrors `public.dappnode.eth`. Package names are copied unchanged.
 - **Version label:** `"v" + version` with every `.` replaced by `-`. APM `1.0.87` → `v1-0-87`.
 - **Allowed version strings (v1):** characters `[0-9a-z.-]`, starting with a digit, 1–60 chars. The contract derives the label and **rejects a version whose label already exists**, so two strings that map to the same label (`2.0.0-beta.0` vs `2.0.0-beta-0`) can't both be published; first wins.
-- **Tag label:** `[a-z0-9-]`, 1–32 chars, and must **not** start with `v` followed by a digit, so tags and versions never collide. Default tag: `latest`.
+- **Tag label:** `[a-z0-9-]`, 1–32 chars, and must **not** start with `v` followed by a digit, so tags and versions never collide. Default tag: `latest`. By convention `quickbeam` (the hasty Ent) points to a published but not yet released version, so it can be tried and reviewed before `latest` moves to it (decided 2026-12-06); it is an ordinary tag, set by the publisher, and the mirror never sets it.
 - **Allowed package names:** `[a-z0-9-]`, 1–63 chars (DNS label). All 273 APM names fit; the import reports any that don't.
 - **ENSIP-15:** a label with `-` at both index 2 and 3 (e.g. `xn--…`) is not normalizable, so package names, tags, and versions whose derived label would have it (`1.-a` → `v1--a`) are rejected. APM versions are `x.y.z` integers (labels `vX-Y-Z`), so they never hit this; the mirror skips such package names as `invalid package name`.
 
