@@ -9,10 +9,13 @@
 // - Reverts are verified results. Colibri reports them as EIP-1193 code 3 with the revert data, and they
 //   are passed through so viem can run CCIP-Read on an OffchainLookup revert. The callback eth_call
 //   comes back through this transport and is verified like any other call.
+// - Saved light-client state is namespaced by the checkpoint (see colibri-state.ts). If the first verified
+//   request fails, that namespace is cleared and the request retried once from the checkpoint alone.
 import Colibri, { MethodType, Strategy } from '@corpus-core/colibri-stateless';
 import { BaseError, createPublicClient, custom, type Hex, type PublicClient, type Transport } from 'viem';
 import { mainnet } from 'viem/chains';
 import { bakedCheckpoint } from './checkpoint.ts';
+import { defaultStateStore, stateNamespace, type StateNamespace, type StateStore } from './colibri-state.ts';
 
 export class UnverifiedError extends BaseError {
   override name = 'UnverifiedError';
@@ -36,7 +39,10 @@ function isRevert(e: unknown): boolean {
   return code === 3 && typeof data === 'string' && data.startsWith('0x');
 }
 
-export function colibriTransport(opts: { checkpoint: Hex; prover?: string }): Transport {
+// Colibri's storage is process-wide: remember whose namespace is registered.
+let registered: StateNamespace | undefined;
+
+export function colibriTransport(opts: { checkpoint: Hex; prover?: string; store?: StateStore }): Transport {
   const client = new Colibri({
     chainId: mainnet.id,
     proofStrategy: Strategy.VerifiedOnly,
@@ -44,19 +50,49 @@ export function colibriTransport(opts: { checkpoint: Hex; prover?: string }): Tr
     ...(opts.prover ? { prover: [opts.prover] } : {}),
   });
 
+  const store = opts.store ?? defaultStateStore();
+  let opened: Promise<StateNamespace> | undefined;
+  const useState = async (): Promise<StateNamespace> => {
+    opened ??= store.open(stateNamespace(opts.checkpoint));
+    const state = await opened;
+    if (registered !== state) {
+      await Colibri.register_storage(state);
+      registered = state;
+    }
+    return state;
+  };
+
+  // Until one verified answer has come back, a failure may be stale saved state: clear it and retry once.
+  let initialised = false;
+  let retried = false;
   const send = async (method: string, params: unknown[]): Promise<unknown> => {
+    let state: StateNamespace;
     let support: MethodType;
     try {
+      state = await useState();
       support = await client.getMethodSupport(method, params);
     } catch (e) {
       throw new UnverifiedError(method, e);
     }
     if (support !== MethodType.PROOFABLE && support !== MethodType.LOCAL) throw new UnverifiedError(method);
     try {
-      return await client.request({ method, params });
+      const result = await client.request({ method, params });
+      initialised = true;
+      return result;
     } catch (e) {
-      if (isRevert(e)) throw e;
-      throw new UnverifiedError(method, e);
+      if (isRevert(e)) {
+        initialised = true;
+        throw e;
+      }
+      if (initialised || retried) throw new UnverifiedError(method, e);
+      retried = true;
+      try {
+        await state.clear();
+        await Colibri.reset_caches();
+      } catch {
+        throw new UnverifiedError(method, e);
+      }
+      return send(method, params);
     }
   };
 

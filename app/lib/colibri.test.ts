@@ -24,8 +24,17 @@ const colibri = vi.hoisted(() => {
       throw new Error('no handler');
     }) as (req: { method: string; params?: unknown[] }) => Promise<unknown>,
     support: (() => 1) as (method: string) => number,
+    // the storage Colibri was last given (register_storage is process-wide, like the real one)
+    storage: undefined as undefined | { get(k: string): Uint8Array | null; set(k: string, v: Uint8Array): void },
+    resets: 0,
   };
   class FakeColibri {
+    static async register_storage(s: typeof state.storage) {
+      state.storage = s;
+    }
+    static async reset_caches() {
+      state.resets++;
+    }
     config: Record<string, unknown>;
     constructor(config: Record<string, unknown>) {
       this.config = config;
@@ -54,6 +63,7 @@ vi.mock('./checkpoint.ts', () => ({
 }));
 
 import { colibriTransport, l1Client, UnverifiedError } from './colibri';
+import { memoryStateStore, stateNamespace } from './colibri-state';
 
 // A revert the way Colibri reports it: EIP-1193 code 3 with the revert data.
 function revert(data: Hex) {
@@ -72,6 +82,8 @@ beforeEach(() => {
   colibri.state.instances = [];
   colibri.state.requests = [];
   colibri.state.support = () => 1;
+  colibri.state.storage = undefined;
+  colibri.state.resets = 0;
 });
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -174,7 +186,8 @@ describe('verification failures never fall back', () => {
     };
     const transport = colibriTransport({ checkpoint: CHECKPOINT })({ chain: mainnet });
     await expect(transport.request({ method: 'eth_call', params: [{ to: TO, data: '0x' }, 'latest'] })).rejects.toBeInstanceOf(UnverifiedError);
-    expect(colibri.state.requests.map((r) => r.method)).toEqual(['eth_blockNumber']);
+    // the first lookup is the init: it is retried once on fresh state, then given up
+    expect(colibri.state.requests.map((r) => r.method)).toEqual(['eth_blockNumber', 'eth_blockNumber']);
   });
 
   it('refuses methods Colibri cannot prove without sending them', async () => {
@@ -219,5 +232,66 @@ describe('CCIP-Read', () => {
     // the callback went through Colibri pinned to the verified head, like the first call
     expect(callback.params![1]).toBe(VERIFIED_HEAD);
     expect(calls[0]!.params![1]).toBe(VERIFIED_HEAD);
+  });
+});
+
+describe('saved light-client state', () => {
+  const OTHER: Hex = ('0x' + 'cd'.repeat(32)) as Hex;
+  const STALE = new Uint8Array([0xde, 0xad]);
+  const head = (t: ReturnType<typeof colibriTransport>) => t({ chain: mainnet }).request({ method: 'eth_blockNumber' });
+
+  it('is kept per checkpoint: a new checkpoint never sees the old state', async () => {
+    const store = memoryStateStore();
+    const seen: (Uint8Array | null)[] = [];
+    colibri.state.handler = async () => {
+      seen.push(colibri.state.storage!.get('states_1'));
+      colibri.state.storage!.set('states_1', STALE);
+      return VERIFIED_HEAD;
+    };
+    await head(colibriTransport({ checkpoint: CHECKPOINT, store }));
+    await head(colibriTransport({ checkpoint: OTHER, store }));
+    await head(colibriTransport({ checkpoint: CHECKPOINT, store }));
+    // first run starts empty, the new checkpoint starts empty, the same checkpoint again reuses its state
+    expect(seen).toEqual([null, null, STALE]);
+    expect(stateNamespace(CHECKPOINT)).not.toBe(stateNamespace(OTHER));
+  });
+
+  it('a failed init clears this checkpoint\'s state and retries once', async () => {
+    const store = memoryStateStore();
+    (await store.open(stateNamespace(CHECKPOINT))).set('states_1', STALE);
+    colibri.state.handler = async () => {
+      if (colibri.state.storage!.get('states_1')) throw Object.assign(new Error('invalid sync committee'), { code: -32603 });
+      return VERIFIED_HEAD;
+    };
+    await expect(head(colibriTransport({ checkpoint: CHECKPOINT, store }))).resolves.toBe(VERIFIED_HEAD);
+    expect(colibri.state.requests).toHaveLength(2);
+    expect(colibri.state.resets).toBe(1);
+    expect((await store.open(stateNamespace(CHECKPOINT))).get('states_1')).toBeNull();
+  });
+
+  it('gives up after the one retry', async () => {
+    colibri.state.handler = async () => {
+      throw Object.assign(new Error('invalid sync committee'), { code: -32603 });
+    };
+    const t = colibriTransport({ checkpoint: CHECKPOINT, store: memoryStateStore() });
+    await expect(head(t)).rejects.toBeInstanceOf(UnverifiedError);
+    expect(colibri.state.requests).toHaveLength(2);
+  });
+
+  it('is not cleared once initialised', async () => {
+    const store = memoryStateStore();
+    colibri.state.handler = async (req) => {
+      if (req.method === 'eth_blockNumber') {
+        colibri.state.storage!.set('states_1', STALE);
+        return VERIFIED_HEAD;
+      }
+      throw Object.assign(new Error('invalid account proof'), { code: -32603 });
+    };
+    const t = colibriTransport({ checkpoint: CHECKPOINT, store })({ chain: mainnet });
+    await t.request({ method: 'eth_blockNumber' });
+    await expect(t.request({ method: 'eth_call', params: [{ to: TO, data: '0x' }, '0x10'] })).rejects.toBeInstanceOf(UnverifiedError);
+    expect(colibri.state.requests.map((r) => r.method)).toEqual(['eth_blockNumber', 'eth_call']);
+    expect(colibri.state.resets).toBe(0);
+    expect((await store.open(stateNamespace(CHECKPOINT))).get('states_1')).toEqual(STALE);
   });
 });

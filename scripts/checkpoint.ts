@@ -2,8 +2,9 @@
 // (`trusted_checkpoint`). Public checkpoint-sync endpoints block browser CORS, so the browser cannot
 // fetch one itself without trusting the prover operator's own beacon endpoint.
 //
-// Usage: CHECKPOINT_BEACON_URL=<beacon API base> deno run -A scripts/checkpoint.ts
-// The URL may carry a key; it is never printed.
+// Usage: deno task checkpoint
+// Source: CHECKPOINT_BEACON_URL (any beacon API base; may carry a key and is never printed), or by default
+// the public checkpoint-sync provider DEFAULT_BEACON_URL. The build log says which one was used.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import process from 'node:process';
@@ -13,6 +14,8 @@ import { fileURLToPath } from 'node:url';
 export type Checkpoint = { root: `0x${string}`; slot: number; fetchedAt: string };
 
 const SLOTS_PER_EPOCH = 32;
+/** beaconcha.in's public Checkpointz instance, also in Colibri's default checkpoint list. */
+export const DEFAULT_BEACON_URL = 'https://sync-mainnet.beaconcha.in';
 export const CHECKPOINT_FILE = join(dirname(fileURLToPath(import.meta.url)), '..', 'app', 'generated', 'checkpoint.json');
 
 /** Latest finalized checkpoint from a standard beacon API (`/eth/v1/beacon/states/head/finality_checkpoints`). */
@@ -44,16 +47,24 @@ export function writeCheckpoint(file: string, cp: Checkpoint): void {
   writeFileSync(file, JSON.stringify(cp, null, 2) + '\n');
 }
 
-async function main(): Promise<void> {
-  const beaconUrl = process.env.CHECKPOINT_BEACON_URL;
-  if (!beaconUrl) throw new Error('checkpoint: set CHECKPOINT_BEACON_URL to a beacon API base URL');
-  const cp = await fetchCheckpoint(beaconUrl);
-  writeCheckpoint(CHECKPOINT_FILE, cp);
-  console.log(`checkpoint: finalized root ${cp.root} at slot ${cp.slot}`);
+export async function runCheckpoint(opts: {
+  env: Record<string, string | undefined>;
+  fetchFn?: typeof fetch;
+  file?: string;
+  log?: (line: string) => void;
+}): Promise<Checkpoint> {
+  const log = opts.log ?? console.log;
+  const custom = opts.env.CHECKPOINT_BEACON_URL;
+  const beaconUrl = custom || DEFAULT_BEACON_URL;
+  log(custom ? 'checkpoint: source CHECKPOINT_BEACON_URL' : `checkpoint: source default public provider ${DEFAULT_BEACON_URL}`);
+  const cp = await fetchCheckpoint(beaconUrl, opts.fetchFn);
+  writeCheckpoint(opts.file ?? CHECKPOINT_FILE, cp);
+  log(`checkpoint: finalized root ${cp.root} at slot ${cp.slot}`);
+  return cp;
 }
 
 if ((import.meta as ImportMeta & { main?: boolean }).main) {
-  main().catch((e: unknown) => {
+  runCheckpoint({ env: process.env }).catch((e: unknown) => {
     console.error(e instanceof Error ? e.message : 'checkpoint: failed');
     process.exit(1);
   });
