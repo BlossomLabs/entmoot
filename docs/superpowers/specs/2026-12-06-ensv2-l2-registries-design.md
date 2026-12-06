@@ -79,7 +79,7 @@ So (my call): the parent's root roles on package/user registries are held **only
 - Package, version and tag records (contenthash, texts) live in `Pres`.
 
 ### 5.2 `PackageController` (one per namespace registry)
-Holds every root role on its namespace registry (`Rdnp`/`Rpub`), every root role on each `Vpkg`, and every record role on each `Pres`. Nobody else holds roles on `Vpkg` or `Pres`. No owner, no upgrade. Its own small access list:
+Holds only the root roles it uses (ruling R5): `REGISTRAR` and `UNREGISTER` on its namespace registry (`Rdnp`/`Rpub`), `REGISTRAR` on each `Vpkg`, and `SET_CONTENTHASH` and `SET_TEXT` on each `Pres`, with no admin bits, so it can never grant a role to anyone. Package tokens carry only `CAN_TRANSFER_ADMIN`. Nobody else holds roles on `Vpkg` or `Pres`. Cost: `setParent`/`setURI` are unavailable on these registries for good. No owner, no upgrade. Its own small access list:
 - `namespaceAdmins` (Safe → DAppNode): may `createPackage` (unless adding is opened to anyone), `recoverPackage`, set namespace texts, hand the role on.
 - Per package: `admin` = the ERC-1155 token owner of the package name (token transfer moves it); `publishers` = a set stored in the controller (no 15-holder cap); `recoverable` flag (starts true).
 

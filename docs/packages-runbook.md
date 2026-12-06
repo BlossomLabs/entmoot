@@ -44,6 +44,11 @@ It forks Arbitrum in anvil, deploys the tree as `DeployL2Names` does, imports al
 
 ## 4. Import with a temporary namespace-admin key, then remove it
 
+0. **Check that the Safe (`MIRROR_ADMIN`) can receive ERC-1155 tokens.** Every imported package's name is minted to `MIRROR_ADMIN` as an ERC-1155 token, and the registry calls `onERC1155Received` on it; a Safe without a fallback handler that answers it makes every `createPackage` revert. Safes created with the standard app have the `CompatibilityFallbackHandler`, which does. Check before the import:
+   ```sh
+   cast call $MIRROR_ADMIN "onERC1155Received(address,address,uint256,uint256,bytes)(bytes4)" 0x0000000000000000000000000000000000000000 0x0000000000000000000000000000000000000000 0 0 0x --rpc-url $RPC_URL_ARB
+   ```
+   It must print `0xf23a6e61`. A revert or anything else means no suitable handler: set one from the Safe (`setFallbackHandler(<CompatibilityFallbackHandler on Arbitrum One>)`) and check again. The handler address in use is in the Safe's storage slot `0x6c9a6c4a39284e37ed1cf53d337577d14212a4870fb976a4366c693b939918d5` (`cast storage $MIRROR_ADMIN 0x6c9a…18d5 --rpc-url $RPC_URL_ARB`).
 1. From the Safe, on **both** controllers: `setNamespaceAdmin(<mirror key address>, true)` (the key must create packages during the import).
 2. Run the import (you). Take the key from your keystore for this one command only:
    ```sh

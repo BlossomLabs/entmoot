@@ -85,7 +85,12 @@ The facilitator is Coinbase's hosted one, with CDP API keys. Tests use a local s
    within 5 minutes, the job stays `running` with its transaction and the attestation is polled (every 15 s, up to a
    day). It becomes `done` once the attestation is on chain. A job is marked `failed` after an attest transaction was
    sent only if that transaction reverted and no attestation exists. The same check runs before a job is given up
-   after two attempts, so the refund ledger never lists an attested review.
+   after two attempts. One gap remains: if the RPC accepted the attest transaction but its reply (the hash) was lost,
+   the job has no `attestationTx`, fails as if nothing was sent, and the transaction may still mine. So the refund
+   ledger (failed jobs with a payment) can list a review that is in fact attested. **Before refunding a failed job,
+   check the chain:**
+   `cast call <reviewRegistry> "attestation(bytes32,uint256)((uint256,uint8,uint64,string))" <releaseHash> <agentId> --rpc-url $RPC_URL_ARB`
+   (`releaseHash` is in the job). A non-zero timestamp means it was attested: do not refund.
 
 Steps 2–5 (fetch, checks, model) run under one wall-clock deadline, `REVIEW_JOB_TIMEOUT_MS` (default 15 minutes).
 Past it the job fails at once with `review timed out after … ms`, nothing is pinned or attested, and the job keeps its
@@ -124,7 +129,7 @@ a truncated reply or invalid JSON fails the job. No fallback model is used, beca
 | `ANTHROPIC_API_KEY` | model API key |
 | `PIN_PROVIDER`, `PINATA_JWT` | pinning: `pinata` (the only provider in v1) and its JWT |
 | `IPFS_GATEWAY` | trustless gateway, default `https://gateway.ipfs.dappnode.io` |
-| `MAX_RELEASE_BYTES` | download cap, default 1 GiB (the unpacked size has the same cap) |
+| `MAX_RELEASE_BYTES` | download cap, default 1 GiB (the release's files, as written from the CAR, have the same cap). Image archives are unpacked by the checks under a separate fixed cap of 2 GiB **per archive** (decompressed tar and unpacked layers each), not under this variable. |
 | `MAX_CONCURRENT_JOBS` | default 1 |
 | `REVIEW_JOB_TIMEOUT_MS` | wall-clock limit on one job's fetch, checks and model review, default `900000` (15 minutes); past it the job fails without attesting |
 | `REVIEW_SECRETS_TIMEOUT_MS` | the secrets scan's own limit inside the job's, default `600000` (10 minutes) |
@@ -180,6 +185,22 @@ Resource limits and their reasons:
 - **CPU and time.** Each external tool times out after 10 minutes, and the IPFS download after 15 minutes; the
   whole job (fetch, checks, model) after `REVIEW_JOB_TIMEOUT_MS`, and the secrets scan after `REVIEW_SECRETS_TIMEOUT_MS`.
 - Raise `MAX_CONCURRENT_JOBS` only together with these limits.
+
+## Operations: a job stuck in `running`
+
+A job whose attest transaction was sent but has no receipt stays `running` and is watched for a day; a restart
+looks at it again (attested → `done`; a receipt showing a revert → re-attested or failed). If one is still `running`
+after that (for example the transaction was dropped from the mempool):
+
+1. Stop the service (one instance owns `reviewer-jobs.json`).
+2. Check the chain: the attestation (command above) and the transaction,
+   `cast receipt <attestationTx> --rpc-url $RPC_URL_ARB`, and the agent wallet's pending nonce
+   (`cast nonce <agent wallet> --block pending` against `--block latest`).
+3. If the attestation exists, leave the job: the next start marks it `done`. If there is no attestation, no receipt
+   and no pending transaction from the agent wallet, edit `DATA_DIR/reviewer-jobs.json` (keep a copy first): set
+   that job's `status` to `failed` and `error` to a short note, and remove its `attestationTx`. It is then in the
+   refund ledger with its payment. Never mark a job `failed` while its transaction could still mine.
+4. Start the service again.
 
 ## Tests
 
