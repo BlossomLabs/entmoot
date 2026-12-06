@@ -537,6 +537,15 @@ describe('checkSecrets', () => {
       ])('%s stays medium', async (_case, name, content) => {
         expect(await scan(name, content)).toEqual(medium(name));
       });
+      it('comment markers inside string literals do not hide a body (one line, // and # literals)', async () => {
+        const line = chunks(body, 40).map((c, i) => (i === 1 ? `" // x" + " # y" + "${c}"` : `"${c}"`)).join(' + ');
+        expect(await scan('app.js', `const PEM = "${H}\\n" + ${line} + "\\n${E}";\n`)).toEqual(medium('app.js'));
+        expect(await scan('lib.py', `PEM = "${H}\\n" ${line.replace(/ \+ /g, ' ')} "\\n${E}"\n`)).toEqual(medium('lib.py'));
+      });
+      it('a body containing // inside one literal stays medium', async () => {
+        const slashed = body.slice(0, 30) + '//' + body.slice(30, 100);
+        expect(await scan('app.js', `const PEM = "${H}\\n" + " ${slashed}" + "\\n${E}";\n`)).toEqual(medium('app.js'));
+      });
     });
     describe('a key body after the header keeps it medium whatever the path (R22)', () => {
       const body = 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7qqqqqqqqqqqqMIIEvQIBADANBgkqhkiG9w0BAQEFAASC';

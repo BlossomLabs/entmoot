@@ -122,22 +122,64 @@ const LITERAL_JOIN = /["'`]\s*(?:(?:\+|\.\.?|&|\|\||,|\\)\s*)?[bru]{0,2}["'`]/gi
 /** A run long enough to be (part of) a key body; pure hex (hashes) does not count. */
 const BASE64_RUN = /[A-Za-z0-9+/=]{64,}/g;
 /**
- * Whether `text` holds anything that could be a key body once source syntax is removed (ruling R23): `\n`/`\r`/`\t`
- * escapes, `/* … *\/` comments (up to 400 characters), `#` and `//` line comments, `${…}` interpolations, adjacent-
- * literal joins and concatenation operators, quotes and line breaks. Then any base64 run of 64+ characters that is
- * not pure hex counts. Every step is a bounded or single-pass regex: linear in the text.
+ * Removes `/* … *\/`, `//` and `#` comments that are outside string literals, in one pass. Quotes (`"`, `'`, and
+ * `` ` `` which may span lines) open and close literals; a backslash escapes the next character; `"` and `'`
+ * literals end at a line break, so a stray apostrophe cannot hide the rest of the file. `//` and `#` start a comment
+ * only at the start of a line or after whitespace (`#` in `${…}` or a URL is not a comment). Linear.
+ */
+function stripComments(text: string): string {
+  let out = '';
+  let from = 0;
+  let quote = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote || (c === '\n' && quote !== '`')) quote = '';
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') {
+      quote = c;
+      continue;
+    }
+    const atWord = i === 0 || text[i - 1] === ' ' || text[i - 1] === '\t' || text[i - 1] === '\n';
+    let skipTo = -1;
+    if (c === '/' && text[i + 1] === '*') {
+      const close = text.indexOf('*/', i + 2);
+      skipTo = close === -1 ? text.length : close + 2;
+    } else if (atWord && (c === '#' || (c === '/' && text[i + 1] === '/'))) {
+      const nl = text.indexOf('\n', i);
+      skipTo = nl === -1 ? text.length : nl;
+    }
+    if (skipTo !== -1) {
+      out += text.slice(from, i);
+      from = skipTo;
+      i = skipTo - 1;
+    }
+  }
+  return out + text.slice(from);
+}
+
+/** Whether `flat` has a base64 run of 64+ characters that is not pure hex. */
+function base64Run(flat: string): boolean {
+  for (const m of flat.matchAll(BASE64_RUN)) if (/[^0-9a-fA-F]/.test(m[0])) return true;
+  return false;
+}
+
+/**
+ * Whether `text` holds anything that could be a key body (rulings R23): a base64 run of 64+ characters that is not
+ * pure hex, either in the raw text or once source syntax is removed: `\n`/`\r`/`\t` escapes, comments outside string
+ * literals, `${…}` interpolations, adjacent-literal joins and concatenation operators, quotes and line breaks. A hit
+ * in either counts, so no stripping step can hide a body that is there. Linear in the text.
  */
 export function hasKeyBody(text: string): boolean {
-  const flat = text
-    .replace(/\\[nrt]/g, '')
-    .replace(/\/\*[^]{0,400}?\*\//g, '')
-    .replace(/(?:^|[ \t])(?:#|\/\/)[^\n]*/gm, '')
+  if (base64Run(text)) return true;
+  const flat = stripComments(text.replace(/\\[nrt]/g, ''))
     .replace(/\$\{[^}\n]{0,64}\}/g, '')
     .replace(LITERAL_JOIN, '')
     .replace(/["'`]/g, '')
     .replace(/[ \t]*\r?\n[ \t]*/g, '');
-  for (const m of flat.matchAll(BASE64_RUN)) if (/[^0-9a-fA-F]/.test(m[0])) return true;
-  return false;
+  return base64Run(flat);
 }
 
 type PemHit = { start: number; end: number; complete: boolean };
