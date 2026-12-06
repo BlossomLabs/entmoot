@@ -8,3 +8,5 @@ mirror/out/
 agents/hunter/out/
 build/
 .react-router/
+app/generated/*
+!app/generated/.gitkeep

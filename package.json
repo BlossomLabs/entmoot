@@ -13,6 +13,7 @@
     "test:gateway": "vitest run --config vitest.gateway.config.ts",
     "test:api": "vitest run --config vitest.api.config.ts",
     "test:app": "vitest run --config vitest.app.config.ts",
+    "test:scripts": "vitest run --config vitest.scripts.config.ts",
     "reviewer": "bun --env-file=.env agents/reviewer/main.ts",
     "mirror:import": "bun --env-file=.env mirror/cli.ts"
   },
@@ -48,6 +49,7 @@
   },
   "license": "MIT",
   "dependencies": {
+    "@corpus-core/colibri-stateless": "3.2.1",
     "@fontsource/poppins": "5.3.0",
     "@tailwindcss/vite": "^4.3.5",
     "isbot": "^5.2.5",

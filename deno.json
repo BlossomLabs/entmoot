@@ -13,7 +13,8 @@
     },
     "dev:web": "deno run -A npm:@react-router/dev dev",
     "dev:api": "deno run --env-file=.env -A --watch api/main.ts",
-    "build": "deno run -A npm:@react-router/dev build",
+    "checkpoint": "deno run --allow-net --allow-env --allow-read --allow-write scripts/checkpoint.ts",
+    "build": "deno task checkpoint && deno run -A npm:@react-router/dev build",
     "start": "deno run --env-file=.env --allow-net --allow-read --allow-env server.ts",
     "check:server": "deno check server.ts api/main.ts"
   },
