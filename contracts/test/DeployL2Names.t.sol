@@ -15,7 +15,7 @@ contract DeployL2NamesTest is Test {
     using stdJson for string;
 
     string constant OK = "/test/fixtures/l2names-test.json";
-    string constant PLACEHOLDER = "/script/l2names.json";
+    string constant PLACEHOLDER = "/test/fixtures/l2names-placeholder.json";
     address constant SAFE = 0x00000000000000000000000000000000000000A1;
     address constant BOT = 0x00000000000000000000000000000000000000A2;
 
@@ -89,8 +89,8 @@ contract DeployL2NamesTest is Test {
 
     /// The namespaces are fixed in the script (`dnp`, `public`); the config carries no unused key for them.
     function test_deployL2Names_configHasOnlyReadKeys() public view {
-        string[2] memory files = [OK, PLACEHOLDER];
-        for (uint256 i; i < 2; ++i) {
+        string[3] memory files = [OK, PLACEHOLDER, "/script/l2names.json"];
+        for (uint256 i; i < files.length; ++i) {
             string memory j = vm.readFile(string.concat(vm.projectRoot(), files[i]));
             assertFalse(j.keyExists(".arb.namespaces"), files[i]);
             assertTrue(j.keyExists(".arb.baseName"), files[i]);

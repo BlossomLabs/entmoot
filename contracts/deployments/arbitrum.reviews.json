@@ -1,0 +1,16 @@
+{
+  "chainId": 42161,
+  "fromBlock": 530850147,
+  "transactionHash": "0x167c04c0737a35c625bd686570b8ab1aaf7992ffacc9c225eb8b67f13b140441",
+  "reviewRegistry": "0x024e6858642f7a7255E4E440a6a1663147a3d23A",
+  "bountyPool": "0x6519935e174EAE52d48030eA15F081CF73D8b0DB",
+  "owner": "0xf632Ce27Ea72deA30d30C1A9700B6b3bCeAA05cF",
+  "identity": "0x8004A169FB4a3325136EB29fA0ceB6D2e539a432",
+  "reputation": "0x8004BAa17C55a88189AE136b182e5fdA19dE9b63",
+  "usdc": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+  "caps": {
+    "medium": 3000000,
+    "high": 10000000,
+    "critical": 30000000
+  }
+}

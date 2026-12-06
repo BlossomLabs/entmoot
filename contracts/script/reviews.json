@@ -3,8 +3,8 @@
     "identity": "0x8004A169FB4a3325136EB29fA0ceB6D2e539a432",
     "reputation": "0x8004BAa17C55a88189AE136b182e5fdA19dE9b63",
     "usdc": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-    "_comment": "owner is a PLACEHOLDER (zero address): set it to the Safe address before any broadcast. Caps are USDC base units (6 decimals); demo values 30/10/3 USDC. reviewers are ERC-8004 agentIds to approve.",
-    "owner": "0x0000000000000000000000000000000000000000",
+    "_comment": "Owner: sem-the-bee.eth, resolved on Ethereum. Caps are USDC base units (6 decimals); demo values 30/10/3 USDC. reviewers are ERC-8004 agentIds to approve.",
+    "owner": "0xf632Ce27Ea72deA30d30C1A9700B6b3bCeAA05cF",
     "reviewers": [],
     "caps": { "critical": 30000000, "high": 10000000, "medium": 3000000 }
   }
