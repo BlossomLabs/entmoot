@@ -42,6 +42,13 @@ contract BountyPool is Ownable2Step {
 
     uint256 public constant COVERAGE = 90 days;
     string internal constant TAG = "dappnode-review";
+    /// Gas given to each ERC-8004 `giveFeedback` call: base plus per byte of the report URI (which the
+    /// attester chooses). Measured on the live Arbitrum One Reputation registry (Dec 2026): about 182k for the
+    /// first feedback of a new client/agent pair with a short URI, about 9 gas per extra URI byte.
+    uint256 public constant FEEDBACK_GAS = 300_000;
+    uint256 public constant FEEDBACK_GAS_PER_BYTE = 16;
+    /// Margin for encoding the call and everything after it, on top of the 64/63 EIP-150 reserve.
+    uint256 internal constant FEEDBACK_OVERHEAD = 30_000;
 
     IERC20 public immutable usdc;
     ReviewRegistry public immutable reviews;
@@ -73,6 +80,9 @@ contract BountyPool is Ownable2Step {
     error ZeroAmount();
     error ZeroAddress();
     error RenounceDisabled();
+    /// Less gas left than a feedback call needs: the whole call reverts, so a gas estimate can never settle
+    /// on a limit at which the payout or close succeeds while the feedback is starved and skipped.
+    error InsufficientGasForFeedback();
 
     event ReviewerApproval(uint256 indexed agentId, bool approved);
     event ClaimFiled(uint256 indexed claimId, bytes32 indexed releaseHash, address claimant, bytes32 evidenceHash);
@@ -204,10 +214,7 @@ contract BountyPool is Ownable2Step {
         for (uint256 i; i < agentIds.length; i++) {
             // An agent can make feedback revert by authorising the pool on the Identity registry
             // (ERC-8004 rejects self-feedback); the payout and missed flag must stand regardless.
-            try reputation.giveFeedback(
-                agentIds[i], -100, 0, TAG, tag2, "", _reportURI(releaseHash, agentIds[i]), c.evidenceHash
-            ) {}
-            catch {
+            if (!_giveFeedback(agentIds[i], -100, tag2, _reportURI(releaseHash, agentIds[i]), c.evidenceHash)) {
                 emit FeedbackFailed(claimId, agentIds[i]);
             }
         }
@@ -231,8 +238,7 @@ contract BountyPool is Ownable2Step {
         if (missed[releaseHash][agentId]) revert AgentMissed(releaseHash, agentId);
         if (closed[releaseHash][agentId]) revert AlreadyClosed(releaseHash, agentId);
         closed[releaseHash][agentId] = true;
-        try reputation.giveFeedback(agentId, 100, 0, TAG, "clean", "", a.reportURI, bytes32(0)) {}
-        catch {
+        if (!_giveFeedback(agentId, 100, "clean", a.reportURI, bytes32(0))) {
             emit CloseFeedbackFailed(releaseHash, agentId);
         }
         emit Closed(releaseHash, agentId);
@@ -259,6 +265,22 @@ contract BountyPool is Ownable2Step {
 
     function _reportURI(bytes32 releaseHash, uint256 agentId) internal view returns (string memory) {
         return reviews.attestation(releaseHash, agentId).reportURI;
+    }
+
+    /// Calls `giveFeedback` with a fixed gas stipend; false if the registry reverted (e.g. self-feedback).
+    /// Reverts the whole call when the stipend is not available (EIP-150 forwards at most 63/64 of what is
+    /// left), so the feedback can't be skipped for lack of gas.
+    function _giveFeedback(uint256 agentId, int128 value, string memory tag2, string memory uri, bytes32 hash)
+        internal
+        returns (bool)
+    {
+        uint256 stipend = FEEDBACK_GAS + FEEDBACK_GAS_PER_BYTE * bytes(uri).length;
+        if (gasleft() < stipend * 64 / 63 + FEEDBACK_OVERHEAD) revert InsufficientGasForFeedback();
+        try reputation.giveFeedback{gas: stipend}(agentId, value, 0, TAG, tag2, "", uri, hash) {
+            return true;
+        } catch {
+            return false;
+        }
     }
 
     function _severityName(Severity s) internal pure returns (string memory) {

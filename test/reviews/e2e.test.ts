@@ -253,6 +253,7 @@ describe.skipIf(!ARB)('reviews end to end on an Arbitrum One fork (needs RPC_URL
       PACKAGE_CONTROLLER_PUBLIC: controllers.public,
       REVIEW_ENDPOINT: reviewerUrl,
       REVIEW_PAY_TO: agent.address,
+      REVIEW_STATE_FILE: join(tmp, 'review-state.json'),
       ...o,
     })[k] || undefined;
 
@@ -306,12 +307,10 @@ describe.skipIf(!ARB)('reviews end to end on an Arbitrum One fork (needs RPC_URL
     expect(scan.map((s) => s.action)).toEqual(['claimed']);
 
     // the Safe accepts: 30 USDC (critical cap) to the hunter, -100 feedback to the reviewer
-    // accept wraps giveFeedback in try/catch, so gas estimation finds a limit at which accept succeeds while the
-    // feedback call runs out of gas and is skipped (FeedbackFailed). Estimate, then send with headroom.
+    // sent with viem's own gas estimate, no multiplier: BountyPool reverts rather than starve the feedback call
     const acceptArgs = [0n, SEV.critical, usdc(30), [agentId]] as const;
-    const estimated: bigint = await c.estimateContractGas({ address: pool, abi: POOL_OWNER_ABI, functionName: 'accept', args: acceptArgs, account: safe });
     const receipt = await c.waitForTransactionReceipt({
-      hash: await c.writeContract({ address: pool, abi: POOL_OWNER_ABI, functionName: 'accept', args: acceptArgs, account: safe, gas: estimated * 2n }),
+      hash: await c.writeContract({ address: pool, abi: POOL_OWNER_ABI, functionName: 'accept', args: acceptArgs, account: safe }),
     });
     expect(receipt.status).toBe('success');
     const failed = await c.getContractEvents({ address: pool, abi: POOL_ABI, eventName: 'FeedbackFailed', fromBlock: receipt.blockNumber, toBlock: receipt.blockNumber });

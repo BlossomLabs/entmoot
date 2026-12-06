@@ -1,7 +1,8 @@
 // The copy bot's review hook (spec §4.6): after a pass publishes new versions it may hire the reviewer with
 // x402, paying from the bot wallet, within a daily USDC budget read back from the chain. Offline: a fake
 // reviewer (fetch), and a local anvil for the on-chain budget ledger and for a whole sync pass.
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { encodePaymentRequiredHeader } from '@x402/core/http';
@@ -12,7 +13,7 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { arbitrum } from 'viem/chains';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { deployPackageStack } from '../../mirror/fork';
-import { SignedAuthorizations, USDC_ARB, publishedNames, reviewConfig, reviewPublished, spentToday } from '../../mirror/review';
+import { type ReviewStore, SignedLedger, USDC_ARB, fileStore, kvStore, memoryStore, publishedNames, reviewConfig, reviewPublished, spentToday } from '../../mirror/review';
 import { sync } from '../../mirror/sync';
 import type { Action, ApmPackage } from '../../mirror/types';
 
@@ -70,7 +71,7 @@ function reviewer(o: { price?: bigint; unpaid?: (name: string) => Response | und
 
 const hook = (
   env: (k: string) => string | undefined,
-  o: { fetch?: typeof globalThis.fetch; spent?: bigint | Error; logs?: string[]; signed?: SignedAuthorizations; used?: (p: Address, n: Hex) => Promise<boolean> } = {},
+  o: { fetch?: typeof globalThis.fetch; spent?: bigint | Error; logs?: string[]; store?: ReviewStore; used?: (p: Address, n: Hex) => Promise<boolean> } = {},
 ) =>
   reviewPublished(env, {
     arb: noChain,
@@ -78,7 +79,7 @@ const hook = (
     actions,
     log: (m) => o.logs?.push(m),
     fetch: o.fetch ?? reviewer().fetch,
-    signed: o.signed ?? new SignedAuthorizations(),
+    store: o.store ?? memoryStore(),
     used: o.used ?? (async () => false),
     spent: async () => {
       if (o.spent instanceof Error) throw o.spent;
@@ -234,23 +235,69 @@ describe('failures are logged, never thrown', () => {
     expect(res2.paid).toBe(USDC(1));
   });
 
-  test('R19: signed authorizations count in later passes until settled on chain (then the Transfer counts) or expired', async () => {
-    const signed = new SignedAuthorizations();
-    const refusing = reviewer({ paid: () => Response.json({}, { status: 402 }) });
-    await hook(on('2'), { fetch: refusing.fetch, signed });
-    // next pass, nothing on chain yet: the unsettled authorization still counts (1 of 2 left)
-    const next = reviewer();
-    const res = await hook(on('2'), { fetch: next.fetch, signed });
-    expect(res.paid).toBe(USDC(1));
-    expect(next.calls).toEqual([NAMES[0], `${NAMES[0]}+pay`]);
-    // both settled: their Transfers are in `spent`, the ledger no longer counts them
-    const used = async () => true;
-    expect(await signed.outstanding(used)).toBe(0n);
-    // an unsettled one stops counting once it has expired
-    const s2 = new SignedAuthorizations();
-    s2.add({ payer: bot.address, nonce: `0x${'11'.repeat(32)}`, amount: USDC(1), validBefore: 1000n });
-    expect(await s2.outstanding(async () => false, 999n)).toBe(USDC(1));
-    expect(await s2.outstanding(async () => false, 1000n)).toBe(0n);
+  test('R19/R20: a signed authorization is persisted before it is sent; after a restart (state reloaded) it still counts until settled or expired', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'review-state-'));
+    try {
+      const path = join(dir, 'sub', 'review-state.json');
+      const refusing = reviewer({ paid: () => Response.json({}, { status: 402 }) });
+      let savedBeforeSend = false;
+      const watch = (async (u: any, init?: RequestInit) => {
+        if (new Headers(init?.headers).get('payment-signature')) savedBeforeSend = JSON.parse(readFileSync(path, 'utf8')).signed.length === 1;
+        return refusing.fetch(u, init);
+      }) as typeof fetch;
+      await hook(on('2'), { fetch: watch, store: fileStore(path) });
+      expect(savedBeforeSend).toBe(true);
+      // restart: a fresh store on the same file, nothing settled on chain: 1 of 2 USDC left
+      const next = reviewer();
+      const res = await hook(on('2'), { fetch: next.fetch, store: fileStore(path) });
+      expect(res.paid).toBe(USDC(1));
+      expect(next.calls).toEqual([NAMES[0], `${NAMES[0]}+pay`]);
+      // another restart: both signed and unsettled -> budget used up, nothing requested
+      const third = reviewer();
+      await hook(on('2'), { fetch: third.fetch, store: fileStore(path) });
+      expect(third.calls).toEqual([]);
+      // once settled (their Transfers are in `spent`) the ledger stops counting them, and forgets them
+      const ledger = new SignedLedger(fileStore(path));
+      expect(await ledger.outstanding(async () => false)).toBe(USDC(2));
+      expect(await ledger.outstanding(async () => true)).toBe(0n);
+      expect(JSON.parse(readFileSync(path, 'utf8')).signed).toEqual([]);
+      expect(statSync(path).mode & 0o077).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('an unsettled authorization stops counting once it has expired', async () => {
+    const ledger = new SignedLedger(memoryStore());
+    await ledger.add({ payer: bot.address, nonce: `0x${'11'.repeat(32)}`, amount: USDC(1), validBefore: 1000n });
+    expect(await ledger.outstanding(async () => false, 999n)).toBe(USDC(1));
+    expect(await ledger.outstanding(async () => false, 1000n)).toBe(0n);
+  });
+
+  test('if the signed authorization cannot be persisted it is never sent, and the pass stops', async () => {
+    const r = reviewer();
+    const logs: string[] = [];
+    const broken: ReviewStore = { load: async () => [], save: async () => { throw new Error('disk full'); } };
+    const res = await hook(on('5'), { fetch: r.fetch, store: broken, logs });
+    expect(r.calls).toEqual([NAMES[0]]);
+    expect(res.paid).toBe(0n);
+    expect(logs.join('\n')).toMatch(/could not persist .*not sent/);
+  });
+
+  test('the ledger cannot be loaded: budget unknown, nothing requested', async () => {
+    const r = reviewer();
+    const logs: string[] = [];
+    await hook(on('5'), { fetch: r.fetch, store: { load: async () => { throw new Error('kv down'); }, save: async () => {} }, logs });
+    expect(r.calls).toEqual([]);
+    expect(logs.join('\n')).toMatch(/budget unknown/);
+  });
+
+  test('kvStore keeps the ledger in Deno KV (hosted bot)', async () => {
+    const m = new Map<string, unknown>();
+    const kv = { get: async (k: unknown[]) => ({ value: m.get(JSON.stringify(k)) ?? null }), set: async (k: unknown[], v: unknown) => void m.set(JSON.stringify(k), v) };
+    const r = reviewer({ paid: () => Response.json({}, { status: 402 }) });
+    await hook(on('2'), { fetch: r.fetch, store: kvStore(kv) });
+    expect(await new SignedLedger(kvStore(kv)).outstanding(async () => false)).toBe(USDC(1));
   });
 });
 
@@ -326,6 +373,7 @@ describe('a whole sync pass', () => {
       REVIEW_ENDPOINT: 'http://127.0.0.1:1',
       REVIEW_BUDGET_USDC_PER_DAY: '5',
       REVIEW_PAY_TO: PAY_TO,
+      REVIEW_STATE_FILE: join(mkdtempSync(join(tmpdir(), 'review-state-')), 'state.json'),
     });
     const logs: string[] = [];
     const r = await sync(env, (m) => logs.push(m), { apm: async () => ({ packages: [pkg(2)], skips: [] }) });

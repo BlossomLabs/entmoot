@@ -8,7 +8,7 @@ import { readApm } from './apm.ts';
 import { CONTROLLER_ABI, multicall_, readArbState } from './arb.ts';
 import { type TxStat, execute, verify } from './execute.ts';
 import { planSync } from './plan.ts';
-import { type ReviewSummary, reviewPublished } from './review.ts';
+import { type ReviewStore, type ReviewSummary, reviewPublished } from './review.ts';
 import type { Action, ApmPackage, Controllers, Skip } from './types.ts';
 
 export type Env = (key: string) => string | undefined;
@@ -216,12 +216,13 @@ export async function syncPass(opts: {
  * the hosted default. Runs the on-chain pre-flight before writing. Errors are redacted before they leave.
  * After a copy-bot pass (not the bulk import) the review hook may hire the reviewer for the versions just
  * published (mirror/review.ts); it never throws, so it cannot fail or block the pass.
- * `opts.apm` and `opts.fetch` replace the APM read and the reviewer HTTP client (tests).
+ * `opts.reviewStore` is where signed review payments are persisted (Deno KV on the hosted bot; default the
+ * REVIEW_STATE_FILE JSON file). `opts.apm` and `opts.fetch` replace the APM read and the reviewer HTTP client (tests).
  */
 export async function sync(
   env: Env,
   log: (m: string) => void = console.log,
-  opts: { chunk?: number; bulkImport?: boolean; apm?: () => Promise<{ packages: ApmPackage[]; skips: Skip[] }>; fetch?: typeof globalThis.fetch } = {},
+  opts: { chunk?: number; bulkImport?: boolean; apm?: () => Promise<{ packages: ApmPackage[]; skips: Skip[] }>; fetch?: typeof globalThis.fetch; reviewStore?: ReviewStore } = {},
 ) {
   const secrets = secretsOf(env);
   try {
@@ -238,7 +239,7 @@ export async function sync(
     const s = summarize(r.packages, r.actions, r.skips);
     log(`sync: ${s.packages} packages, ${r.txs.length} txs, ${s.versionsToWrite} versions written, ${r.skips.length} skips`);
     let reviews: ReviewSummary | undefined;
-    if (!opts.bulkImport) reviews = await reviewPublished(env, { arb, account, actions: r.actions, log, fetch: opts.fetch, secrets });
+    if (!opts.bulkImport) reviews = await reviewPublished(env, { arb, account, actions: r.actions, log, fetch: opts.fetch, store: opts.reviewStore, secrets });
     return { ...r, chunk, reviews };
   } catch (e) {
     throw new Error(redact(String((e as Error)?.message ?? e), secrets));

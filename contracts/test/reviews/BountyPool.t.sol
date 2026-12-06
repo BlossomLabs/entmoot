@@ -483,6 +483,65 @@ contract BountyPoolTest is Test {
         pool.close(rh, 1);
     }
 
+    // ---- gas: the feedback call can't be starved (EIP-150 63/64) ----
+
+    /// Lowest gas limit at which `from` calling `target` with `data` succeeds, found the way eth_estimateGas does
+    /// (binary search on success). State is restored after each try.
+    function _minGas(address target, bytes memory data, address from) internal returns (uint256 lo) {
+        lo = 30_000;
+        uint256 hi = 10_000_000;
+        while (lo < hi) {
+            uint256 mid = (lo + hi) / 2;
+            uint256 snap = vm.snapshotState();
+            vm.prank(from);
+            (bool ok,) = target.call{gas: mid}(data);
+            vm.revertToState(snap);
+            if (ok) hi = mid;
+            else lo = mid + 1;
+        }
+    }
+
+    function test_accept_atEstimatedGas_feedbackLands() public {
+        _approve(1, true);
+        _attest(ch, 1, ReviewRegistry.Verdict.Pass);
+        uint256 cid = _claim(rh);
+        bytes memory data = abi.encodeCall(BountyPool.accept, (cid, BountyPool.Severity.High, 10 * USDC, _ids(1)));
+        uint256 g = _minGas(address(pool), data, safe);
+        vm.prank(safe);
+        (bool ok,) = address(pool).call{gas: g}(data);
+        assertTrue(ok);
+        assertEq(rep.callCount(), 1, "feedback skipped at the estimated gas limit");
+        assertEq(rep.calls(0).value, -100);
+    }
+
+    function test_close_atEstimatedGas_feedbackLands() public {
+        _approve(1, true);
+        _attest(ch, 1, ReviewRegistry.Verdict.Pass);
+        vm.warp(block.timestamp + 90 days + 1);
+        bytes memory data = abi.encodeCall(BountyPool.close, (rh, 1));
+        uint256 g = _minGas(address(pool), data, hunter);
+        vm.prank(hunter);
+        (bool ok,) = address(pool).call{gas: g}(data);
+        assertTrue(ok);
+        assertEq(rep.callCount(), 1, "feedback skipped at the estimated gas limit");
+        assertEq(rep.calls(0).value, 100);
+    }
+
+    /// Just below the lowest working limit the call reverts as a whole (never pays while skipping feedback).
+    function test_accept_barelyInsufficientGas_reverts() public {
+        _approve(1, true);
+        _attest(ch, 1, ReviewRegistry.Verdict.Pass);
+        uint256 cid = _claim(rh);
+        bytes memory data = abi.encodeCall(BountyPool.accept, (cid, BountyPool.Severity.High, 10 * USDC, _ids(1)));
+        uint256 g = _minGas(address(pool), data, safe);
+        vm.prank(safe);
+        (bool ok, bytes memory ret) = address(pool).call{gas: g - 1}(data);
+        assertFalse(ok);
+        assertEq(bytes4(ret), BountyPool.InsufficientGasForFeedback.selector);
+        assertEq(uint8(pool.claims(cid).status), uint8(BountyPool.ClaimStatus.Pending));
+        assertEq(usdc.balanceOf(hunter), 0);
+    }
+
     function test_close_feedbackFails_stillMarksClosed() public {
         _approve(1, true);
         _attest(ch, 1, ReviewRegistry.Verdict.Pass);
@@ -623,6 +682,76 @@ contract BountyPoolForkTest is Test {
         (count, value,) = IReputationRegistry(REPUTATION).getSummary(agentId, clients, "dappnode-review", "clean");
         assertEq(count, 1);
         assertEq(value, 100);
+    }
+
+    /// Lowest gas limit at which the call succeeds (eth_estimateGas's binary search).
+    function _lowestGas(address target, bytes memory data, address from) internal returns (uint256 lo) {
+        lo = 30_000;
+        uint256 hi = 10_000_000;
+        while (lo < hi) {
+            uint256 mid = (lo + hi) / 2;
+            uint256 snap = vm.snapshotState();
+            vm.prank(from);
+            (bool ok,) = target.call{gas: mid}(data);
+            vm.revertToState(snap);
+            if (ok) hi = mid;
+            else lo = mid + 1;
+        }
+    }
+
+    /// At the lowest gas limit that works (what eth_estimateGas returns) the real registry records the -100.
+    function test_fork_estimatedGas_feedbackLands() public {
+        _forkEstimatedGas("ipfs://r1");
+    }
+
+    /// The stipend grows with the report URI, which the attester chooses: a long URI can't starve its own -100.
+    function test_fork_estimatedGas_longReportURI_feedbackLands() public {
+        bytes memory uri = new bytes(20_000);
+        for (uint256 i; i < uri.length; i++) {
+            uri[i] = "a";
+        }
+        _forkEstimatedGas(string(uri));
+    }
+
+    function _forkEstimatedGas(string memory reportURI) internal {
+        string memory rpc = vm.envOr("RPC_URL_ARB", string(""));
+        if (bytes(rpc).length == 0) {
+            console.log("RPC_URL_ARB not set: skipping Arbitrum fork test");
+            vm.skip(true);
+        }
+        vm.createSelectFork(rpc);
+
+        address safe = makeAddr("safe");
+        address agent = makeAddr("freshAgent");
+        address hunter = makeAddr("hunter");
+        MockUSDC usdc = new MockUSDC();
+        ReviewRegistry reg = new ReviewRegistry(IIdentityRegistry(IDENTITY));
+        BountyPool pool = new BountyPool(safe, IERC20(address(usdc)), reg, IReputationRegistry(REPUTATION));
+        usdc.mint(address(pool), 50e6);
+        vm.prank(agent);
+        uint256 agentId = IIdentityRegistry(IDENTITY).register("ipfs://agent");
+        vm.startPrank(safe);
+        pool.setCap(BountyPool.Severity.High, 10e6);
+        pool.approveReviewer(agentId, true);
+        vm.stopPrank();
+        bytes memory ch = hex"e301017012201234";
+        vm.prank(agent);
+        reg.attest(ch, agentId, ReviewRegistry.Verdict.Pass, reportURI);
+        vm.prank(hunter);
+        uint256 cid = pool.claim(keccak256(ch), keccak256("evidence"));
+        uint256[] memory ids = new uint256[](1);
+        ids[0] = agentId;
+        bytes memory data = abi.encodeCall(BountyPool.accept, (cid, BountyPool.Severity.High, 10e6, ids));
+
+        uint256 g = _lowestGas(address(pool), data, safe);
+        vm.prank(safe);
+        (bool done,) = address(pool).call{gas: g}(data);
+        assertTrue(done);
+        address[] memory clients = new address[](1);
+        clients[0] = address(pool);
+        (uint64 count, int128 value,) = IReputationRegistry(REPUTATION).getSummary(agentId, clients, "dappnode-review", "");
+        assertEq(count, 1);
+        assertEq(value, -100);
     }
 
     /// The agent owner ERC-721-approves the pool so the real registry rejects feedback as self-feedback;

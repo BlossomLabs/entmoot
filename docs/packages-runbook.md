@@ -1,6 +1,6 @@
 # DAppNode packages on the ENSv2 stack: launch runbook
 
-Order matters. Nothing in this repo broadcasts for you: every on-chain step is a command **you** run, signing with your own Foundry keystore (`--account <keystore>`) or from the Safe. Never put a private key in a file or a command-line flag. RPC URLs carry API keys: never paste them into logs, tickets or chat.
+Order matters. Nothing in this repo broadcasts for you: every on-chain step is a command **you** run, signing with your own Foundry keystore (`--account <keystore>`) or from the Safe. Never put a private key in a committed file or a command-line flag: service keys (the mirror bot's `MIRROR_KEY`) come from the environment (a host secret) or a runtime secret mount outside the repository, mode 600. RPC URLs carry API keys: never paste them into logs, tickets or chat.
 
 Design: `docs/superpowers/specs/2026-12-06-ensv2-l2-registries-design.md` (§4 topology, §5 packages, §7 L1 resolver). Mirror details: `mirror/README.md`.
 
@@ -95,7 +95,7 @@ With the `blossomlabs.eth` owner (you, or its Safe):
 
 ## 9. Start the hosted mirror (publisher only)
 
-Deno Deploy project running `deno task mirror` (`mirror/main.ts`, `Deno.cron` every 10 minutes). Env, as project secrets: `RPC_URL_MAINNET`, `RPC_URL_ARB`, `MIRROR_KEY`, `MIRROR_ADMIN`, `PACKAGE_CONTROLLER_DNP`, `PACKAGE_CONTROLLER_PUBLIC`; optional `MIRROR_CHUNK`, and the review hook's `REVIEW_ENDPOINT`, `REVIEW_PAY_TO`, `REVIEW_BUDGET_USDC_PER_DAY`, `REVIEW_MAX_PRICE_USDC` (off unless the budget is above 0; `docs/reviews-runbook.md`).
+Deno Deploy project running `deno task mirror` (`mirror/main.ts`, `Deno.cron` every 10 minutes). Env, as project secrets: `RPC_URL_MAINNET`, `RPC_URL_ARB`, `MIRROR_KEY`, `MIRROR_ADMIN`, `PACKAGE_CONTROLLER_DNP`, `PACKAGE_CONTROLLER_PUBLIC`; optional `MIRROR_CHUNK`, and the review hook's `REVIEW_ENDPOINT`, `REVIEW_PAY_TO`, `REVIEW_BUDGET_USDC_PER_DAY`, `REVIEW_MAX_PRICE_USDC` (off unless the budget is above 0; `docs/reviews-runbook.md`). Signed review payments are persisted in the project's Deno KV.
 
 Each pass pre-flights the roles and refuses to run while the key is a namespace admin (step 4.3 not done). A new APM package is logged as "awaiting creation by the namespace admin": the Safe creates it with `createPackage(<name>, <Safe>, [<mirror key address>])` and the next pass mirrors its versions. Each pass re-reads all of APM and the controllers (about 1,000 mainnet calls plus `eth_getLogs` from block 0 every 10 minutes): size the RPC plan for that. The mirror stops being needed once DAppNode publishes directly.
 
