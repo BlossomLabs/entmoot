@@ -80,9 +80,9 @@ contract ConfigTest is ENSv2Fixture {
         vm.expectRevert(InvalidBaseName.selector);
         r.setConfig(n, 0, l2Reg, address(0), hex"00", true, IGatewayVerifier(address(0)));
         // malformed DNS encoding (label runs past the end, junk after the terminator)
-        vm.expectRevert();
+        vm.expectRevert(abi.encodeWithSelector(NameCoder.DNSDecodingFailed.selector, hex"0565"));
         r.setConfig(n, 0, l2Reg, address(0), hex"0565", true, IGatewayVerifier(address(0)));
-        vm.expectRevert();
+        vm.expectRevert(abi.encodeWithSelector(NameCoder.DNSDecodingFailed.selector, hex"03657468000000"));
         r.setConfig(n, 0, l2Reg, address(0), hex"03657468000000", true, IGatewayVerifier(address(0)));
         vm.stopPrank();
     }

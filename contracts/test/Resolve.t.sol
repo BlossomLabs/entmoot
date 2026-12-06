@@ -16,13 +16,16 @@ import {IGatewayProtocol} from "@unruggable/gateways/IGatewayProtocol.sol";
 import {GatewayRequest} from "@unruggable/gateways/GatewayRequest.sol";
 import {GatewayFetchTarget} from "@unruggable/gateways/GatewayFetchTarget.sol";
 import {UnruggableEnsResolver} from "../src/UnruggableEnsResolver.sol";
-import {EnsV2Requests, UnsupportedContentType, L1TimeMismatch} from "../src/EnsV2Requests.sol";
+import {EnsV2Requests, UnsupportedContentType, L1TimeMismatch, TooDeep} from "../src/EnsV2Requests.sol";
 import {
     Kind,
     Query,
     UnsupportedResolverProfile,
     TooManyRecords,
-    LookupTimeOutOfRange
+    LookupTimeOutOfRange,
+    RecordKind,
+    RecordRef,
+    OverrideWrite
 } from "../src/ResolverTypes.sol";
 import {EnsResolverFixture} from "./helpers/EnsResolverFixture.sol";
 
@@ -56,10 +59,8 @@ contract ResolveTest is EnsResolverFixture {
         GatewayFetchTarget.Session memory ses = abi.decode(l.extraData, (GatewayFetchTarget.Session));
         assertEq(address(ses.verifier), address(verifier));
         assertEq(ses.callback, UnruggableEnsResolver.resolveCallback.selector);
-        // carry = abi.encode(name, configOffset, data, overridden[1], l1Now)
-        assertEq(
-            ses.carry, abi.encode(_enc(BOB), uint256(4), _textCall("url"), new bytes[](1), uint64(block.timestamp))
-        );
+        // carry = abi.encode(data, overridden[1], l1Now)
+        assertEq(ses.carry, abi.encode(_textCall("url"), new bytes[](1), uint64(block.timestamp)));
     }
 
     function test_resolvesEveryProfileEndToEnd() public {
@@ -167,12 +168,16 @@ contract ResolveTest is EnsResolverFixture {
         this.answer(l);
     }
 
-    function test_callbackRejectsFutureLookup() public {
+    /// @dev An l1Now ahead of the answering node's clock is tolerated up to MAX_CLOCK_SKEW.
+    function test_callbackFutureLookup_skewBound() public {
         _config("example.eth", true);
         vm.warp(block.timestamp + 1 days);
         uint64 t = uint64(block.timestamp);
         Lookup memory l = _captureLookup(_enc(BOB), _textCall("url"));
-        vm.warp(t - 1);
+        vm.warp(t - r.MAX_CLOCK_SKEW());
+        assertEq(r.MAX_CLOCK_SKEW(), 60);
+        assertEq(abi.decode(_answer(l), (string)), "https://bob");
+        vm.warp(t - r.MAX_CLOCK_SKEW() - 1);
         vm.expectRevert(abi.encodeWithSelector(LookupTimeOutOfRange.selector, t));
         this.answer(l);
     }
@@ -184,9 +189,52 @@ contract ResolveTest is EnsResolverFixture {
         Lookup memory l = _captureLookup(_enc(BOB), _textCall("url"));
         GatewayFetchTarget.Session memory ses = abi.decode(l.extraData, (GatewayFetchTarget.Session));
         (bytes[] memory values,) = verifier.getStorageValues(CTX, ses.req, "");
-        bytes memory carry = abi.encode(_enc(BOB), uint256(4), _textCall("url"), new bytes[](1), t - 1);
+        bytes memory carry = abi.encode(_textCall("url"), new bytes[](1), t - 1);
         vm.expectRevert(abi.encodeWithSelector(L1TimeMismatch.selector, t, t - 1));
         r.resolveCallback(values, 0, carry);
+    }
+
+    // ------------------------------------------------------------------ depth cap
+
+    /// @dev More than EnsV2Requests.MAX_DEPTH (8) labels below a wildcard config: the request can't be built.
+    function test_tooDeepBelowWildcardConfig_reverts() public {
+        _config("example.eth", true);
+        bytes memory deep = _enc("a.b.c.d.e.f.g.h.i.example.eth");
+        vm.expectRevert(abi.encodeWithSelector(TooDeep.selector, 9));
+        r.resolve(deep, _textCall("url"));
+        vm.expectRevert(abi.encodeWithSelector(TooDeep.selector, 9));
+        r.holderRequest(deep);
+        // 8 labels are fine
+        assertEq(abi.decode(_resolve(_enc("b.c.d.e.f.g.h.i.example.eth"), _textCall("url")), (string)), "");
+    }
+
+    // ------------------------------------------------------------------ apex + overrides
+
+    /// @dev The configured name's multicall: overridden answers kept in place, the rest read from the
+    ///      apex resolver.
+    function test_apexPartlyOverriddenMulticall() public {
+        _config("example.eth", true);
+        OverrideWrite[] memory ws = new OverrideWrite[](1);
+        ws[0] = OverrideWrite(RecordRef(RecordKind.TEXT, 0, "url"), bytes("https://rescue"));
+        vm.prank(alice);
+        r.setOverrides(_enc("example.eth"), ws, uint64(block.timestamp + 1 days));
+
+        bytes[] memory calls = new bytes[](3);
+        calls[0] = _textCall("k");
+        calls[1] = _textCall("url");
+        calls[2] = abi.encodeCall(IAddrResolver.addr, (bytes32(0)));
+        Lookup memory l = _captureLookup(_enc("example.eth"), abi.encodeCall(IMulticallable.multicall, (calls)));
+        Query[] memory pending = new Query[](2);
+        pending[0] = Query(Kind.TEXT, 0, "k", 0);
+        pending[1] = Query(Kind.ADDR, 0, "", 0);
+        GatewayRequest memory req =
+            EnsV2Requests.forResolverRecords(_apex(), _node("example.eth"), pending, uint64(block.timestamp));
+        assertEq(l.callData, abi.encodeCall(IGatewayProtocol.proveRequest, (CTX, req)));
+        bytes[] memory out = abi.decode(_answer(l), (bytes[]));
+        assertEq(out.length, 3);
+        assertEq(abi.decode(out[0], (string)), "apex");
+        assertEq(abi.decode(out[1], (string)), "https://rescue");
+        assertEq(abi.decode(out[2], (address)), address(0));
     }
 
     function answer(Lookup memory l) external view returns (bytes memory) {
@@ -309,6 +357,9 @@ contract ResolveTest is EnsResolverFixture {
         address dave = makeAddr("dave");
         address daveTree = makeAddr("daveTree");
         bytes memory data = _textCall("url");
+        // alice serves pay.example.eth from the fixture tree, but with base name example.eth: as the
+        // configured name it reads the apex resolver's records for example.eth (the L2 node is the base
+        // name's), which is all this test needs to tell her config from dave's below.
         _config("pay.example.eth", false);
         Lookup memory l = _captureLookup(_enc("pay.example.eth"), data);
         assertEq(
@@ -334,8 +385,6 @@ contract ResolveTest is EnsResolverFixture {
                 (CTX, EnsV2Requests.forRecords(daveTree, hex"03706179", _node("pay.example.eth"), _oneText("url"), uint64(block.timestamp)))
             )
         );
-        assertEq(
-            _carry(l), abi.encode(_enc("pay.example.eth"), uint256(4), data, new bytes[](1), uint64(block.timestamp))
-        );
+        assertEq(_carry(l), abi.encode(data, new bytes[](1), uint64(block.timestamp)));
     }
 }

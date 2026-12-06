@@ -97,8 +97,8 @@ error NoConfig(bytes name);
 error ZeroRegistry();
 error UnsupportedResolverProfile(bytes4 selector);
 error InvalidBaseName();
-/// @dev A lookup answered with an L1 time (`l1Now`, the build-time `block.timestamp`) in the future or
-///      older than `UnruggableEnsResolver.MAX_LOOKUP_AGE`.
+/// @dev A lookup answered with an L1 time (`l1Now`, the build-time `block.timestamp`) more than
+///      `UnruggableEnsResolver.MAX_CLOCK_SKEW` in the future or older than `MAX_LOOKUP_AGE`.
 error LookupTimeOutOfRange(uint64 l1Now);
 error TooManyRecords();
 error InvalidRecordRef();

@@ -58,8 +58,11 @@ contract UnruggableEnsResolver is GatewayFetchTarget, IExtendedResolver, IERC799
     /// @notice Longest a lookup's answer stays usable after the lookup (by L1 time). A lookup proves L2
     ///         state as seen at its build-time L1 `block.timestamp` (`l1Now`: entry expiry is evaluated
     ///         against it), so its callback refuses answers for an `l1Now` older than this, or in the
-    ///         future. One hour covers CCIP-Read round trips with a wide margin.
+    ///         future (beyond `MAX_CLOCK_SKEW`). One hour covers CCIP-Read round trips with a wide margin.
     uint64 public constant MAX_LOOKUP_AGE = 1 hours;
+    /// @notice How far a lookup's `l1Now` may be ahead of the callback's `block.timestamp`: the lookup and
+    ///         its callback may be evaluated by different nodes (or a pending block) whose clocks differ.
+    uint64 public constant MAX_CLOCK_SKEW = 60;
     /// @notice Longest an override may live per write (renewable any number of times).
     uint64 public constant MAX_OVERRIDE = 7 days;
 
@@ -234,7 +237,7 @@ contract UnruggableEnsResolver is GatewayFetchTarget, IExtendedResolver, IERC799
         _lookup(
             cfg,
             _recordsRequest(name, configOffset, cfg, pending, l1Now),
-            abi.encode(name, configOffset, data, overridden, l1Now),
+            abi.encode(data, overridden, l1Now),
             configNode
         );
     }
@@ -317,15 +320,21 @@ contract UnruggableEnsResolver is GatewayFetchTarget, IExtendedResolver, IERC799
     /// @dev `values` are the outputs of the `forRecords` / `forResolverRecords` request built in `resolve`
     ///      for the pending queries at `l1Now`; decoded by `EnsV2Requests.decodeRecords` (which checks the
     ///      request's echoed `l1Now`). Results are merged with `overridden` in call order. Reverts
-    ///      `LookupTimeOutOfRange` unless `block.timestamp - MAX_LOOKUP_AGE <= l1Now <= block.timestamp`.
+    ///      `LookupTimeOutOfRange` unless
+    ///      `block.timestamp - MAX_LOOKUP_AGE <= l1Now <= block.timestamp + MAX_CLOCK_SKEW`.
+    ///      `carry` = `abi.encode(data, overridden, l1Now)`.
     function resolveCallback(bytes[] memory values, uint8, bytes memory carry)
         external
         view
         returns (bytes memory)
     {
-        (, , bytes memory data, bytes[] memory overridden, uint64 l1Now) =
-            abi.decode(carry, (bytes, uint256, bytes, bytes[], uint64));
-        if (l1Now > block.timestamp || block.timestamp - l1Now > MAX_LOOKUP_AGE) revert LookupTimeOutOfRange(l1Now);
+        (bytes memory data, bytes[] memory overridden, uint64 l1Now) = abi.decode(carry, (bytes, bytes[], uint64));
+        if (
+            l1Now > block.timestamp + MAX_CLOCK_SKEW
+                || (l1Now < block.timestamp && block.timestamp - l1Now > MAX_LOOKUP_AGE)
+        ) {
+            revert LookupTimeOutOfRange(l1Now);
+        }
         (bool multi, Query[] memory qs) = _decodeQueries(data);
         bytes[] memory answers = EnsV2Requests.decodeRecords(values, _pending(qs, overridden), l1Now);
         bytes[] memory results = new bytes[](qs.length);
