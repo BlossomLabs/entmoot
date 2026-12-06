@@ -49,6 +49,7 @@
     "@ipld/car": "^6.2.1",
     "@ipld/dag-pb": "^4.2.0",
     "@tailwindcss/vite": "^4.3.5",
+    "@tanstack/react-query": "^5.108.5",
     "ipfs-unixfs": "^14.0.0",
     "ipfs-unixfs-exporter": "^16.2.7",
     "isbot": "^5.2.5",

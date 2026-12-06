@@ -12,6 +12,7 @@
     "npm:@react-router/dev@*": "8.5.3_react-router@8.5.3_typescript@7.0.2_vite@8.4.1_@types+react@19.3.3_@types+react-dom@19.3.0_react@19.3.1_react-dom@19.3.1_yaml@2.9.1",
     "npm:@react-router/dev@^8.5.3": "8.5.3_react-router@8.5.3_typescript@7.0.2_vite@8.4.1_@types+react@19.3.3_@types+react-dom@19.3.0_react@19.3.1_react-dom@19.3.1_yaml@2.9.1",
     "npm:@tailwindcss/vite@^4.3.5": "4.3.5_vite@8.4.1_yaml@2.9.1",
+    "npm:@tanstack/react-query@^5.108.5": "5.108.5_@types+react@19.3.3_react@19.3.1",
     "npm:@testing-library/jest-dom@8": "8.0.0_@testing-library+dom@10.4.2_vitest@5.1.2_jsdom@31.0.1_yaml@2.9.1",
     "npm:@testing-library/react@^16.3.3": "16.3.3_@testing-library+dom@10.4.2_@types+react@19.3.3_@types+react-dom@19.3.0_react@19.3.1_react-dom@19.3.1",
     "npm:@types/react-dom@^19.3.0": "19.3.0_@types+react@19.3.3",
@@ -1279,6 +1280,20 @@
         "@tailwindcss/oxide",
         "tailwindcss",
         "vite"
+      ]
+    },
+    "@tanstack/query-core@5.108.5": {
+      "integrity": "sha512-jdRxvdXnM+BnmwRtKUjeSeML/Tqi/Nwe4tzMe9OtnQAZNGDe3fi2W2OeC3Tj1v77o5BtOEJQgjMKXVz+OOxKFQ=="
+    },
+    "@tanstack/react-query@5.108.5_@types+react@19.3.3_react@19.3.1": {
+      "integrity": "sha512-LdEDnALG7eaWKJ0qkkdU9RsT7DCsy4p4yepOsGbXETfiwI/mXQej3kwuFBQNDN5iJSC8gpmJB+JBI7nhCPooeg==",
+      "dependencies": [
+        "@tanstack/query-core",
+        "@types/react",
+        "react"
+      ],
+      "optionalPeers": [
+        "@types/react"
       ]
     },
     "@testing-library/dom@10.4.2": {
@@ -2981,6 +2996,7 @@
         "npm:@namestone/ezccip@~0.1.2",
         "npm:@react-router/dev@^8.5.3",
         "npm:@tailwindcss/vite@^4.3.5",
+        "npm:@tanstack/react-query@^5.108.5",
         "npm:@testing-library/jest-dom@8",
         "npm:@testing-library/react@^16.3.3",
         "npm:@types/react-dom@^19.3.0",
