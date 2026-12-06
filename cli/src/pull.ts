@@ -12,7 +12,7 @@
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { constants, existsSync } from 'node:fs';
-import { copyFile, link, mkdir, mkdtemp, open, readFile, rename, rm, stat } from 'node:fs/promises';
+import { chmod, copyFile, link, mkdir, mkdtemp, open, readFile, rename, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -431,6 +431,14 @@ export async function pull(argv: string[], deps: PullDeps): Promise<number> {
     if (existsSync(finalDir)) {
       say(`entmoot: ${finalDir} appeared while downloading; the verified files are kept in ${releaseDir}`);
       return EXIT.usage;
+    }
+    // mkdtemp made the staging directory 0700; the saved release gets a normal directory's mode (0755 under the
+    // usual umask). Set on the staging directory just before the rename, so no path that could be swapped meanwhile
+    // is ever chmod-ed, and the release never appears under its final name with the wrong mode.
+    try {
+      await chmod(releaseDir, 0o755 & ~process.umask());
+    } catch (e) {
+      say(`entmoot: warning: cannot set the mode of ${releaseDir}: ${detail(e)}`);
     }
     try {
       await rename(releaseDir, finalDir);

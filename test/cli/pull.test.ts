@@ -16,7 +16,7 @@
 //
 // IPFS: the in-memory trustless gateway of test/app/ipfs-fixture.ts. Docker: a stub `spawn`.
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -349,6 +349,30 @@ describe('entmoot pull (stub Colibri, real storage proofs)', () => {
       for (const e of entries) expect(e).toMatch(new RegExp(`^\\.${NAME.replace(/\./g, '\\.')}\\.partial-`));
     }
     expect(readdirSync(out)).toEqual([NAME]);
+  });
+
+  test('--out: the final release directory gets 0755 under the umask, not mkdtemp\'s 0700 (M7)', async () => {
+    const out = join(work, 'out-mode');
+    const old = process.umask(0o022);
+    try {
+      const { code } = await run([NAME, '--out', out]);
+      expect(code).toBe(0);
+    } finally {
+      process.umask(old);
+    }
+    expect(statSync(join(out, NAME)).mode & 0o777).toBe(0o755);
+  });
+
+  test('--out: a stricter umask is respected (M7)', async () => {
+    const out = join(work, 'out-umask');
+    const old = process.umask(0o077);
+    try {
+      const { code } = await run([NAME, '--out', out]);
+      expect(code).toBe(0);
+    } finally {
+      process.umask(old);
+    }
+    expect(statSync(join(out, NAME)).mode & 0o777).toBe(0o700);
   });
 
   test.each([
