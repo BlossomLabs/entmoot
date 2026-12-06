@@ -22,6 +22,11 @@ vi.mock('../lib/release', async (orig) => ({
   releaseManifest: (...a: unknown[]) => releaseManifest(...a),
   releaseFiles: (...a: unknown[]) => releaseFiles(...a),
 }));
+const fetchReviews = vi.fn();
+vi.mock('../lib/reviews-api', async (orig) => ({
+  ...(await orig<typeof import('../lib/reviews-api')>()),
+  fetchReviews: (...a: unknown[]) => fetchReviews(...a),
+}));
 const { default: Package } = await import('./package');
 
 const CH = '0xe30101701220' + '11'.repeat(32);
@@ -63,7 +68,8 @@ const manifest: DappnodeManifest = {
 const routes = [{ path: '/packages/:ns/:name', element: <Package /> }];
 
 beforeEach(() => {
-  for (const f of [fetchPackage, resolveRelease, releaseManifest, releaseFiles]) f.mockReset();
+  for (const f of [fetchPackage, resolveRelease, releaseManifest, releaseFiles, fetchReviews]) f.mockReset();
+  fetchReviews.mockResolvedValue({ reviews: [], unvetted: 0, skipped: 0, indexedAt: 1 });
   fetchPackage.mockResolvedValue(detail());
   resolveRelease.mockResolvedValue(latest);
   releaseManifest.mockResolvedValue(manifest);
@@ -157,6 +163,18 @@ describe('Package', () => {
       .map((a) => a.textContent);
     expect(versionLinks).toEqual(['3.1.0', '3.0.29', '3.0.28']);
     expect(screen.getAllByText('v3-0-29').length).toBeGreaterThan(0);
+  });
+
+  it('shows each version\'s review count from the index', async () => {
+    const CH2 = ('0xe30101701220' + '99'.repeat(32)) as `0x${string}`;
+    fetchPackage.mockResolvedValue(detail({ versionsList: [{ version: '3.0.29', contenthash: CH2, index: 1 }] }));
+    const review = { agentId: '1', verdict: 'pass', timestamp: 1, reportURI: '', approvedAtAttestation: true, covered: true, coveredUntil: 2, missed: false, closed: false };
+    fetchReviews.mockResolvedValue({ reviews: [review, { ...review, agentId: '2' }], unvetted: 0, skipped: 0, indexedAt: 1 });
+    renderRoutes('/packages/dnp/prysm', routes);
+    const table = await screen.findByRole('table', { name: 'Versions' });
+    expect(within(table).getByRole('columnheader', { name: 'Reviews' })).toBeInTheDocument();
+    expect(await within(table).findByText('2 reviews')).toBeInTheDocument();
+    expect(fetchReviews).toHaveBeenCalledWith(CH2, expect.any(AbortSignal));
   });
 
   it('shows the first 20 versions, then all on request', async () => {

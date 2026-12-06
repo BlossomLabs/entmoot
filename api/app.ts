@@ -7,6 +7,7 @@ import { type Env, TARGETS } from '../gateway/rollup.ts';
 import { health } from './health.ts';
 import type { KvLike } from './kv.ts';
 import { packageRoutes } from './packages/routes.ts';
+import { reviewRoutes } from './reviews/routes.ts';
 import { createRpcProxy } from './rpc.ts';
 
 const TYPES: Record<string, string> = {
@@ -54,6 +55,7 @@ export function createServer(env: Env, opts: { root?: string; log?: boolean; fet
   app.route('/api', health);
   app.route('/api', createRpcProxy(env, { log: opts.log, fetch: opts.fetch, timeoutMs: opts.rpcTimeoutMs }));
   app.route('/api', packageRoutes(env, { kv: opts.kv, fetch: opts.fetch, log: opts.log }));
+  app.route('/api', reviewRoutes(env, { kv: opts.kv }));
   app.all('/api/*', (c) => c.json({ message: 'not found' }, 404));
 
   const root = opts.root;

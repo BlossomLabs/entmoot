@@ -5,6 +5,7 @@ import { Link } from 'react-router';
 import { hexToBytes, type Hex } from 'viem';
 import type { Ns, VersionEntry } from '../../lib/index-api';
 import { versionLabel } from '../../lib/packages';
+import { VersionReviewStatus } from '../reviews/ReviewList';
 import TagBadge from './TagBadge';
 import TrustLabel from './TrustLabel';
 
@@ -71,14 +72,14 @@ export default function VersionList({
         <p className="px-5 pb-5 text-sm text-muted">No versions published yet.</p>
       ) : (
         <div className="overflow-x-auto">
-          <table aria-labelledby={headingId} className="w-full min-w-[600px] border-collapse">
+          <table aria-labelledby={headingId} className="w-full min-w-[680px] border-collapse">
             <thead>
               <tr className="border-b border-border text-left text-[13px] text-muted">
                 <th scope="col" className="px-4 py-3 font-semibold">Version</th>
                 <th scope="col" className="px-4 py-3 font-semibold">ENS label</th>
                 <th scope="col" className="px-4 py-3 font-semibold">Release (IPFS)</th>
                 <th scope="col" className="px-4 py-3 font-semibold">Tags</th>
-                {/* Task 7: per-version review status column goes here. */}
+                <th scope="col" className="px-4 py-3 font-semibold">Reviews</th>
               </tr>
             </thead>
             <tbody>
@@ -102,6 +103,9 @@ export default function VersionList({
                         {isLatest && <TagBadge tag="latest" compact />}
                         {isQuickbeam && <TagBadge tag="quickbeam" compact unreleased={!isLatest} />}
                       </span>
+                    </td>
+                    <td className="px-4 py-3.5 text-[13px]">
+                      <VersionReviewStatus contenthash={v.contenthash} />
                     </td>
                   </tr>
                 );

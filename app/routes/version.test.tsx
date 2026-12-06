@@ -25,6 +25,17 @@ vi.mock('../lib/release', async (orig) => ({
   releaseFiles: (...a: unknown[]) => releaseFiles(...a),
   downloadFile: (...a: unknown[]) => downloadFile(...a),
 }));
+const fetchReviews = vi.fn();
+const fetchClaims = vi.fn();
+const fetchPool = vi.fn();
+const fetchReviewers = vi.fn();
+vi.mock('../lib/reviews-api', async (orig) => ({
+  ...(await orig<typeof import('../lib/reviews-api')>()),
+  fetchReviews: (...a: unknown[]) => fetchReviews(...a),
+  fetchClaims: (...a: unknown[]) => fetchClaims(...a),
+  fetchPool: (...a: unknown[]) => fetchPool(...a),
+  fetchReviewers: (...a: unknown[]) => fetchReviewers(...a),
+}));
 const { default: Version } = await import('./version');
 
 const NAME = 'v3-0-29.prysm.dnp.dappnode.blossomlabs.eth';
@@ -56,7 +67,11 @@ const routes = [{ path: '/packages/:ns/:name/:version', element: <Version /> }];
 const status = (id: string) => within(screen.getByTestId(`step-${id}`));
 
 beforeEach(() => {
-  for (const f of [fetchPackage, resolveRelease, releaseManifest, releaseFiles, downloadFile]) f.mockReset();
+  for (const f of [fetchPackage, resolveRelease, releaseManifest, releaseFiles, downloadFile, fetchReviews, fetchClaims, fetchPool, fetchReviewers]) f.mockReset();
+  fetchReviews.mockResolvedValue({ reviews: [], unvetted: 0, skipped: 0, indexedAt: 1 });
+  fetchClaims.mockResolvedValue([]);
+  fetchPool.mockResolvedValue({ balance: '50000000', caps: { critical: '30000000', high: '10000000', medium: '3000000' } });
+  fetchReviewers.mockResolvedValue([]);
   fetchPackage.mockResolvedValue(detail);
   resolveRelease.mockResolvedValue(release());
   releaseFiles.mockResolvedValue(files);
@@ -237,5 +252,57 @@ describe('Version', () => {
     renderRoutes('/packages/dnp/prysm/3.0.29', routes);
     expect(await screen.findByText('Tagged latest')).toBeInTheDocument();
     expect(screen.getByText('Tagged latest').closest('[data-index-fact]')).toHaveTextContent("From Entmoot's index");
+  });
+
+  describe('reviews', () => {
+    const review = (agentId: string) => ({
+      agentId,
+      verdict: 'pass',
+      timestamp: 1_796_000_000,
+      reportURI: 'ipfs://bafyreport',
+      approvedAtAttestation: true,
+      covered: true,
+      coveredUntil: 1_796_000_000 + 90 * 86_400,
+      missed: false,
+      closed: false,
+    });
+
+    it('shows "Reviewed by N agents · X USDC at stake · no open claims" for the verified contenthash', async () => {
+      fetchReviews.mockResolvedValue({ reviews: [review('1'), review('2')], unvetted: 0, skipped: 0, indexedAt: 1 });
+      renderRoutes('/packages/dnp/prysm/3.0.29', routes);
+      const line = await screen.findByText('Reviewed by 2 agents · 30 USDC at stake · no open claims');
+      expect(fetchReviews).toHaveBeenCalledWith(CH, expect.any(AbortSignal));
+      expect(fetchClaims).toHaveBeenCalledWith(CH, expect.any(AbortSignal));
+      const section = line.closest('section')!;
+      expect(within(section).getByText("From Entmoot's index")).toBeInTheDocument();
+      expect(within(section).queryByText('Verified')).toBeNull();
+      // the index never changes the release's verified status
+      expect(screen.getAllByText('Verified')).toHaveLength(1);
+    });
+
+    it('asks the index only after the resolve, with the contenthash it verified', async () => {
+      const r = deferred<Release>();
+      resolveRelease.mockReturnValue(r.promise);
+      renderRoutes('/packages/dnp/prysm/3.0.29', routes);
+      await waitFor(() => expect(resolveRelease).toHaveBeenCalled());
+      expect(fetchReviews).not.toHaveBeenCalled();
+      const other = ('0xe30101701220' + '77'.repeat(32)) as `0x${string}`;
+      await act(async () => r.resolve({ ...release(), contenthash: other }));
+      await waitFor(() => expect(fetchReviews).toHaveBeenCalledWith(other, expect.any(AbortSignal)));
+    });
+
+    it('shows no review line when the resolve failed', async () => {
+      resolveRelease.mockRejectedValue(
+        new ReleaseError('could not resolve', [
+          { id: 'colibri', status: 'failed', detail: 'Colibri could not verify eth_call' },
+          { id: 'proof', status: 'pending' },
+          { id: 'ipfs', status: 'pending' },
+        ]),
+      );
+      renderRoutes('/packages/dnp/prysm/3.0.29', routes);
+      await screen.findByRole('alert');
+      expect(fetchReviews).not.toHaveBeenCalled();
+      expect(screen.queryByText(/Reviewed by|No reviews yet/)).toBeNull();
+    });
   });
 });

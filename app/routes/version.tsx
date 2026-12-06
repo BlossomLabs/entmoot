@@ -11,6 +11,7 @@ import SecurityBanner from '../components/packages/SecurityBanner';
 import TagBadge from '../components/packages/TagBadge';
 import TrustLabel from '../components/packages/TrustLabel';
 import VerifySteps, { failureOf } from '../components/packages/VerifySteps';
+import { ReleaseReviews } from '../components/reviews/ReviewList';
 import { type Ns, isNs } from '../lib/index-api';
 import { type ReleaseKind, type VerifyStep, ReleaseError, resolveRelease, versionName } from '../lib/packages';
 import { releaseFiles, releaseManifest } from '../lib/release';
@@ -172,7 +173,14 @@ export default function Version() {
         </section>
       )}
 
-      {/* Task 7: reviews and open claims for this release go here (from the review index, labelled not yet proven). */}
+      {/* Reviews and claims from Entmoot's index, keyed by the contenthash this page verified; none if the resolve failed. */}
+      {recordsVerified && (
+        <ReleaseReviews
+          key={release.data!.contenthash}
+          contenthash={release.data!.contenthash}
+          requestReviewPath={`/review/${ns}/${name}/${encodeURIComponent(version)}${kind ? `?kind=${kind}` : ''}`}
+        />
+      )}
 
       {ensName && <GetRelease key={ensName} ensName={ensName} title={title} files={contentChecked ? files.data : undefined} />}
     </div>
