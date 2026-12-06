@@ -247,13 +247,29 @@ function mocks(): Mocks {
 }
 
 async function makeApp(
-  o: { m?: Mocks; rpcUrl?: string; storeFile?: string; maxBytes?: number; reg?: Address; agentId?: bigint; client?: any; account?: any; minGasWei?: bigint; concurrency?: number; onRpc?: () => void; receiptTimeoutMs?: number } = {},
+  o: { m?: Mocks; rpcUrl?: string; storeFile?: string; maxBytes?: number; reg?: Address; agentId?: bigint; client?: any; account?: any; minGasWei?: bigint; concurrency?: number; onRpc?: () => void; receiptTimeoutMs?: number; breakRpc?: { on: boolean; methods: string[] } } = {},
 ) {
   const m = o.m ?? mocks();
   const x402 = new x402ResourceServer(new HTTPFacilitatorClient({ url: facilitatorUrl })).register('eip155:42161', new ExactEvmScheme());
   await x402.initialize();
   const url = o.rpcUrl ?? rpc;
-  const client = o.client ?? createTestClient({ mode: 'anvil', chain: arbitrum, transport: http(url, { onFetchRequest: () => void o.onRpc?.() }), pollingInterval: 50 }).extend(publicActions).extend(walletActions);
+  const client = o.client ?? createTestClient({ mode: 'anvil', chain: arbitrum, transport: http(url, {
+          onFetchRequest: (_req: any, init: any) => {
+            o.onRpc?.();
+            const method = (() => {
+              try {
+                return JSON.parse(init?.body ?? '{}').method;
+              } catch {
+                return undefined;
+              }
+            })();
+            // an RPC blip whose message mentions "reverted": must not be read as a revert
+            if (o.breakRpc?.on && o.breakRpc.methods.includes(method)) throw new Error('upstream reverted the request');
+          },
+          retryCount: 0,
+        }),
+        pollingInterval: 50,
+      }).extend(publicActions).extend(walletActions);
   const { app, runner, store } = createApp({
     client,
     account: o.account ?? agent,
@@ -772,6 +788,64 @@ describe('attestations are never lost to a crash or a slow receipt', () => {
       await chain.mine({ blocks: 1 });
       const job = await waitJob(app, jobId);
       expect(job).toMatchObject({ status: 'done', verdict: 'pass', attestationTx: store.get(jobId)!.attestationTx });
+    } finally {
+      await chain.setAutomine(true);
+    }
+  });
+});
+
+describe('a sent attest tx is never failed or re-sent unless its receipt shows a revert', () => {
+  const ATTEST = parseAbi(['function attest(bytes contenthash, uint256 agentId, uint8 verdict, string reportURI) returns (bytes32)']);
+
+  it('a non-timeout receipt error with an unreadable chain keeps the job running; done after mining', async () => {
+    const m = mocks();
+    const breakRpc = { on: false, methods: ['eth_getTransactionReceipt', 'eth_call', 'eth_blockNumber', 'eth_getTransactionByHash'] };
+    m.pin.mockResolvedValue('ipfs://bafkreiblip');
+    const { app, store } = await makeApp({ m, receiptTimeoutMs: 300, breakRpc });
+    const dir = variant('clean', bumpDescription('rpcblip'));
+    const car = await carOf(dir, releaseFiles(dir));
+    host(car);
+    const payment = await pay(await post(app, { contenthash: car.contenthash }));
+    await chain.setAutomine(false);
+    try {
+      const { jobId } = await (await post(app, { contenthash: car.contenthash }, payment)).json();
+      // break reads the moment the tx is recorded
+      const end = Date.now() + 20_000;
+      while (!store.get(jobId)?.attestationTx && Date.now() < end) await new Promise((r) => setTimeout(r, 5));
+      breakRpc.on = true;
+      await new Promise((r) => setTimeout(r, 2500)); // receipt wait fails, the follow-up reads fail too
+      expect(store.get(jobId)?.status).toBe('running');
+      breakRpc.on = false;
+      await chain.mine({ blocks: 1 });
+      expect(await waitJob(app, jobId)).toMatchObject({ status: 'done', reportURI: 'ipfs://bafkreiblip' });
+    } finally {
+      breakRpc.on = false;
+      await chain.setAutomine(true);
+    }
+  });
+
+  it('a restart with a pending attest tx does not re-run the review or send a second attest', async () => {
+    const dir = variant('clean', bumpDescription('restartpending'));
+    const car = await carOf(dir, releaseFiles(dir));
+    host(car);
+    await chain.setAutomine(false);
+    try {
+      const hash = await chain.writeContract({ address: registry, abi: ATTEST, functionName: 'attest', args: [car.contenthash, AGENT_ID, 0, 'ipfs://bafkreifirst'], account: agent, gas: 500_000n });
+      const nonceBefore = await chain.getTransactionCount({ address: agent.address, blockTag: 'pending' });
+      const file = join(scratch(), 'jobs.json');
+      const now = Date.now();
+      writeFileSync(
+        file,
+        JSON.stringify({ jobs: { r1: { id: 'r1', releaseHash: keccak256(car.contenthash), subject: { contenthash: car.contenthash }, status: 'running', createdAt: now, updatedAt: now, attempts: 1, attestationTx: hash, reportURI: 'ipfs://bafkreifirst', verdict: 'pass' } }, payments: {} }),
+      );
+      const m = mocks();
+      const { app, store } = await makeApp({ m, storeFile: file, receiptTimeoutMs: 300 });
+      await new Promise((r) => setTimeout(r, 1000));
+      expect(store.get('r1')?.status).toBe('running');
+      expect(m.checks).not.toHaveBeenCalled();
+      expect(await chain.getTransactionCount({ address: agent.address, blockTag: 'pending' })).toBe(nonceBefore);
+      await chain.mine({ blocks: 1 });
+      expect(await waitJob(app, 'r1')).toMatchObject({ status: 'done', attestationTx: hash, reportURI: 'ipfs://bafkreifirst' });
     } finally {
       await chain.setAutomine(true);
     }

@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type Account, type Address, type Client, type Hex, WaitForTransactionReceiptTimeoutError, keccak256, parseAbi } from 'viem';
-import { getTransactionReceipt, readContract, waitForTransactionReceipt, writeContract } from 'viem/actions';
+import { readContract, waitForTransactionReceipt, writeContract } from 'viem/actions';
 import { redact } from '../../gateway/app.ts';
 import { REGISTRY_ABI } from '../../reviews/abi.ts';
 import { checkCompose } from './checks/compose.ts';
@@ -33,6 +33,8 @@ export type Job = {
   /** The settled x402 payment, kept for refunds and audit. */
   payment?: { key: string; payer?: string; tx?: string };
   attestationTx?: Hex;
+  /** Attest transactions whose fetched receipt showed a revert (kept for the record). */
+  revertedTxs?: Hex[];
   reportURI?: string;
   verdict?: Verdict;
   error?: string;
@@ -251,21 +253,36 @@ function markDone(store: JobStore, id: string, att: Attestation) {
 }
 
 /**
- * Resolves a sent attest transaction: `done` once this agent's attestation is on chain, `pending` when the receipt
- * did not come in time (the transaction may still be mined). Throws only when it reverted and no attestation exists.
+ * Where a job stands on chain. `done`: this agent's attestation exists. `none`: no attestation and no attest tx was
+ * sent. `reverted`: a fetched receipt shows the sent tx reverted and there is still no attestation. `pending`: the tx
+ * was sent and no receipt was seen in time. `undecided`: the chain could not be read. Revert is decided only from a
+ * receipt's status, never from error text.
  */
-async function confirmAttest(chain: ChainDeps, releaseHash: Hex, hash: Hex): Promise<Attestation | 'pending'> {
+type ChainState = { state: 'done'; att: Attestation } | { state: 'none' | 'reverted' | 'pending' | 'undecided' };
+
+async function chainState(chain: ChainDeps, releaseHash: Hex, tx: Hex | undefined): Promise<ChainState> {
   const { client, reviewRegistry, agentId } = chain;
+  const lookup = async (): Promise<ChainState | undefined> => {
+    try {
+      const att = await attestationOf(client, reviewRegistry, releaseHash, agentId);
+      return att ? { state: 'done', att } : undefined;
+    } catch {
+      return { state: 'undecided' };
+    }
+  };
+  const first = await lookup();
+  if (first) return first;
+  if (!tx) return { state: 'none' };
+  let receipt;
   try {
-    await waitForTransactionReceipt(client, { hash, timeout: chain.receiptTimeoutMs ?? DEFAULT_RECEIPT_TIMEOUT_MS });
+    receipt = await waitForTransactionReceipt(client, { hash: tx, timeout: chain.receiptTimeoutMs ?? DEFAULT_RECEIPT_TIMEOUT_MS });
   } catch (e) {
-    if (!(e instanceof WaitForTransactionReceiptTimeoutError)) throw e;
+    if (e instanceof WaitForTransactionReceiptTimeoutError) return (await lookup()) ?? { state: 'pending' };
+    return { state: 'undecided' };
   }
-  const att = await attestationOf(client, reviewRegistry, releaseHash, agentId);
-  if (att) return att;
-  const receipt = await getTransactionReceipt(client, { hash }).catch(() => undefined);
-  if (receipt?.status === 'reverted') throw new Error('attest transaction reverted');
-  return 'pending';
+  const after = await lookup();
+  if (after) return after;
+  return receipt.status === 'reverted' ? { state: 'reverted' } : { state: 'pending' }; // mined but not readable yet: keep watching
 }
 
 /** Keeps a job `running` and polls for its attestation; marks it done when it appears. Never marks it failed. */
@@ -281,22 +298,27 @@ function watchAttestation(store: JobStore, id: string, chain: ChainDeps) {
 }
 
 /**
- * The attestation-or-tx state of a job that is about to be given up: the refund ledger must never list a review
- * that was attested. `undecided` when the chain cannot be read (the job stays as it is).
+ * The one place that decides a job with a possible attestation. Marks it done, or leaves it `running` and watched
+ * (pending, or unreadable chain after a tx was sent), and returns `handled`. Otherwise no attest tx is in flight:
+ * `reverted` (a receipt showed it), `none` (never sent) or `unreadable` (never sent, chain unreadable), and the
+ * caller may fail the job or (re)attest. Invariant: a job with an `attestationTx` is never failed or re-attested unless a fetched receipt
+ * shows that tx reverted and no attestation exists.
  */
-async function settledOnChain(store: JobStore, id: string, chain: ChainDeps): Promise<'done' | 'pending' | 'none' | 'undecided'> {
+async function settleSent(store: JobStore, id: string, chain: ChainDeps): Promise<'handled' | 'reverted' | 'none' | 'unreadable'> {
   const job = store.get(id)!;
-  try {
-    const att = await attestationOf(chain.client, chain.reviewRegistry, job.releaseHash, chain.agentId);
-    if (att) return markDone(store, id, att), 'done';
-    if (!job.attestationTx) return 'none';
-    const r = await confirmAttest(chain, job.releaseHash, job.attestationTx);
-    if (r === 'pending') return 'pending';
-    return markDone(store, id, r), 'done';
-  } catch (e: any) {
-    if (/reverted/.test(String(e?.message))) return 'none';
-    return 'undecided';
+  const s = await chainState(chain, job.releaseHash, job.attestationTx);
+  if (s.state === 'done') return markDone(store, id, s.att), 'handled';
+  if (s.state === 'pending' || (s.state === 'undecided' && job.attestationTx)) {
+    store.update(id, { status: 'running', ...(s.state === 'undecided' ? { error: 'chain unreadable; watching for the attestation' } : {}) });
+    watchAttestation(store, id, chain);
+    return 'handled';
   }
+  if (s.state === 'undecided') return 'unreadable'; // nothing was sent: the caller may fail the job
+  if (s.state === 'reverted') {
+    store.update(id, { attestationTx: undefined, revertedTxs: [...(job.revertedTxs ?? []), job.attestationTx!] });
+    return 'reverted';
+  }
+  return 'none';
 }
 
 /** Runs one job to `done` (attested) or `failed` (not attested). Never throws. */
@@ -304,13 +326,15 @@ export async function runJob(store: JobStore, id: string, deps: JobDeps, chain: 
   const { client, account, agentId, reviewRegistry, secrets } = chain;
   const serialTx = chain.serialTx ?? ((f) => f());
   const attempts = store.get(id)?.attempts ?? 0;
+  // a resumed job may already be attested or have an attest tx in flight: decide that before anything else
+  const sent = await settleSent(store, id, chain);
+  if (sent === 'handled') return;
+  if (sent === 'unreadable') {
+    store.update(id, { status: 'failed', error: 'attestation lookup failed: chain unreadable' });
+    return;
+  }
   if (attempts >= MAX_ATTEMPTS) {
-    const state = await settledOnChain(store, id, chain);
-    if (state === 'pending') {
-      store.update(id, { status: 'running' });
-      watchAttestation(store, id, chain);
-    } else if (state === 'none') store.update(id, { status: 'failed', error: `gave up after ${attempts} attempts that did not finish` });
-    else if (state === 'undecided') store.update(id, { status: 'running', error: 'chain unreadable; the job is looked at again on restart' });
+    store.update(id, { status: 'failed', error: `gave up after ${attempts} attempts that did not finish` });
     return;
   }
   // counted before the run: a job that crashes the process cannot be resumed forever
@@ -318,8 +342,6 @@ export async function runJob(store: JobStore, id: string, deps: JobDeps, chain: 
   let subject = job.subject;
   const work = mkdtempSync(join(tmpdir(), 'review-job-'));
   try {
-    const existing = await stage('attestation lookup', secrets, () => attestationOf(client, reviewRegistry, job.releaseHash, agentId));
-    if (existing) return markDone(store, id, existing);
     const at = new Date();
     const dir = join(work, 'release');
     await stage('fetch', secrets, () => fetchRelease(subject.contenthash, dir, deps.ipfs));
@@ -363,22 +385,14 @@ export async function runJob(store: JobStore, id: string, deps: JobDeps, chain: 
           chain: client.chain,
         });
         store.update(id, { attestationTx: hash });
-        return confirmAttest(chain, job.releaseHash, hash);
+        // done, or left running and watched; only a receipt showing a revert comes back here
+        return settleSent(store, id, chain);
       }),
     );
-    if (outcome === 'pending') {
-      // sent but not seen mined in time: not failed (that would list an attested review for a refund)
-      watchAttestation(store, id, chain);
-      return;
-    }
-    markDone(store, id, outcome);
+    if (outcome !== 'handled') throw new Error('attest transaction reverted');
   } catch (e: any) {
-    // an attest tx was sent: decide from the chain, never fail a review that is attested
-    if (store.get(id)?.attestationTx) {
-      const state = await settledOnChain(store, id, chain);
-      if (state === 'done') return;
-      if (state === 'pending') return void watchAttestation(store, id, chain);
-    }
+    // an attest tx may have been sent: only a receipt showing a revert lets the job fail
+    if (store.get(id)?.attestationTx && (await settleSent(store, id, chain)) === 'handled') return;
     store.update(id, { status: 'failed', error: String(e?.message ?? e).slice(0, MAX_ERROR * 2) });
   } finally {
     rmSync(work, { recursive: true, force: true });
