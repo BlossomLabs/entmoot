@@ -52,22 +52,65 @@ export function assertLiveAllowed(env: Env, yes: boolean): void {
   mirrorAdmin(env);
 }
 
+export type CanCreate = Record<keyof Controllers, boolean>;
+export const AWAITING_CREATION = 'awaiting creation by the namespace admin';
+/** Printed after the bulk import and with every handover batch (ruling R18). */
+export const KEY_REMOVAL_NOTE =
+  'If a temporary namespace-admin key ran the bulk import, remove it now from the Safe with setNamespaceAdmin(<key>, false) on both controllers; the Safe stays namespace admin. The hosted bot refuses to run while its key is a namespace admin.';
+
 /**
- * On-chain pre-flight before any write, on both PackageControllers: `admin` (MIRROR_ADMIN) is a namespace
- * admin, and `publisher` (the key) can create packages (a namespace admin, or adding is open). Throws
- * listing every failed check.
+ * On-chain pre-flight before any write, on both PackageControllers. Always: `admin` (MIRROR_ADMIN) is a
+ * namespace admin.
+ * Hosted bot / `sync` (ruling R18): the key is a publisher only. Refuses to run if it is a namespace admin
+ * (a namespace admin can recoverPackage any package); it may create packages only where adding is open.
+ * `bulkImport` (the one-time `import --live` the user runs): the key may be a temporary namespace admin and
+ * must be able to create packages (namespace admin, or adding open); remove it right after.
+ * Returns where the key may create packages.
  */
-export async function preflight(client: Client, controllers: Controllers, admin: Address, publisher: Address): Promise<void> {
+export async function preflight(
+  client: Client,
+  controllers: Controllers,
+  admin: Address,
+  publisher: Address,
+  opts: { bulkImport?: boolean } = {},
+): Promise<{ canCreate: CanCreate }> {
   const read = (ns: keyof Controllers, functionName: 'isNamespaceAdmin' | 'openAdding', args: readonly Address[] = []) =>
     readContract(client, { address: controllers[ns], abi: CONTROLLER_ABI, functionName, args } as any) as Promise<boolean>;
   const missing: string[] = [];
+  const keyAdminOf: string[] = [];
+  const canCreate = { dnp: false, public: false } as CanCreate;
   for (const ns of ['dnp', 'public'] as const) {
     const where = `PACKAGE_CONTROLLER_${ns.toUpperCase()}`;
     const [adminOk, keyAdmin, open] = await Promise.all([read(ns, 'isNamespaceAdmin', [admin]), read(ns, 'isNamespaceAdmin', [publisher]), read(ns, 'openAdding')]);
     if (!adminOk) missing.push(`MIRROR_ADMIN ${admin} is not a namespace admin of ${where}`);
-    if (!keyAdmin && !open) missing.push(`MIRROR_KEY ${publisher} cannot create packages on ${where} (not a namespace admin, adding not open)`);
+    if (keyAdmin) keyAdminOf.push(where);
+    canCreate[ns] = opts.bulkImport ? keyAdmin || open : open;
+    if (opts.bulkImport && !canCreate[ns]) missing.push(`MIRROR_KEY ${publisher} cannot create packages on ${where} (not a namespace admin, adding not open)`);
+  }
+  if (!opts.bulkImport && keyAdminOf.length) {
+    throw new Error(
+      `refused to run: MIRROR_KEY ${publisher} is a namespace admin of ${keyAdminOf.join(', ')}; the hosted bot must be a publisher only ` +
+        `(a namespace admin can recover any package). Remove it with setNamespaceAdmin(${publisher}, false) from the Safe, which stays admin.`,
+    );
   }
   if (missing.length) throw new Error(`refused to broadcast: pre-flight failed: ${missing.join('; ')}`);
+  return { canCreate };
+}
+
+/**
+ * Where the key may not create packages, a new APM package (a `create` action) and every later action on it
+ * are skipped and logged as awaiting creation by the namespace admin; the next pass after the admin creates
+ * it (with the key as publisher) mirrors its versions.
+ */
+export function deferCreates(actions: Action[], canCreate: CanCreate, log: (m: string) => void): { actions: Action[]; skips: Skip[] } {
+  const waiting = new Set(actions.filter((a) => a.kind === 'create' && !canCreate[a.ns]).map((a) => `${a.ns}/${a.name}`));
+  const skips: Skip[] = [];
+  for (const k of waiting) {
+    const [ns, name] = k.split('/') as [keyof Controllers, string];
+    skips.push({ ns, name, reason: AWAITING_CREATION });
+    log(`sync: ${k} ${AWAITING_CREATION}`);
+  }
+  return { actions: actions.filter((a) => !waiting.has(`${a.ns}/${a.name}`)), skips };
 }
 
 /**
@@ -134,10 +177,16 @@ export async function syncPass(opts: {
   chunk: number;
   /** Restrict APM to these package names (tests). */
   only?: string[];
+  /** Where the key may create packages (from `preflight`); default: everywhere (bulk import, fork). */
+  canCreate?: CanCreate;
+  log?: (m: string) => void;
 }) {
   const { packages, skips: apmSkips } = await readApm(opts.mainnet as any, { only: opts.only });
   const arbState = await readArbState(opts.arb, opts.controllers, packages);
-  const { actions, skips } = planSync(packages, arbState, opts.chunk, apmSkips);
+  const planned = planSync(packages, arbState, opts.chunk, apmSkips);
+  const deferred = deferCreates(planned.actions, opts.canCreate ?? { dnp: true, public: true }, opts.log ?? (() => {}));
+  const actions = deferred.actions;
+  const skips = [...planned.skips, ...deferred.skips];
   await checkPublishers(opts.arb, opts.controllers, actions, opts.publisher);
   const { txs, stats } = await execute(opts.wallet, opts.controllers, actions, { admin: opts.admin, publisher: opts.publisher });
   return { packages, actions, skips, txs, stats };
@@ -147,7 +196,7 @@ export async function syncPass(opts: {
  * One mirror pass (hosted and CLI), env-driven. `opts.chunk` (CLI --chunk) overrides env MIRROR_CHUNK,
  * the hosted default. Runs the on-chain pre-flight before writing. Errors are redacted before they leave.
  */
-export async function sync(env: Env, log: (m: string) => void = console.log, opts: { chunk?: number } = {}) {
+export async function sync(env: Env, log: (m: string) => void = console.log, opts: { chunk?: number; bulkImport?: boolean } = {}) {
   const secrets = secretsOf(env);
   try {
     const admin = mirrorAdmin(env);
@@ -158,8 +207,8 @@ export async function sync(env: Env, log: (m: string) => void = console.log, opt
     const controllers = controllersFromEnv(env);
     const chunk = opts.chunk ?? Number(env('MIRROR_CHUNK') ?? DEFAULT_CHUNK);
     if (!Number.isInteger(chunk) || chunk < 1) throw new Error('chunk must be a positive integer');
-    await preflight(arb, controllers, admin, account.address);
-    const r = await syncPass({ mainnet: mainnetClient(env), arb, wallet, controllers, admin, publisher: account.address, chunk });
+    const { canCreate } = await preflight(arb, controllers, admin, account.address, { bulkImport: opts.bulkImport });
+    const r = await syncPass({ mainnet: mainnetClient(env), arb, wallet, controllers, admin, publisher: account.address, chunk, canCreate, log });
     const s = summarize(r.packages, r.actions, r.skips);
     log(`sync: ${s.packages} packages, ${r.txs.length} txs, ${s.versionsToWrite} versions written, ${r.skips.length} skips`);
     return { ...r, chunk };

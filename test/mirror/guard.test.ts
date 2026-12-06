@@ -4,7 +4,8 @@ import { type Address, createPublicClient, custom, decodeFunctionData, encodeAbi
 import { privateKeyToAccount } from 'viem/accounts';
 import { arbitrum } from 'viem/chains';
 import { describe, expect, test } from 'vitest';
-import { assertLiveAllowed, preflight, sync } from '../../mirror/sync';
+import { assertLiveAllowed, deferCreates, preflight, sync } from '../../mirror/sync';
+import type { Action } from '../../mirror/types';
 
 // anvil's well-known first dev key (never funded on a live network)
 const KEY = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
@@ -73,22 +74,65 @@ describe('pre-flight', () => {
       }),
     });
   const all = () => new Set(Object.values(ctls).flatMap((c) => [`${c.toLowerCase()}/${SAFE.toLowerCase()}`, `${c.toLowerCase()}/${KEY_ADDR.toLowerCase()}`]));
-  test('passes when MIRROR_ADMIN and the key are namespace admins of both controllers', async () => {
-    await expect(preflight(fake(all()), ctls, SAFE, KEY_ADDR)).resolves.toBeUndefined();
+  const safeOnly = () => new Set(Object.values(ctls).map((c) => `${c.toLowerCase()}/${SAFE.toLowerCase()}`));
+
+  // hosted bot (sync): the key is a publisher only (ruling R18)
+  test('sync: passes when only MIRROR_ADMIN is a namespace admin; creating waits for the admin', async () => {
+    await expect(preflight(fake(safeOnly()), ctls, SAFE, KEY_ADDR)).resolves.toEqual({ canCreate: { dnp: false, public: false } });
   });
-  test('passes when the key is not a namespace admin but adding is open', async () => {
-    const g = all();
-    g.delete(`${ctls.dnp.toLowerCase()}/${KEY_ADDR.toLowerCase()}`);
-    await expect(preflight(fake(g, new Set([ctls.dnp.toLowerCase()])), ctls, SAFE, KEY_ADDR)).resolves.toBeUndefined();
+  test('sync: the key may create where adding is open', async () => {
+    await expect(preflight(fake(safeOnly(), new Set([ctls.dnp.toLowerCase()])), ctls, SAFE, KEY_ADDR)).resolves.toEqual({ canCreate: { dnp: true, public: false } });
+  });
+  test('sync: refuses to run when the key is a namespace admin of either controller', async () => {
+    const g = safeOnly();
+    g.add(`${ctls.public.toLowerCase()}/${KEY_ADDR.toLowerCase()}`);
+    await expect(preflight(fake(g), ctls, SAFE, KEY_ADDR)).rejects.toThrow(
+      /refused to run: MIRROR_KEY .* is a namespace admin of PACKAGE_CONTROLLER_PUBLIC\b.*publisher only.*setNamespaceAdmin\(.*, false\)/,
+    );
+    await expect(preflight(fake(all()), ctls, SAFE, KEY_ADDR)).rejects.toThrow(/PACKAGE_CONTROLLER_DNP/);
   });
   test('refuses when MIRROR_ADMIN is not a namespace admin', async () => {
-    const g = all();
+    const g = safeOnly();
     g.delete(`${ctls.public.toLowerCase()}/${SAFE.toLowerCase()}`);
     await expect(preflight(fake(g), ctls, SAFE, KEY_ADDR)).rejects.toThrow(/MIRROR_ADMIN .* is not a namespace admin of PACKAGE_CONTROLLER_PUBLIC/);
   });
-  test('refuses when the key cannot create packages', async () => {
+
+  // one-time bulk import (import --live, run by the user): a temporary namespace-admin key is allowed
+  test('bulk import: passes with a namespace-admin key, or with adding open', async () => {
+    await expect(preflight(fake(all()), ctls, SAFE, KEY_ADDR, { bulkImport: true })).resolves.toEqual({ canCreate: { dnp: true, public: true } });
     const g = all();
     g.delete(`${ctls.dnp.toLowerCase()}/${KEY_ADDR.toLowerCase()}`);
-    await expect(preflight(fake(g), ctls, SAFE, KEY_ADDR)).rejects.toThrow(/MIRROR_KEY .* cannot create packages on PACKAGE_CONTROLLER_DNP/);
+    await expect(preflight(fake(g, new Set([ctls.dnp.toLowerCase()])), ctls, SAFE, KEY_ADDR, { bulkImport: true })).resolves.toEqual({ canCreate: { dnp: true, public: true } });
+  });
+  test('bulk import: refuses when the key cannot create packages', async () => {
+    const g = all();
+    g.delete(`${ctls.dnp.toLowerCase()}/${KEY_ADDR.toLowerCase()}`);
+    await expect(preflight(fake(g), ctls, SAFE, KEY_ADDR, { bulkImport: true })).rejects.toThrow(/MIRROR_KEY .* cannot create packages on PACKAGE_CONTROLLER_DNP/);
+  });
+});
+
+describe('new packages wait for the namespace admin (R18)', () => {
+  const ch = '0xe30100000001' as const;
+  const actions: Action[] = [
+    { kind: 'create', ns: 'dnp', name: 'newpkg', versions: [{ version: '1.0.0', contenthash: ch }], latest: '' },
+    { kind: 'append', ns: 'dnp', name: 'newpkg', versions: [{ version: '1.0.1', contenthash: ch }] },
+    { kind: 'tag', ns: 'dnp', name: 'newpkg', latest: '1.0.1' },
+    { kind: 'append', ns: 'dnp', name: 'old', versions: [{ version: '2.0.0', contenthash: ch }] },
+    { kind: 'create', ns: 'public', name: 'newpkg', versions: [{ version: '1.0.0', contenthash: ch }], latest: '1.0.0' },
+  ];
+  test('without create rights every action of a new package is skipped and logged', () => {
+    const logs: string[] = [];
+    const r = deferCreates(actions, { dnp: false, public: false }, (m) => logs.push(m));
+    expect(r.actions).toEqual([actions[3]]);
+    expect(r.skips).toEqual([
+      { ns: 'dnp', name: 'newpkg', reason: 'awaiting creation by the namespace admin' },
+      { ns: 'public', name: 'newpkg', reason: 'awaiting creation by the namespace admin' },
+    ]);
+    expect(logs).toEqual(['sync: dnp/newpkg awaiting creation by the namespace admin', 'sync: public/newpkg awaiting creation by the namespace admin']);
+  });
+  test('where adding is open the bot creates', () => {
+    const r = deferCreates(actions, { dnp: false, public: true }, () => {});
+    expect(r.actions).toEqual([actions[3], actions[4]]);
+    expect(r.skips.map((s) => `${s.ns}/${s.name}`)).toEqual(['dnp/newpkg']);
   });
 });

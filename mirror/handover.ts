@@ -10,6 +10,8 @@
 // Per controller the batch adds the new namespace admin first, then per package adds the new publisher,
 // removes every other publisher and transfers the token, then removes every other namespace admin, and
 // removes `--from` itself last (the controller refuses to remove its last namespace admin).
+// The batch also removes every other namespace admin, including a temporary bulk-import key (ruling R18:
+// it must be removed right after the import with setNamespaceAdmin(key, false); the Safe stays admin).
 // Namespace admins, packages and publishers are enumerated from the controllers' events (`--from-block`:
 // the controllers' deployment block, default 0) and checked against the current state.
 // `--check` exits non-zero unless the new admin is a namespace admin and owns every package, the new
@@ -19,6 +21,7 @@ import { type Address, type Client, type Hex, encodeFunctionData, getAddress, pa
 import { getContractEvents, readContract as read } from 'viem/actions';
 import { redact } from '../gateway/app.ts';
 import { CONTROLLER_ABI, multicall_ } from './arb.ts';
+import { KEY_REMOVAL_NOTE } from './sync.ts';
 import type { Controllers } from './types.ts';
 
 const REGISTRY_ABI = parseAbi([
@@ -155,6 +158,7 @@ async function main() {
     for (const m of remaining) console.log(`remaining ${m.role} ${where(m)} ${m.member}`);
     for (const m of missing) console.log(`missing ${m.role} ${where(m)} ${m.holder}`);
     const ok = remaining.length === 0 && missing.length === 0;
+    if (!ok) console.log(KEY_REMOVAL_NOTE);
     console.log(ok ? 'ok: every role is held by its new holder and by no one else' : `${remaining.length} holder(s) remain, ${missing.length} place(s) missing their new holder`);
     process.exit(ok ? 0 : 1);
   }
@@ -162,6 +166,7 @@ async function main() {
   const file = opt('--out') ?? 'handover.safe.json';
   writeFileSync(file, JSON.stringify(safeBatch(txs), null, 2) + '\n');
   console.log(`wrote ${txs.length} transactions to ${file}`);
+  console.log(KEY_REMOVAL_NOTE);
 }
 
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop()!)) main().catch((e) => {

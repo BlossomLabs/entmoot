@@ -5,8 +5,12 @@
 //   import --live --yes [--chunk N]   REFUSES unless MIRROR_KEY, MIRROR_ADMIN, PACKAGE_CONTROLLER_DNP,
 //                                PACKAGE_CONTROLLER_PUBLIC are set (MIRROR_ADMIN a valid address != the key's),
 //                                and, before writing, unless MIRROR_ADMIN is a namespace admin and the key can
-//                                create packages on both controllers and publishes every package it appends to
-//   sync --yes [--chunk N]       one mirror pass (same guard as import --live)
+//                                create packages on both controllers and publishes every package it appends to.
+//                                One-time bulk import: the key may be a temporary namespace admin; remove it
+//                                right after with setNamespaceAdmin(key, false) (the Safe stays admin)
+//   sync --yes [--chunk N]       one mirror pass, as the hosted bot: same guard, but refuses to run if the key
+//                                is a namespace admin (publisher only, ruling R18); new packages wait for the
+//                                namespace admin unless adding is open
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createPublicClient, http } from 'viem';
@@ -17,7 +21,7 @@ import { readArbState } from './arb.ts';
 import { verify } from './execute.ts';
 import { importOnFork } from './fork.ts';
 import { planSync } from './plan.ts';
-import { DEFAULT_CHUNK, assertLiveAllowed, controllersFromEnv, type Env, gasSummary, mainnetClient, need, secretsOf, summarize, sync } from './sync.ts';
+import { DEFAULT_CHUNK, KEY_REMOVAL_NOTE, assertLiveAllowed, controllersFromEnv, type Env, gasSummary, mainnetClient, need, secretsOf, summarize, sync } from './sync.ts';
 
 const env: Env = (k) => process.env[k];
 const args = process.argv.slice(2);
@@ -62,7 +66,9 @@ async function cmdFork() {
 
 async function cmdLive() {
   assertLiveAllowed(env, flag('--yes'));
-  const r = await sync(env, log, { chunk: chunkArg });
+  // the one-time bulk import may use a temporary namespace-admin key (ruling R18)
+  const r = await sync(env, log, { chunk: chunkArg, bulkImport: true });
+  log(KEY_REMOVAL_NOTE);
   const arb = createPublicClient({ chain: arbitrum, transport: http(need(env, 'RPC_URL_ARB')) });
   const mismatches = await verify(r.packages, arb, controllersFromEnv(env), r.skips);
   writeReport({ mode: 'import-live', chunk: r.chunk, ...summarize(r.packages, r.actions, r.skips), mismatches: { count: mismatches.length, items: mismatches.slice(0, 100) }, gas: gasSummary(r.stats) });
