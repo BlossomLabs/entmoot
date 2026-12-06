@@ -7,7 +7,7 @@ import { redact } from '../../gateway/app.ts';
 import type { Env } from '../../gateway/rollup.ts';
 import { DEFAULT_GATEWAY, TooLargeError, fetchVerifiedFile, isPng } from '../ipfs.ts';
 import type { KvLike } from '../kv.ts';
-import { CONTROLLER_ENV, MAX_AVATAR_BYTES, type Ns, type StoredCard, type VersionEntry, cardKey, namesKey, versionsKey } from './index-job.ts';
+import { CONTROLLER_ENV, MAX_AVATAR_BYTES, type Ns, type StoredCard, type VersionEntry, avatarKey, cardKey, cardsPrefix, versionsPrefix } from './index-job.ts';
 
 export type PackageRoutesOptions = { kv?: KvLike; fetch?: typeof fetch; log?: boolean; ipfsTimeoutMs?: number };
 
@@ -32,10 +32,8 @@ export function packageRoutes(env: Env, opts: PackageRoutesOptions = {}): Hono {
     if (!opts.kv) return c.json({ message: 'index unavailable' }, 503);
     const ctl = controller(ns);
     if (!ctl) return c.json([]);
-    const kv = opts.kv;
-    const names = (await kv.get<string[]>(namesKey(ns, ctl))).value ?? [];
-    const stored = await Promise.all(names.map((n) => kv.get<StoredCard>(cardKey(ns, ctl, n))));
-    const cards = stored.flatMap((s) => (s.value ? [s.value.card] : []));
+    const cards = [];
+    for await (const e of opts.kv.list<StoredCard>({ prefix: cardsPrefix(ns, ctl) })) cards.push(e.value.card);
     cards.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     return c.json(cards);
   });
@@ -48,7 +46,9 @@ export function packageRoutes(env: Env, opts: PackageRoutesOptions = {}): Hono {
     const ctl = controller(ns);
     const stored = ctl ? (await opts.kv.get<StoredCard>(cardKey(ns, ctl, name))).value : null;
     if (!ctl || !stored) return c.json({ message: 'not found' }, 404);
-    const versionsList = (await opts.kv.get<VersionEntry[]>(versionsKey(ns, ctl, name))).value ?? [];
+    const versionsList: VersionEntry[] = [];
+    for await (const e of opts.kv.list<VersionEntry>({ prefix: versionsPrefix(ns, ctl, name) })) versionsList.push(e.value);
+    versionsList.sort((a, b) => a.index - b.index);
     return c.json({ ...stored.card, versionsList });
   });
 
@@ -62,6 +62,8 @@ export function packageRoutes(env: Env, opts: PackageRoutesOptions = {}): Hono {
       return c.json({ message: 'invalid CID' }, 400, AVATAR_HEADERS);
     }
     if (cid.multihash.code !== SHA2_256 || (cid.code !== DAG_PB && cid.code !== RAW)) return c.json({ message: 'unsupported CID' }, 400, AVATAR_HEADERS);
+    // only avatars the index has seen: this is not a general IPFS proxy
+    if (!opts.kv || !(await opts.kv.get(avatarKey(cid))).value) return c.json({ message: 'not found' }, 404, AVATAR_HEADERS);
     let file: Awaited<ReturnType<typeof fetchVerifiedFile>>;
     try {
       file = await fetchVerifiedFile(cid, '', MAX_AVATAR_BYTES, {
@@ -74,7 +76,7 @@ export function packageRoutes(env: Env, opts: PackageRoutesOptions = {}): Hono {
       if (opts.log) console.error('avatar', redact(String((e as Error)?.message ?? e), []));
       return c.json({ message: 'could not fetch a verified image' }, 502, AVATAR_HEADERS);
     }
-    if (!file) return c.json({ message: 'not found' }, 404, AVATAR_HEADERS);
+    if (file.kind === 'absent') return c.json({ message: 'not found' }, 404, AVATAR_HEADERS);
     if (!isPng(file.bytes)) return c.json({ message: 'not a PNG image' }, 415, AVATAR_HEADERS);
     return new Response(file.bytes, {
       headers: { 'content-type': 'image/png', 'cache-control': 'public, max-age=31536000, immutable', ...AVATAR_HEADERS },

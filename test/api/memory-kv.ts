@@ -1,9 +1,9 @@
-// In-memory stand-in for Deno KV: the subset api/kv.ts uses (get, set with expireIn, delete, and atomic
-// check + set/delete with real versionstamps).
+// In-memory stand-in for Deno KV: the subset api/kv.ts uses (get, set with expireIn, delete, list by prefix
+// in key order, and atomic check + set/delete with real versionstamps).
 import type { KvKey, KvLike } from '../../api/kv.ts';
 
 export function memoryKv(): KvLike {
-  const store = new Map<string, { value: unknown; expires: number; vs: string }>();
+  const store = new Map<string, { key: KvKey; value: unknown; expires: number; vs: string }>();
   let counter = 0;
   const k = (key: KvKey) => JSON.stringify(key);
   const live = (key: KvKey) => {
@@ -13,7 +13,7 @@ export function memoryKv(): KvLike {
   };
   const put = (key: KvKey, value: unknown, o?: { expireIn?: number }) => {
     const vs = String(++counter).padStart(8, '0');
-    store.set(k(key), { value, expires: o?.expireIn ? Date.now() + o.expireIn : Infinity, vs });
+    store.set(k(key), { key, value, expires: o?.expireIn ? Date.now() + o.expireIn : Infinity, vs });
     return vs;
   };
   return {
@@ -26,6 +26,14 @@ export function memoryKv(): KvLike {
     },
     async delete(key) {
       store.delete(k(key));
+    },
+    async *list(selector) {
+      const p = selector.prefix;
+      const hits = [...store.values()]
+        .filter((e) => e.key.length > p.length && p.every((x, i) => e.key[i] === x))
+        .filter((e) => live(e.key))
+        .sort((a, b) => compareKeys(a.key, b.key));
+      for (const e of hits) yield { key: e.key, value: e.value as any, versionstamp: e.vs };
     },
     atomic() {
       const checks: { key: KvKey; versionstamp: string | null }[] = [];
@@ -53,4 +61,16 @@ export function memoryKv(): KvLike {
       return op;
     },
   };
+}
+
+// Deno KV orders strings before numbers, strings by code unit, numbers numerically.
+function compareKeys(a: KvKey, b: KvKey): number {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    const x = a[i];
+    const y = b[i];
+    if (typeof x !== typeof y) return typeof x === 'string' ? -1 : 1;
+    if (x < y) return -1;
+    if (x > y) return 1;
+  }
+  return a.length - b.length;
 }

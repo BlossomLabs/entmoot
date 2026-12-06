@@ -46,6 +46,37 @@ describe('withLease', () => {
     await expect(withLease(kv, ['lease', 'z'], 1000, async () => { throw new Error('boom'); })).rejects.toThrow('boom');
     expect((await withLease(kv, ['lease', 'z'], 1000, async () => 2)).ran).toBe(true);
   });
+
+  it('renew extends a held lease, fails once the lease is lost, and the lease is still released', async () => {
+    const kv = memoryKv();
+    const res = await withLease(kv, ['lease', 'n'], 30, async (lease) => {
+      await new Promise((r) => setTimeout(r, 20));
+      const first = await lease.renew();
+      await new Promise((r) => setTimeout(r, 20)); // past the first ttl, inside the renewed one
+      const second = await lease.renew();
+      await kv.set(['lease', 'n'], 'other');
+      const third = await lease.renew();
+      await kv.delete(['lease', 'n']);
+      return [first, second, third];
+    });
+    expect(res).toEqual({ ran: true, value: [true, true, false] });
+    const again = await withLease(kv, ['lease', 'n'], 1000, async (lease) => lease.renew());
+    expect(again).toEqual({ ran: true, value: true });
+    expect((await kv.get(['lease', 'n'])).value).toBeNull();
+  });
+});
+
+describe('memoryKv list', () => {
+  it('lists by prefix in key order (numbers numerically)', async () => {
+    const kv = memoryKv();
+    await kv.set(['v', 'a', 10], 'ten');
+    await kv.set(['v', 'a', 2], 'two');
+    await kv.set(['v', 'ab', 1], 'other');
+    await kv.set(['w', 'a', 1], 'other');
+    const out: unknown[] = [];
+    for await (const e of kv.list({ prefix: ['v', 'a'] })) out.push([e.key, e.value]);
+    expect(out).toEqual([[['v', 'a', 2], 'two'], [['v', 'a', 10], 'ten']]);
+  });
 });
 
 describe('kvCache', () => {
