@@ -5,3 +5,4 @@ contracts/cache
 .superpowers/
 contracts/broadcast
 mirror/out/
+agents/hunter/out/
