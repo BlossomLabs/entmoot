@@ -91,6 +91,7 @@ const hook = (
     fetch: o.fetch ?? reviewer().fetch,
     store: o.store ?? memoryStore(),
     used: o.used ?? (async () => false),
+    block: async () => 1n,
     spent: async () => {
       if (o.spent instanceof Error) throw o.spent;
       return o.spent ?? 0n;
@@ -259,7 +260,7 @@ describe('failures are logged, never thrown', () => {
     const logs: string[] = [];
     const res = await hook(on('5'), { fetch: r.fetch, logs });
     expect(r.calls).toEqual([NAMES[0], `${NAMES[0]}+pay`]);
-    expect(res.outcomes.map((o) => o.result)).toEqual(['refused-after-signing']);
+    expect(res.outcomes.map((o) => o.result)).toEqual(['refused-after-signing', 'deferred', 'deferred', 'deferred']);
     expect(res.paid).toBe(USDC(1));
     expect(logs.join('\n')).toMatch(/refused a signed payment .*no more requests this pass/);
   });
@@ -275,7 +276,7 @@ describe('failures are logged, never thrown', () => {
       return silent.fetch(u, init);
     }) as typeof fetch;
     const res2 = await hook(on('5'), { fetch: f });
-    expect(res2.outcomes.map((o) => o.result)).toEqual(['maybe-paid']);
+    expect(res2.outcomes.map((o) => o.result)).toEqual(['maybe-paid', 'deferred', 'deferred', 'deferred']);
     expect(res2.paid).toBe(USDC(1));
   });
 
@@ -384,6 +385,91 @@ describe('R19 on the signed authorization (I1)', () => {
   });
 });
 
+/** A memory store pre-loaded with deferred releases. */
+async function queuedStore(queue: string[]) {
+  const store = memoryStore();
+  await store.commit({ signed: [], queue }, (await store.load()).version);
+  return store;
+}
+
+describe('round 3: money paths', () => {
+  test('P1: a paid request is not cut short by the pass deadline (normal per-request timeout)', async () => {
+    const r = reviewer();
+    const slowPaid = (async (u: any, init?: RequestInit) => {
+      if (new Headers(init?.headers).get('payment-signature')) {
+        await new Promise((res, rej) => {
+          const t = setTimeout(res, 300);
+          init?.signal?.addEventListener('abort', () => (clearTimeout(t), rej(new Error('aborted'))));
+        });
+      }
+      return r.fetch(u, init);
+    }) as typeof fetch;
+    const store = memoryStore();
+    const res = await hook(on('10'), { fetch: slowPaid, store, deadlineMs: 150 });
+    expect(res.outcomes[0]).toEqual({ name: NAMES[0], result: 'paid' });
+    expect(res.outcomes.slice(1).map((o) => o.result)).toEqual(['deferred', 'deferred', 'deferred']);
+    expect((await store.load()).state.queue).toEqual(NAMES.slice(1));
+  });
+
+  test('P1: every early exit after signing queues the releases not yet requested', async () => {
+    // 402 after signing
+    let store = memoryStore();
+    let res = await hook(on('5'), { fetch: reviewer({ paid: () => Response.json({}, { status: 402 }) }).fetch, store });
+    expect(res.outcomes.map((o) => o.result)).toEqual(['refused-after-signing', 'deferred', 'deferred', 'deferred']);
+    expect((await store.load()).state.queue).toEqual(NAMES.slice(1));
+    // no answer to a signed payment (maybe paid)
+    const silent = reviewer({ paid: () => { throw new Error('socket hang up'); } });
+    store = memoryStore();
+    res = await hook(on('5'), { fetch: silent.fetch, store });
+    expect(res.outcomes[0].result).toBe('maybe-paid');
+    expect((await store.load()).state.queue).toEqual(NAMES.slice(1));
+    // the reservation cannot be written (the queue still can)
+    const inner = memoryStore();
+    const noReserve: ReviewStore = {
+      load: () => inner.load(),
+      commit: async (state, v) => {
+        if (state.signed.length) throw new Error('kv write failed');
+        return inner.commit(state, v);
+      },
+    };
+    res = await hook(on('5'), { fetch: reviewer().fetch, store: noReserve });
+    expect(res.outcomes.map((o) => o.result)).toEqual(['failed', 'deferred', 'deferred', 'deferred']);
+    expect((await inner.load()).state.queue).toEqual(NAMES.slice(1));
+  });
+
+  test('P2: queued releases that end over budget go back to the queue; newly published ones over budget do not', async () => {
+    const q = ['v9-0-0.old.dnp.dappnode.blossomlabs.eth', 'v8-0-0.old.dnp.dappnode.blossomlabs.eth'];
+    const store = await queuedStore(q);
+    const res = await hook(on('1'), { fetch: reviewer().fetch, store, actions: actions.slice(0, 1) });
+    expect(res.outcomes.map((o) => o.result)).toEqual(['paid', 'over-budget', 'over-budget', 'over-budget']);
+    expect((await store.load()).state.queue).toEqual(q);
+    // the budget alone (nothing left before asking) also keeps them queued
+    const store2 = await queuedStore(q);
+    await hook(on('1'), { fetch: reviewer().fetch, store: store2, actions: [], spent: USDC(1) });
+    expect((await store2.load()).state.queue).toEqual(q);
+  });
+
+  test('P3: inside one reservation, authorizationState and the Transfer logs are read at the same block', async () => {
+    // a chain where the outstanding authorization settles at block 101, and every unpinned read sees a newer head
+    let head = 100n;
+    const at = (b?: bigint) => b ?? head++;
+    const nonce: Hex = `0x${'22'.repeat(32)}`;
+    const store = memoryStore();
+    await store.commit({ signed: [{ payer: bot.address, nonce, amount: USDC(1), validBefore: 2n ** 40n }], queue: [] }, (await store.load()).version);
+    const blocks: bigint[] = [];
+    const ledger = new SignedLedger(store, {
+      block: async () => head++,
+      used: async (_p, _n, b) => (blocks.push(at(b)), at(b) >= 101n),
+      spent: async (b) => (blocks.push(at(b)), at(b) >= 101n ? USDC(1) : 0n),
+    });
+    // exactly 1 USDC is committed (settled or not, never both, never neither)
+    expect(await ledger.remaining(USDC(2))).toBe(USDC(1));
+    expect(await ledger.reserve({ payer: bot.address, nonce: `0x${'33'.repeat(32)}`, amount: USDC(1), validBefore: 2n ** 40n }, USDC(2))).toBe(true);
+    expect(new Set(blocks.slice(0, 2)).size).toBe(1);
+    expect(new Set(blocks.slice(2, 4)).size).toBe(1);
+  });
+});
+
 describe('deadline (M1)', () => {
   test('the hook stops after its deadline; the rest is queued and requested by the next pass', async () => {
     const store = memoryStore();
@@ -451,6 +537,11 @@ test('spentToday: USDC the bot sent in the last 24 hours, nothing older, nothing
   expect(await spentToday(client, bot.address)).toBe(USDC(1.5));
   expect(await spentToday(client, bot.address, { chunk: 2n })).toBe(USDC(1.5));
   expect(await spentToday(client, other)).toBe(USDC(3 + 4));
+  // P3: pinned to an earlier block, later transfers are not seen
+  const pinned = await client.getBlockNumber();
+  await send(bot.address, 'transfer', [PAY_TO, USDC(2)]);
+  expect(await spentToday(client, bot.address, { block: pinned })).toBe(USDC(1.5));
+  expect(await spentToday(client, bot.address)).toBe(USDC(3.5));
 });
 
 describe('a whole sync pass', () => {

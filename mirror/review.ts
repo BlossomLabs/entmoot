@@ -13,7 +13,7 @@ import { decodePaymentRequiredHeader, encodePaymentSignatureHeader } from '@x402
 import type { PaymentRequired, PaymentRequirements } from '@x402/core/types';
 import { registerExactEvmScheme } from '@x402/evm/exact/client';
 import { type Address, type Client, type Hex, type LocalAccount, formatUnits, getAddress, isAddress, parseAbi, parseAbiItem, parseUnits } from 'viem';
-import { getBlock, getLogs, readContract } from 'viem/actions';
+import { getBlock, getBlockNumber, getLogs, readContract } from 'viem/actions';
 import { redact } from '../gateway/app.ts';
 import { versionLabel } from './arb.ts';
 import type { Action } from './types.ts';
@@ -125,16 +125,29 @@ export function kvStore(kv: Kv): ReviewStore {
 export class SignedLedger {
   constructor(
     private store: ReviewStore,
-    private deps: { used: (payer: Address, nonce: Hex) => Promise<boolean>; spent: () => Promise<bigint>; now?: () => bigint },
+    private deps: {
+      used: (payer: Address, nonce: Hex, block?: bigint) => Promise<boolean>;
+      spent: (block?: bigint) => Promise<bigint>;
+      /** The block both reads are pinned to, per check (P3); unpinned when absent. */
+      block?: () => Promise<bigint>;
+      now?: () => bigint;
+    },
   ) {}
   private now() {
     return this.deps.now?.() ?? BigInt(Math.floor(Date.now() / 1000));
   }
-  private async live(list: Signed[]) {
+  private async live(list: Signed[], block: bigint | undefined) {
     const now = this.now();
     const out: Signed[] = [];
-    for (const s of list) if (s.validBefore > now && !(await this.deps.used(s.payer, s.nonce))) out.push(s);
+    for (const s of list) if (s.validBefore > now && !(await this.deps.used(s.payer, s.nonce, block))) out.push(s);
     return out;
+  }
+  /** Unsettled authorizations and today's on-chain spending, both read at one block, so a settlement is counted exactly once. */
+  private async committed(list: Signed[]) {
+    const block = await this.deps.block?.();
+    const live = await this.live(list, block);
+    const spent = await this.deps.spent(block);
+    return { live, total: spent + live.reduce((n, x) => n + x.amount, 0n) };
   }
   private async update<T>(f: (s: LedgerState) => Promise<{ state: LedgerState; result: T }>): Promise<T> {
     for (let attempt = 0; attempt < 20; attempt++) {
@@ -144,18 +157,15 @@ export class SignedLedger {
     }
     throw new Error('ledger busy (too many concurrent updates)');
   }
-  /** Budget left now (unsettled authorizations first, then today's on-chain spending, so a settlement is never missed). */
+  /** Budget left now. */
   async remaining(budget: bigint): Promise<bigint> {
-    const live = await this.live((await this.store.load()).state.signed);
-    const spent = await this.deps.spent();
-    return budget - spent - live.reduce((n, s) => n + s.amount, 0n);
+    return budget - (await this.committed((await this.store.load()).state.signed)).total;
   }
   /** Atomically records `s` if it fits the budget (pruning settled and expired entries); false if it does not fit. */
   async reserve(s: Signed, budget: bigint): Promise<boolean> {
     return this.update(async (st) => {
-      const live = await this.live(st.signed);
-      const spent = await this.deps.spent();
-      const fits = spent + live.reduce((n, x) => n + x.amount, 0n) + s.amount <= budget;
+      const { live, total } = await this.committed(st.signed);
+      const fits = total + s.amount <= budget;
       return { state: { ...st, signed: fits ? [...live, s] : live }, result: fits };
     });
   }
@@ -194,8 +204,8 @@ async function firstBlockAt(client: Client, t: bigint, latest: { number: bigint;
 }
 
 /** USDC `payer` sent (to anyone) in the last 24 hours of chain time: the bot's review spending today. */
-export async function spentToday(client: Client, payer: Address, o: { usdc?: Address; chunk?: bigint } = {}): Promise<bigint> {
-  const latest = await getBlock(client);
+export async function spentToday(client: Client, payer: Address, o: { usdc?: Address; chunk?: bigint; block?: bigint } = {}): Promise<bigint> {
+  const latest = await getBlock(client, o.block === undefined ? {} : { blockNumber: o.block });
   const from = await firstBlockAt(client, latest.timestamp - DAY, latest);
   const step = o.chunk ?? DEFAULT_CHUNK;
   let sum = 0n;
@@ -247,6 +257,8 @@ async function requestReviews(o: {
   log: (m: string) => void;
   safe: (m: string) => string;
   deadline: number;
+  /** Names that came from the deferred queue: if they end over budget they go back to it (P2). */
+  queued: Set<string>;
   tamperSigned?: (authorization: any) => void;
 }): Promise<ReviewSummary> {
   const { names, cfg, account, log, safe } = o;
@@ -262,12 +274,21 @@ async function requestReviews(o: {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...(payment ? { 'payment-signature': payment } : {}) },
       body: JSON.stringify({ name }),
-      signal: AbortSignal.timeout(Math.max(1, Math.min(TIMEOUT_MS, o.deadline - Date.now()))),
+      // a request carrying a signed payment gets the full timeout: cutting it short only hides whether it settled (P1)
+      signal: AbortSignal.timeout(payment ? TIMEOUT_MS : Math.max(1, Math.min(TIMEOUT_MS, o.deadline - Date.now()))),
     });
   };
-  const overBudget = (i: number) => {
+  const overBudget = async (i: number) => {
     for (const name of names.slice(i)) outcomes.push({ name, result: 'over-budget' });
     log(`review: daily review budget reached (${formatUnits(cfg.budgetPerDay, 6)} USDC); ${names.length - i} release(s) not requested`);
+    const back = names.slice(i).filter((n) => o.queued.has(n));
+    if (back.length) {
+      try {
+        await o.ledger.defer(back);
+      } catch (e: any) {
+        log(`review: ${back.length} queued release(s) dropped (could not re-queue: ${safe(String(e?.message ?? e))})`);
+      }
+    }
     return done();
   };
   const defer = async (i: number, why: string) => {
@@ -347,7 +368,7 @@ async function requestReviews(o: {
       fits = await o.ledger.reserve(signed, cfg.budgetPerDay);
     } catch (e: any) {
       fail(name, `could not reserve the signed payment (${safe(String(e?.message ?? e))}); not sent, no more requests this pass`);
-      return done();
+      return defer(i + 1, 'stopped');
     }
     if (!fits) return overBudget(i);
     remaining -= signed.amount;
@@ -365,11 +386,11 @@ async function requestReviews(o: {
       // the payee refused a signed authorization it could still settle: counted, and no more requests this pass
       outcomes.push({ name, result: 'refused-after-signing' });
       log(`review: ${name}: the reviewer refused a signed payment (counted against the budget); no more requests this pass`);
-      return done();
+      return defer(i + 1, 'stopped');
     } else {
       outcomes.push({ name, result: 'maybe-paid' });
       log(`review: ${name}: payment outcome unknown (${status === undefined ? 'no answer' : `HTTP ${status}`}); counted against the budget`);
-      if (status === undefined) return done();
+      if (status === undefined) return defer(i + 1, 'stopped');
     }
   }
   return done();
@@ -393,8 +414,9 @@ export async function reviewPublished(
     log: (m: string) => void;
     store: ReviewStore;
     fetch?: typeof globalThis.fetch;
-    spent?: () => Promise<bigint>;
-    used?: (payer: Address, nonce: Hex) => Promise<boolean>;
+    spent?: (block?: bigint) => Promise<bigint>;
+    used?: (payer: Address, nonce: Hex, block?: bigint) => Promise<boolean>;
+    block?: () => Promise<bigint>;
     secrets?: string[];
     deadlineMs?: number;
     /** Tests only: alters the signed authorization before the post-signing check. */
@@ -415,20 +437,25 @@ export async function reviewPublished(
     }
     if (!cfg) return none;
     const used =
-      o.used ?? ((payer: Address, nonce: Hex) => readContract(o.arb, { address: USDC_ARB, abi: AUTH_STATE, functionName: 'authorizationState', args: [payer, nonce] }));
-    const ledger = new SignedLedger(o.store, { used, spent: o.spent ?? (() => spentToday(o.arb, o.account.address)) });
+      o.used ??
+      ((payer: Address, nonce: Hex, block?: bigint) =>
+        readContract(o.arb, { address: USDC_ARB, abi: AUTH_STATE, functionName: 'authorizationState', args: [payer, nonce], ...(block === undefined ? {} : { blockNumber: block }) }));
+    const spent = o.spent ?? ((block?: bigint) => spentToday(o.arb, o.account.address, { block }));
+    const ledger = new SignedLedger(o.store, { used, spent, block: o.block ?? (() => getBlockNumber(o.arb)) });
     let remaining: bigint;
     let names: string[];
+    let taken: string[] = [];
     try {
       const queued = (await o.store.load()).state.queue;
       if (publishedNames(o.actions).length === 0 && queued.length === 0) return none;
       remaining = await ledger.remaining(cfg.budgetPerDay);
-      names = [...new Set([...publishedNames(o.actions), ...(queued.length ? await ledger.takeQueue() : [])])];
+      taken = queued.length ? await ledger.takeQueue() : [];
+      names = [...new Set([...publishedNames(o.actions), ...taken])];
     } catch (e: any) {
       o.log(`review: budget unknown (${safe(String(e?.message ?? e))}); no review requested this pass`);
       return none;
     }
-    return await requestReviews({ names, cfg, remaining, account: o.account, ledger, fetch: o.fetch ?? globalThis.fetch, log: o.log, safe, deadline, tamperSigned: o.tamperSigned });
+    return await requestReviews({ names, cfg, remaining, account: o.account, ledger, fetch: o.fetch ?? globalThis.fetch, log: o.log, safe, deadline, queued: new Set(taken.filter((n) => !publishedNames(o.actions).includes(n))), tamperSigned: o.tamperSigned });
   } catch (e: any) {
     o.log(`review: hook failed (${safe(String(e?.message ?? e))})`);
     return none;
