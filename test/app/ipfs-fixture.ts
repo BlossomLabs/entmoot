@@ -6,6 +6,7 @@ import { CarWriter } from '@ipld/car';
 import * as dagPB from '@ipld/dag-pb';
 import { importer } from 'ipfs-unixfs-importer';
 import { CID } from 'multiformats/cid';
+import { sha256 } from 'multiformats/hashes/sha2';
 import { bytesToHex, type Hex } from 'viem';
 
 export type Block = { cid: CID; bytes: Uint8Array };
@@ -27,6 +28,10 @@ export class Ipfs {
   /** Called on every chunk pull (before it is handed out). */
   onPull?: (n: number) => void;
   readonly requests: string[] = [];
+  /** Rewrites the DFS block list of a CAR before it is served (reorder, drop, ...). */
+  carBlocks?: (blocks: Block[]) => Block[];
+  /** Cuts this many bytes off the end of every CAR. */
+  truncateCar = 0;
 
   static key = (cid: CID) => bytesToHex(cid.multihash.bytes);
 
@@ -42,6 +47,13 @@ export class Ipfs {
     },
     has: async (cid: CID) => this.blocks.has(Ipfs.key(cid)),
   };
+
+  /** Stores a hand-made block (sha2-256, CIDv1) and returns its CID. */
+  async put(bytes: Uint8Array, code: number = dagPB.code): Promise<CID> {
+    const cid = CID.createV1(code, await sha256.digest(bytes));
+    this.blocks.set(Ipfs.key(cid), { cid, bytes });
+    return cid;
+  }
 
   /** Imports `files` as a CIDv1 directory (raw leaves unless told otherwise). */
   async release(files: Record<string, Uint8Array | string>, o: { chunk?: number; rawLeaves?: boolean } = {}): Promise<Release> {
@@ -122,15 +134,17 @@ export class Ipfs {
       const collect = (async () => {
         for await (const c of out) chunks.push(c);
       })();
-      for (const b of this.dfs(cid)) await writer.put(b as any);
+      const dfs = this.dfs(cid);
+      for (const b of this.carBlocks ? this.carBlocks(dfs) : dfs) await writer.put(b as any);
       await writer.close();
       await collect;
-      const car = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+      const full = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
       let at = 0;
       for (const c of chunks) {
-        car.set(c, at);
+        full.set(c, at);
         at += c.length;
       }
+      const car = full.subarray(0, full.length - this.truncateCar);
       const dups = this.dropDuplicates ? 'n' : 'y';
       return new Response(this.body(car), { headers: { 'content-type': `application/vnd.ipld.car;version=1;order=dfs;dups=${dups}` } });
     }

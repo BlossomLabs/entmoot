@@ -153,6 +153,16 @@ describe('verified release reads through the Colibri-shaped transport (stub Coli
     for (const c of stub.state.calls) expect(stub.state.heads.has(c.block as string)).toBe(true);
   });
 
+  test('one resolution pins all its calls, CCIP-Read callbacks included, to one verified head', async () => {
+    stub.state.calls.length = 0;
+    await env.mine(3n); // a fresh head, distinct from earlier ones
+    await resolveRelease('dnp', 'prysm', '3.0.29', opts());
+    const blocks = new Set(stub.state.calls.map((c) => c.block));
+    // five first legs plus their callbacks
+    expect(stub.state.calls.length).toBeGreaterThanOrEqual(10);
+    expect(blocks.size).toBe(1);
+  });
+
   test('a tag that points elsewhere resolves to its own release', async () => {
     const r = await resolveRelease('dnp', 'prysm', 'quickbeam', opts());
     expect(r.contenthash).toBe(older.contenthash);

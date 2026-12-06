@@ -82,17 +82,23 @@ export function checkPackageName(name: string): void {
   if (name.length === 0 || name.length > 63 || !isSlug(name) || hyphensAt2And3(name)) throw new InvalidNameError(`invalid package name "${name}"`);
 }
 
+export type ReleaseKind = 'version' | 'tag';
+const PLAIN_VERSION = /^\d+\.\d+\.\d+$/;
+
 /**
- * The ENS name of a release: `v<version with . → ->.<pkg>.<ns>.dappnode.blossomlabs.eth` for a version (it starts
- * with a digit), `<tag>.<pkg>.…` for a tag, and the bare package name (which carries `latest`) without either.
- * Throws InvalidNameError for anything the PackageController would reject.
+ * The ENS name of a release: `v<version with . → ->.<pkg>.<ns>.dappnode.blossomlabs.eth` for a version,
+ * `<tag>.<pkg>.…` for a tag, and the bare package name (which carries `latest`) without `versionOrTag`.
+ * `kind` says which `versionOrTag` is. Without it, only a plain `x.y.z` is read as a version and everything
+ * else as a tag, so tags starting with a digit (`2024`) stay reachable. Pass `kind: "version"` for versions like
+ * `1.0.0-rc.1`. Throws InvalidNameError for anything the PackageController would reject.
  */
-export function versionName(ns: Namespace, name: string, versionOrTag?: string): string {
+export function versionName(ns: Namespace, name: string, versionOrTag?: string, kind?: ReleaseKind): string {
   if (!NAMESPACES.includes(ns)) throw new InvalidNameError(`unknown namespace "${ns}"`);
+  if (kind !== undefined && kind !== 'version' && kind !== 'tag') throw new InvalidNameError(`unknown kind "${kind}"`);
   checkPackageName(name);
   const pkg = `${name}.${ns}.${ROOT_NAME}`;
   if (versionOrTag === undefined) return pkg;
-  if (versionOrTag.length > 0 && isDigit(versionOrTag[0])) return `${versionLabel(versionOrTag)}.${pkg}`;
+  if ((kind ?? (PLAIN_VERSION.test(versionOrTag) ? 'version' : 'tag')) === 'version') return `${versionLabel(versionOrTag)}.${pkg}`;
   checkTag(versionOrTag);
   return `${versionOrTag}.${pkg}`;
 }
@@ -138,7 +144,44 @@ export type ResolveOptions = {
   client?: PublicClient;
   /** Default: the deployment's Universal Resolver. */
   universalResolver?: Address;
+  /** As in `versionName`. */
+  kind?: ReleaseKind;
+  /** Stops waiting: the call rejects with `signal.reason`. Requests already sent are not cancelled, only ignored. */
+  signal?: AbortSignal;
+  /** Overall limit, default 30 s. On timeout the step in progress fails with detail "timeout". */
+  timeoutMs?: number;
 };
+
+export const RESOLVE_TIMEOUT_MS = 30_000;
+
+/** `p`, or "timeout" after `ms`, or a rejection with the signal's reason once aborted. */
+function race<T>(p: Promise<T>, ms: number, signal?: AbortSignal): Promise<T | 'timeout'> {
+  return new Promise((resolve, reject) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      done();
+      reject(signal!.reason);
+    };
+    const timer = setTimeout(() => {
+      done();
+      resolve('timeout');
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    p.then(
+      (v) => {
+        done();
+        resolve(v);
+      },
+      (e) => {
+        done();
+        reject(e);
+      },
+    );
+  });
+}
 
 /**
  * Resolves a release (`versionOrTag` as in `versionName`) through the Universal Resolver on the verified L1
@@ -146,7 +189,8 @@ export type ResolveOptions = {
  * release: proven absent) or a contenthash that is not an IPFS directory.
  */
 export async function resolveRelease(ns: Namespace, name: string, versionOrTag?: string, opts: ResolveOptions = {}): Promise<Release> {
-  const ensName = versionName(ns, name, versionOrTag);
+  opts.signal?.throwIfAborted();
+  const ensName = versionName(ns, name, versionOrTag, opts.kind);
   const client = opts.client ?? l1Client();
   const universalResolverAddress = opts.universalResolver ?? deployment().l1.universalResolver;
 
@@ -162,9 +206,10 @@ export async function resolveRelease(ns: Namespace, name: string, versionOrTag?:
   };
   const snapshot = () => steps.map((s) => ({ ...s }));
 
-  const readContenthash = async (): Promise<Hex> => {
+  const readContenthash = async (blockNumber: bigint): Promise<Hex> => {
     const [result, resolver] = (await client.readContract({
       address: universalResolverAddress,
+      blockNumber,
       abi: urAbi,
       functionName: 'resolveWithGateways',
       args: [dnsEncode(ensName), encodeFunctionData({ abi: profileAbi, functionName: 'contenthash', args: [namehash(ensName)] }), [LOCAL_BATCH_GATEWAY]],
@@ -173,11 +218,31 @@ export async function resolveRelease(ns: Namespace, name: string, versionOrTag?:
     return decodeFunctionResult({ abi: profileAbi, functionName: 'contenthash', data: result }) as Hex;
   };
   // strict: a resolver error throws instead of reading as "no record"
-  const readText = (key: string) =>
-    getEnsText(client, { name: ensName, key, universalResolverAddress, strict: true, gatewayUrls: [LOCAL_BATCH_GATEWAY] });
+  const readText = (key: string, blockNumber: bigint) =>
+    getEnsText(client, { name: ensName, key, universalResolverAddress, strict: true, gatewayUrls: [LOCAL_BATCH_GATEWAY], blockNumber });
 
-  // all settled: one unverified call fails the colibri step even if another call failed differently first
-  const [ch, ...values] = await Promise.allSettled([readContenthash(), ...RELEASE_TEXT_KEYS.map(readText)]);
+  // One verified head for all five calls (viem pins the CCIP-Read callbacks to it too), so the records are
+  // one consistent state. A head that cannot be read verified is a colibri failure.
+  const work = (async () => {
+    let head: bigint;
+    try {
+      head = await client.getBlockNumber({ cacheTime: 0 });
+    } catch (e) {
+      return { head: e };
+    }
+    // all settled: one unverified call fails the colibri step even if another call failed differently first
+    return { results: await Promise.allSettled([readContenthash(head), ...RELEASE_TEXT_KEYS.map((k) => readText(k, head))]) };
+  })();
+  const outcome = await race(work, opts.timeoutMs ?? RESOLVE_TIMEOUT_MS, opts.signal);
+  if (outcome === 'timeout') {
+    set('colibri', 'failed', 'timeout');
+    throw new ReleaseError(`timed out resolving ${ensName}`, snapshot());
+  }
+  if (!outcome.results) {
+    set('colibri', 'failed', message(outcome.head));
+    throw new ReleaseError(`could not read a verified head: ${message(outcome.head)}`, snapshot(), outcome.head);
+  }
+  const [ch, ...values] = outcome.results;
   const errors = [ch, ...values].flatMap((r) => (r.status === 'rejected' ? [r.reason as unknown] : []));
   if (errors.length > 0) {
     const e = errors.find(isUnverified) ?? errors[0];

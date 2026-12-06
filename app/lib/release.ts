@@ -50,6 +50,15 @@ const MAX_FILE_BYTES = 2 * 1024 ** 3;
 const MAX_BLOCK_BYTES = 4 * 1024 * 1024;
 const MAX_ENTRIES = 200;
 const MAX_DEPTH = 8;
+/** CAR header: one or two root CIDs; anything near this is not a gateway's answer for one file. */
+const MAX_CAR_HEADER_BYTES = 64 * 1024;
+/** CAR section: a block plus its CID and length prefix. */
+const MAX_CAR_SECTION_BYTES = MAX_BLOCK_BYTES + 256;
+/**
+ * Blocks one file walk may take: about one per KiB of the verified file size, plus slack for the tree's inner
+ * nodes. Bounds DAGs that repeat a subtree with little or no data in it.
+ */
+const maxBlocks = (fileSize: number) => Math.floor(fileSize / 1024) + 1024;
 const BLOCK_TIMEOUT_MS = 30_000;
 const PARALLEL = 6;
 
@@ -59,7 +68,9 @@ const DAG_PB = 0x70;
 const RAW = 0x55;
 
 const SAFE_NAME = /^[^/\\\0]{1,255}$/;
-const safeName = (n: string) => SAFE_NAME.test(n) && n !== '.' && n !== '..';
+/** Control characters, and bidi overrides and isolates (which can make "gpj.exe" read as "exe.jpg"). */
+const UNSAFE_CHARS = /[\p{Cc}\u202A-\u202E\u2066-\u2069]/u;
+const safeName = (n: string) => SAFE_NAME.test(n) && !UNSAFE_CHARS.test(n) && n !== '.' && n !== '..';
 
 type Block = { cid: CID; bytes: Uint8Array };
 
@@ -213,7 +224,11 @@ async function* verifiedFile(root: CID, maxBytes: number, o: IpfsOptions): Async
   }
   const reader = res.body.getReader();
   try {
-    const car = await CarBlockIterator.fromIterable(bodyChunks(reader));
+    // the size caps make the CAR reader refuse an oversized header or section before buffering it
+    const car = await CarBlockIterator.fromIterable(bodyChunks(reader), {
+      maxAllowedHeaderSize: MAX_CAR_HEADER_BYTES,
+      maxAllowedSectionSize: MAX_CAR_SECTION_BYTES,
+    });
     const blocks = car[Symbol.asyncIterator]();
     let held: Block | undefined;
     const seen = new Set<string>();
@@ -242,9 +257,12 @@ async function* verifiedFile(root: CID, maxBytes: number, o: IpfsOptions): Async
     const stack: { cid: CID; depth: number }[] = [{ cid: root, depth: 0 }];
     let total = -1;
     let sent = 0;
+    let walked = 0;
     while (stack.length > 0) {
       o.signal?.throwIfAborted();
       const { cid, depth } = stack.pop()!;
+      // the root sets the cap; before it is read, only the root itself is walked
+      if (++walked > 1 && walked > maxBlocks(total)) throw new IpfsError(`file DAG has more than ${maxBlocks(total)} blocks for its size`);
       const bytes = await take(cid);
       let data: Uint8Array | undefined;
       if (cid.code === RAW) {

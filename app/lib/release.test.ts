@@ -1,5 +1,8 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, it } from 'vitest';
+import * as dagPB from '@ipld/dag-pb';
+import { UnixFS } from 'ipfs-unixfs';
+import type { CID } from 'multiformats/cid';
 import { Ipfs, bytes } from '../../test/app/ipfs-fixture.ts';
 import { downloadFile, parseManifest, releaseFiles, releaseManifest } from './release.ts';
 
@@ -44,6 +47,28 @@ beforeEach(() => {
   ipfs = new Ipfs();
 });
 const o = () => ({ fetch: ipfs.fetch, gateway: 'https://gw.test' });
+const RAW = 0x55;
+
+/** A hand-made UnixFS file node; `blockSizes` defaults to the children's real sizes. */
+function fileNode(links: { cid: CID; size: number }[], blockSizes?: bigint[]): Uint8Array {
+  return dagPB.encode({
+    Data: new UnixFS({ type: 'file', blockSizes: blockSizes ?? links.map((l) => BigInt(l.size)) }).marshal(),
+    Links: links.map((l) => ({ Hash: l.cid, Tsize: l.size })),
+  });
+}
+/** A hand-made UnixFS directory node. */
+function dirNode(entries: { name: string; cid: CID; size: number }[]): Uint8Array {
+  return dagPB.encode(dagPB.prepare({ Data: new UnixFS({ type: 'directory' }).marshal(), Links: entries.map((e) => ({ Name: e.name, Hash: e.cid, Tsize: e.size })) }));
+}
+/** Downloads `cid` into a recording sink; resolves to the error (or undefined) and the sink state. */
+async function download(cid: CID) {
+  const { s, stream } = sink();
+  const err = await downloadFile(cid.toString(), 'f.bin', () => {}, new AbortController().signal, { ...o(), sink: stream }).then(
+    () => undefined,
+    (e) => e as Error,
+  );
+  return { err, s };
+}
 
 describe('releaseFiles', () => {
   it('lists the files of the verified directory with their UnixFS sizes and CIDs', async () => {
@@ -54,6 +79,17 @@ describe('releaseFiles', () => {
       { name: 'dappnode_package.json', size: enc({ name: 'prysm' }).length, cid: r.files['dappnode_package.json'].toString() },
       { name: 'image.tar.xz', size: 300_000, cid: r.files['image.tar.xz'].toString() },
     ]);
+  });
+
+  it.each([
+    ['a control character', 'bell\u0007.txt'],
+    ['a C1 control character', 'x\u0085.txt'],
+    ['a right-to-left override', 'image\u202Egnp.exe'],
+    ['a bidi isolate', 'a\u2066b.txt'],
+  ])('rejects a directory entry name with %s', async (_, name) => {
+    const leaf = await ipfs.put(new TextEncoder().encode('x'), RAW);
+    const dir = await ipfs.put(dirNode([{ name: 'ok.txt', cid: leaf, size: 1 }, { name, cid: leaf, size: 1 }]));
+    await expect(releaseFiles(dir.toString(), o())).rejects.toThrow(/unsafe name/);
   });
 
   it('works for a CIDv0 directory', async () => {
@@ -207,6 +243,16 @@ describe('downloadFile', () => {
     expect(s.peakWrites).toBe(1);
   });
 
+  it('refuses a save name with control or bidi characters', async () => {
+    const r = await ipfs.release({ 'f.bin': bytes(10, 7) });
+    for (const name of ['a\u202Eexe.txt', 'a\nb', 'a\u2069b']) {
+      const { s, stream } = sink();
+      await expect(downloadFile(r.files['f.bin'].toString(), name, () => {}, new AbortController().signal, { ...o(), sink: stream })).rejects.toThrow(/unsafe file name/);
+      expect(s.written).toBe(0);
+    }
+    expect(ipfs.requests).toEqual([]);
+  });
+
   it('an already aborted signal does nothing', async () => {
     const r = await ipfs.release({ 'f.bin': bytes(10, 7) });
     const ac = new AbortController();
@@ -215,5 +261,78 @@ describe('downloadFile', () => {
     await expect(downloadFile(r.files['f.bin'].toString(), 'f.bin', () => {}, ac.signal, { ...o(), sink: stream })).rejects.toMatchObject({ name: 'AbortError' });
     expect(s.written).toBe(0);
     expect(s.closed).toBe(false);
+  });
+});
+
+describe('CAR verifier fails closed', () => {
+  it('a block the walk did not expect yet (out of order, never seen) is refused', async () => {
+    const r = await ipfs.release({ 'f.bin': bytes(20_000, 8) }, { chunk: 4096 });
+    // swap the first two leaves: each is a valid block, but not the one the walk asks for
+    ipfs.carBlocks = (b) => [b[0], b[2], b[1], ...b.slice(3)];
+    const { err, s } = await download(r.files['f.bin']);
+    expect(err?.message).toMatch(/where .* was expected/);
+    expect(s.closed).toBe(false);
+    expect(s.aborted).toBeTruthy();
+  });
+
+  it('a truncated CAR is refused and the sink aborted', async () => {
+    const r = await ipfs.release({ 'f.bin': bytes(100_000, 9) }, { chunk: 4096 });
+    ipfs.truncateCar = 100;
+    const { err, s } = await download(r.files['f.bin']);
+    expect(err).toBeInstanceOf(Error);
+    expect(s.closed).toBe(false);
+    expect(s.aborted).toBeTruthy();
+  });
+
+  it('a CAR missing its last block is refused', async () => {
+    const r = await ipfs.release({ 'f.bin': bytes(100_000, 10) }, { chunk: 4096 });
+    ipfs.carBlocks = (b) => b.slice(0, -1);
+    const { err, s } = await download(r.files['f.bin']);
+    expect(err?.message).toMatch(/missing from the gateway response/);
+    expect(s.closed).toBe(false);
+  });
+
+  it('a root that declares more bytes than its leaves hold is refused', async () => {
+    const a = await ipfs.put(bytes(10, 1), RAW);
+    const b = await ipfs.put(bytes(10, 2), RAW);
+    const root = await ipfs.put(fileNode([{ cid: a, size: 10 }, { cid: b, size: 10 }], [10n, 20n]));
+    const { err, s } = await download(root);
+    expect(err?.message).toMatch(/does not match its UnixFS size/);
+    expect(s.closed).toBe(false);
+    expect(s.aborted).toBeTruthy();
+  });
+
+  it('a root that declares fewer bytes than its leaves hold is refused', async () => {
+    const a = await ipfs.put(bytes(10, 3), RAW);
+    const b = await ipfs.put(bytes(10, 4), RAW);
+    const root = await ipfs.put(fileNode([{ cid: a, size: 10 }, { cid: b, size: 10 }], [10n, 5n]));
+    const { err, s } = await download(root);
+    expect(err?.message).toMatch(/larger than its UnixFS size/);
+    expect(s.closed).toBe(false);
+  });
+
+  it('a file DAG nested deeper than 8 is refused', async () => {
+    let cid = await ipfs.put(bytes(10, 5), RAW);
+    for (let i = 0; i < 10; i++) cid = await ipfs.put(fileNode([{ cid, size: 10 }]));
+    const { err } = await download(cid);
+    expect(err?.message).toMatch(/deeper than 8/);
+  });
+
+  it('a repeated zero-data subtree cannot make the walk run away (block cap)', async () => {
+    const empty = await ipfs.put(new Uint8Array(0), RAW);
+    const x = await ipfs.put(fileNode(Array.from({ length: 40 }, () => ({ cid: empty, size: 0 }))));
+    const root = await ipfs.put(fileNode(Array.from({ length: 40 }, () => ({ cid: x, size: 0 }))));
+    // fileSize 0, so at most ~1024 blocks may be walked; this DAG has 1 + 40 + 1600
+    const { err, s } = await download(root);
+    expect(err?.message).toMatch(/more than \d+ blocks/);
+    expect(s.closed).toBe(false);
+  });
+
+  it('a CAR section over the block cap is refused before it is read', async () => {
+    const big = await ipfs.put(new Uint8Array(5 * 1024 * 1024), RAW);
+    const { err } = await download(big);
+    expect(err).toBeInstanceOf(Error);
+    // a 64 KiB body chunk at a time: reading the 5 MiB section would take 80 pulls
+    expect(ipfs.pulled).toBeLessThanOrEqual(4);
   });
 });
