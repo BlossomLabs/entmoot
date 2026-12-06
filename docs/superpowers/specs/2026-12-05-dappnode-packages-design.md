@@ -107,7 +107,7 @@ Adapted from 2022 `Repo`.
   - The version labelhash is `keccak256` of the version's label (`v` + version with `.` → `-`, §6), so the L1 resolver needs no index: a version label hashes straight to its contenthash slot.
 - **Write functions** (`CREATE_VERSION_ROLE`): `newVersion(version, contenthash)`, `newVersions(Version[])` for batches, `setTag(tag, version)`. Publishing does **not** move `latest` implicitly; the publisher (or bot) sets it, mirroring APM's `getLatest`.
 - **No function changes or deletes a version.** Tags can move.
-- **Package text records:** `setText(key, value)` by the repo's `DEFAULT_ADMIN_ROLE`, `text(key)` view, same storage shape as the registry's. They're the text records of the package name (`prysm.dnp.dappnode.blossomlabs.eth`) and can change; they're metadata, not releases. Uses: `description`, `url`, `avatar`, `com.github`, and ENSIP-26 agent records (`agent-context`, `agent-endpoint[mcp]`, …). Version and tag names have no text records.
+- **Package text records:** `setText(key, value)` by the repo's `DEFAULT_ADMIN_ROLE` or `CREATE_VERSION_ROLE` (changed 2026-12-06, §15: the publisher keeps them in step with releases), `text(key)` view, same storage shape as the registry's. They're the text records of the package name (`prysm.dnp.dappnode.blossomlabs.eth`) and can change; they're metadata, not releases. Uses: `description`, `url`, `avatar`, `com.github`, and ENSIP-26 agent records (`agent-context`, `agent-endpoint[mcp]`, …). Version names have their own text records (§15); a tag name answers with its version's.
 - **Contenthash:** raw ENSIP-7 bytes, one per version (2022's list of URIs is dropped). Accepted codecs in v1: IPFS (`0xe3…`) and Swarm (`0xe4…`); anything else is rejected.
 - **Views:** `getVersionsCount()`, `getVersion(index)` (via `_labels[index]`), `getByVersion(string)`, `getTag(tag)`, for clients that read Arbitrum directly.
 
@@ -130,7 +130,7 @@ A second admin-less L1 resolver, separate from `UnruggableDurinResolver` (which 
   - `<package>.<namespace>`: same as `latest.<package>.<namespace>`.
   - Parsing: find the right-most label that is a namespace in the table; 0 labels before it = the namespace name (text records only), 1 = `<package>`, 2 = `<version-or-tag>.<package>`. More labels before it, or no namespace label: no records.
   - Unknown package, version or tag: empty result (not a revert), like an unset record.
-- **Records:** `contenthash(node)` for version, tag and bare package names (bare = `latest`); `text(node, key)` for package names (repo texts) and namespace names (registry texts). Every other profile returns empty. `multicall` may mix both.
+- **Records:** `contenthash(node)` for version, tag and bare package names (bare = `latest`); `text(node, key)` for version and tag names (version texts, §15), package names (repo texts) and namespace names (registry texts). Every other profile returns empty. `multicall` may mix both.
 - **Flags** (validated/banned) are **not** applied by the resolver; they're metadata for clients reading the registry.
 - **Proof request:** one `GatewayRequest` reading registry `repoByLabel[packageLabelhash]` (slot 6, a direct label → repo map kept for proofs; zero = unknown package, the request exits early) → in the repo, for a `<label>.<package>` name both `_contenthashOf[labelhash]` (slot 2, `label` as a version) and `_contenthashOf[_tags[labelhash]]` (slot 3 then slot 2, `label` as a tag), the version taking precedence; for a bare `<package>` name `_contenthashOf[_tags[keccak256("latest")]]`. For `text`, registry `_texts[keccak256(key)]` (slot 7) or repo `_texts[keccak256(key)]` (slot 4). Storage layout is pinned to our implementation (slot tests in `PackageRegistry.t.sol` / `PackageRepo.t.sol`).
 - **Verifier and gateway:** the same ownerless Arbitrum verifier deployed for Unruggable Durin (deployed first, with the Durin deploy script and settings; if packages ever ship first, that script deploys it) and the same hosted gateway (`https://unruggable-durin.blossom.deno.net/arb`); no gateway changes. Freshness: ~2–3 h after an Arbitrum write (measured for Arbitrum One).
@@ -189,6 +189,23 @@ In this repo:
 ## 13. Verifying from a computer (context, not built here)
 
 A DAppNode box checks "the latest `prysm` is X" with one `eth_call` to the resolver (CCIP-Read) against a trusted Ethereum view; the resolver checks the Arbitrum proofs itself, and the IPFS CID checks the files. The trusted view is the box's own Ethereum node if it runs one, otherwise a light client: [Colibri Stateless](https://github.com/corpus-core/colibri-stateless) (on-demand, C core with JS bindings, verifies `eth_call` including revert data, so CCIP-Read's `OffchainLookup` works) or Helios. Both rest on Ethereum's sync-committee BLS signatures. Colibri's own Arbitrum mode trusts the sequencer's ECDSA feed signature, weaker than our BoLD path, so it's only used for the L1 view.
+
+## 15. Package metadata comes only from records (decided 2026-12-06)
+
+**Rule (decided by the user):** everything the app or CLI shows about a package or a version is either inside the release folder (covered by the contenthash) or an ENS text record of a proven name. Nothing is shown from GitHub, an off-chain index or our own server as fact.
+
+**Inside the release (measured on `prysm` 3.0.29, `/ipfs/QmevTW7…`):** `dappnode_package.json` (short and long description, categories, license, author, links, upstream versions such as Prysm v7.3.1, architectures, minimum DAppNode version, warnings, card style), `avatar.png` (300×300), `getting-started.md`, `disclaimer.md`, `setup-wizard.json`, `docker-compose.yml`, one image per platform (`…_linux-amd64.txz`, `…_linux-arm64.txz`), monitoring files, and `signature.json` (DAppNode's ECDSA signature over the release). The app reads these through IPFS and checks them against the CID.
+
+**Text records:**
+- **Namespace** (`dnp.dappnode.blossomlabs.eth`): `description`, `url`, `avatar`, ENSIP-26 agent records.
+- **Package** (`prysm.dnp…`): copies of the latest release's manifest, so lists and search show them without opening each release: `description` (manifest `shortDescription`), `avatar` (`ipfs://<release CID>/avatar.png`, ENSIP-12, so the image itself is checked by its CID), `url` (`links.homepage`), `com.github` (from `repository`), `keywords` (categories, comma-separated), plus agent records. Set by the publisher whenever `latest` moves.
+- **Version** (`v3-0-29.prysm…`), new: `notes` (release notes, Markdown). Stored in the repo as `_versionTexts[versionLabelhash][keccak256(key)]` (slot 6), set by `CREATE_VERSION_ROLE` for an existing version. Unlike the contenthash it can be corrected later. A tag name (`latest.prysm…`) answers text with its version's records.
+
+**Release notes in the mirror (my call):** release notes aren't in APM or in the release folder; they're on the package's GitHub releases, which bundle several packages and repeat version numbers (two GitHub releases both say prysm 3.0.29, and neither names the on-chain CID). The bot sets `notes` only when exactly one GitHub release of the manifest's `repository` names that package and version; otherwise it leaves `notes` empty. Long term, DAppNode should publish the notes as a version record when it publishes the release (or include them in the release folder).
+
+**Lists:** the package list resolves package names in pages (about 20 per page, one batched lookup each through UniversalResolverV2), so every row is proven; no index file.
+
+**Contract and resolver changes (packages aren't deployed yet):** `PackageRepo` gains `setVersionText(version, key, value)` and `versionText(version, key)`, and `setText` accepts `CREATE_VERSION_ROLE`; `UnruggablePackageResolver` answers `text` for version and tag names from slot 6 (for a tag, through `_tags`). Tests: slot pin for slot 6, role checks, tag-to-version text, e2e through UniversalResolverV2.
 
 ## 14. Decided vs. left to the builder
 
