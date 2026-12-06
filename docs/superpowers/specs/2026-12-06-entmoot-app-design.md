@@ -77,7 +77,7 @@ DAppNode colors (blues `#06D4E7` `#00B1F4` `#007DFC`, purple `#9333EA`/`#7A27D3`
 
 ## 10. Decisions from the builder check (my calls unless marked)
 
-- **Colibri first.** Plan Task 1 is a spike: Colibri's JS/WASM build in the browser and on Deno, wired as a viem transport, doing a verified `eth_call` that includes our CCIP-Read round trip (viem runs the offchain lookup; Colibri verifies each `eth_call` against the sync-committee-checked state). Colibri talks to a Colibri prover (Corpus Core's public prover by default, configurable); no Ethereum RPC key goes in the bundle. If the spike fails, see §11.
+- **Colibri (spike done 2026-12-06, works in the browser).** `@corpus-core/colibri-stateless` (MIT; ~17 KB gz JS + 1.45 MB WASM as a separate asset; Vite `build.target: es2022`) wrapped as a viem EIP-1193 transport. Verified in headless Chromium: plain and CCIP-Read ENS lookups (viem does the offchain round trip; Colibri verifies both the reverting call and the callback). Cold start ~3.9 s in the browser, ~0.2 s after reload (state cached), warm calls ~0.1–0.2 s. Required config: `proofStrategy: VerifiedOnly` (the default silently falls back to an unverified RPC) and every call pinned to a verified block number instead of `"latest"`. Trust anchor: the public checkpoint-sync endpoints block CORS, so the build bakes in a recent finalized checkpoint (`trusted_checkpoint`) refreshed at each build, instead of trusting the prover operator's own beacon endpoint. Spike code: `/tmp/claude-1000/s/746240379884/scratchpad/colibri-spike/src/spike.ts`. Open upstream question: flipped bytes in the proof's last ~40 bytes weren't caught; we report it to corpus.core and show proofs as verified meanwhile.
 - **Unproven reads may drive hints, never claims.** Data from `/api/rpc/arb` (e.g. "this reviewer already attested, so it's free") may shape the UI, but money moves only on the wallet's own signature and the reviewer server's own checks.
 - **Reviewers.** The app lists approved reviewers from `ReviewerApproval` events and reads each agent's ERC-8004 agentURI registration file (IPFS, CID-checked) for its endpoint; `app/config` can pin a fallback URL. The reviewer service adds CORS for the Entmoot origin (small change in `agents/reviewer/app.ts`, part of this plan). x402 is v2, `exact` scheme, USDC on Arbitrum via EIP-3009 `transferWithAuthorization`, signed in the wallet; the facilitator runs on the reviewer side.
 - **Package index.** Built from `PackageController` events (`PackageCreated`, `VersionPublished`, `TagSet`) on both namespace controllers, fetched in block-range chunks (dRPC Arbitrum One serves `eth_getLogs`); about 272 packages; manifests and avatars fetched from `https://gateway.ipfs.dappnode.io` with CID checks, a few at a time, incremental (only packages whose `latest` changed). A KV lease stops overlapping cron runs.
@@ -88,10 +88,6 @@ DAppNode colors (blues `#06D4E7` `#00B1F4` `#007DFC`, purple `#9333EA`/`#7A27D3`
 - **Server env.** Deno Deploy env holds the L1/L2 RPC URLs and the copy-bot key; none of it is exposed by any route (`/api/rpc/arb` uses the URL server-side and redacts errors). The gateway runs in-process via its existing `createApp(env)`.
 - **Logo** is now in the repo at `public/entmoot-logo.svg`.
 - **CLI** is built and tested here; publishing to npm under the `quickbeam` tag is the user's step.
-
-## 11. Open question for the user
-
-- If Colibri can't run in the browser in time: (a) show Ethereum answers from a plain RPC through `/api` labelled "not yet proven" for the demo, keeping Colibri for the CLI; or (b) run Colibri server-side on Deno in `/api` and show its proof result (trusting our server for that step). My pick: (a), because (b) quietly reintroduces a trusted server.
 
 ## 12. Left to the builder
 
