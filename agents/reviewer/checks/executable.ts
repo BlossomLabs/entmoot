@@ -15,11 +15,16 @@ class Invalid extends Error {}
 class Reader {
   private readonly fh: FileHandle;
   readonly size: number;
-  constructor(fh: FileHandle, size: number) {
+  constructor(
+    fh: FileHandle,
+    size: number,
+    private readonly signal?: AbortSignal,
+  ) {
     this.fh = fh;
     this.size = size;
   }
   async bytes(at: number, len: number): Promise<Buffer> {
+    this.signal?.throwIfAborted(); // every header and section-table loop reads through here
     if (!Number.isSafeInteger(at) || !Number.isSafeInteger(len) || at < 0 || len < 0 || at + len > this.size) throw new Invalid();
     const b = Buffer.alloc(len);
     const { bytesRead } = await this.fh.read(b, 0, len, at);
@@ -159,8 +164,8 @@ async function pe(r: Reader): Promise<Range[]> {
  * The file's non-executable data sections when it is a structurally valid ELF, Mach-O (thin or fat) or PE; otherwise
  * (no magic, bad headers, offsets outside the file) undefined. Parsing is bounded by fixed caps.
  */
-export async function dataSections(fh: FileHandle, size: number): Promise<Range[] | undefined> {
-  const r = new Reader(fh, size);
+export async function dataSections(fh: FileHandle, size: number, signal?: AbortSignal): Promise<Range[] | undefined> {
+  const r = new Reader(fh, size, signal);
   try {
     if (size < 64) return undefined;
     const head = await r.bytes(0, 4);

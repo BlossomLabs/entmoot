@@ -119,23 +119,67 @@ export const headerLiteralPath = (path: string): boolean => SOURCE_EXT.test(path
 
 /** Joins adjacent string literals: closing quote, an optional concatenation operator or comma, opening quote. */
 const LITERAL_JOIN = /["'`]\s*(?:(?:\+|\.\.?|&|\|\||,|\\)\s*)?[bru]{0,2}["'`]/gi;
-/** Header literals examined for a body per file; past this many the file is treated as having one (medium). */
-const MAX_BODY_CHECKS = 32;
 /** A run long enough to be (part of) a key body; pure hex (hashes) does not count. */
 const BASE64_RUN = /[A-Za-z0-9+/=]{64,}/g;
 /**
- * Whether the text after a BEGIN line (up to PEM_MAX_SPAN) holds a key body once source syntax is removed: `\n` and
- * `\r` escapes, adjacent-literal joins and concatenation operators, and the remaining quotes. A header literal with
- * no such body is only downgraded in library code (ruling R22); with one, it stays medium wherever it is.
+ * Removes `/* … *\/`, `//` and `#` comments that are outside string literals, in one pass. Quotes (`"`, `'`, and
+ * `` ` `` which may span lines) open and close literals; a backslash escapes the next character; `"` and `'`
+ * literals end at a line break, so a stray apostrophe cannot hide the rest of the file. `//` and `#` start a comment
+ * only at the start of a line or after whitespace (`#` in `${…}` or a URL is not a comment). Linear.
  */
-export function keyBodyAfter(text: string, from: number): boolean {
-  const flat = text
-    .slice(from, from + PEM_MAX_SPAN)
-    .replace(/\\[nr]/g, '')
-    .replace(LITERAL_JOIN, '')
-    .replace(/["'`]/g, '');
+function stripComments(text: string): string {
+  let out = '';
+  let from = 0;
+  let quote = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote || (c === '\n' && quote !== '`')) quote = '';
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') {
+      quote = c;
+      continue;
+    }
+    const atWord = i === 0 || text[i - 1] === ' ' || text[i - 1] === '\t' || text[i - 1] === '\n';
+    let skipTo = -1;
+    if (c === '/' && text[i + 1] === '*') {
+      const close = text.indexOf('*/', i + 2);
+      skipTo = close === -1 ? text.length : close + 2;
+    } else if (atWord && (c === '#' || (c === '/' && text[i + 1] === '/'))) {
+      const nl = text.indexOf('\n', i);
+      skipTo = nl === -1 ? text.length : nl;
+    }
+    if (skipTo !== -1) {
+      out += text.slice(from, i);
+      from = skipTo;
+      i = skipTo - 1;
+    }
+  }
+  return out + text.slice(from);
+}
+
+/** Whether `flat` has a base64 run of 64+ characters that is not pure hex. */
+function base64Run(flat: string): boolean {
   for (const m of flat.matchAll(BASE64_RUN)) if (/[^0-9a-fA-F]/.test(m[0])) return true;
   return false;
+}
+
+/**
+ * Whether `text` holds anything that could be a key body (rulings R23): a base64 run of 64+ characters that is not
+ * pure hex, either in the raw text or once source syntax is removed: `\n`/`\r`/`\t` escapes, comments outside string
+ * literals, `${…}` interpolations, adjacent-literal joins and concatenation operators, quotes and line breaks. A hit
+ * in either counts, so no stripping step can hide a body that is there. Linear in the text.
+ */
+export function hasKeyBody(text: string): boolean {
+  if (base64Run(text)) return true;
+  const flat = stripComments(text.replace(/\\[nrt]/g, ''))
+    .replace(/\$\{[^}\n]{0,64}\}/g, '')
+    .replace(LITERAL_JOIN, '')
+    .replace(/["'`]/g, '')
+    .replace(/[ \t]*\r?\n[ \t]*/g, '');
+  return base64Run(flat);
 }
 
 type PemHit = { start: number; end: number; complete: boolean };
@@ -172,8 +216,8 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
   const fh = await open(path, 'r');
   let completeKey = false;
   let incompleteAt: number | undefined;
-  let incompleteBody = false;
-  let bodyChecks = 0;
+  /** Whether any part of the file (a text file at a library path) could be a key body: then no header is downgraded. */
+  let fileHasBody = false;
   const add = (title: string, severity: Finding['severity'], detail: string) => {
     const key = `${label}\0${title}`;
     if (seen.has(key)) return;
@@ -193,18 +237,20 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
       const bytes = buf.subarray(0, bytesRead);
       if (pos === 0) {
         binary = bytes.subarray(0, 8000).includes(0);
-        if (binary && (hint.exec || programPath(hint.path))) data = await dataSections(fh, st.size);
+        if (binary && (hint.exec || programPath(hint.path))) data = await dataSections(fh, st.size, signal);
       }
       // latin1 keeps string offsets equal to byte offsets (binary files are matched against section ranges).
       const text = bytes.toString(binary ? 'latin1' : 'utf8');
       const last = pos + WINDOW >= limit;
       // Keys span lines, so PEM blocks are found on the whole window. Hits starting in the overlap are left to the next window, where they are whole.
       const lineAt = lineCounter(text, line);
+      // The whole file, window by window (the overlap carries runs across window edges), not only after the header:
+      // a body declared before the header, or joined in any of the recognised ways, keeps the header medium (R23).
+      if (!binary && !fileHasBody && headerLiteralPath(hint.path)) fileHasBody = hasKeyBody(text);
       for (const hit of pemHits(text)) {
         if (!last && hit.start >= WINDOW) break;
         if (!hit.complete) {
           incompleteAt ??= lineAt(hit.start);
-          if (!binary && !incompleteBody) incompleteBody = ++bodyChecks > MAX_BODY_CHECKS || keyBodyAfter(text, hit.end);
           continue;
         }
         const at = lineAt(hit.start);
@@ -222,10 +268,10 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
       line += bytes.subarray(0, Math.min(WINDOW, bytesRead)).reduce((n, c) => n + (c === 10 ? 1 : 0), 0);
     }
     // A BEGIN line with no complete key in a text file: maybe a key in a form not recognised. Never for binaries.
-    // With no key body after it, in library source or under a library install root, it is a parser or test
-    // constant: listed as info (ruling R22). A body after it (even split across literals) keeps it medium.
+    // In library source or under a library install root, in a file with nothing that could be a key body anywhere,
+    // it is a parser or test constant: listed as info (rulings R22, R23). Otherwise it stays medium.
     if (!binary && !completeKey && incompleteAt !== undefined) {
-      if (!incompleteBody && headerLiteralPath(hint.path)) add('Private key header (no key body)', 'info', `A private key BEGIN line at line ${incompleteAt} with no key body after it, in library source; usually a parser or test constant (value not shown).`);
+      if (!fileHasBody && headerLiteralPath(hint.path)) add('Private key header (no key body)', 'info', `A private key BEGIN line at line ${incompleteAt} with no key body after it, in library source; usually a parser or test constant (value not shown).`);
       else add('Possible private key (incomplete)', 'medium', `A private key BEGIN line at line ${incompleteAt} has no complete key after it (value not shown).`);
     }
   } finally {
@@ -235,7 +281,7 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
 }
 
 async function scanTree(dir: string, label: string, out: Finding[], seen: Set<string>, maxBytes: number, executables: Set<string>, signal?: AbortSignal): Promise<void> {
-  for (const f of await walkFiles(dir, MAX_UNPACKED_FILES)) await scanFile(join(dir, f), `${label}${f}`, out, seen, maxBytes, { path: f, exec: executables.has(f) }, signal);
+  for (const f of await walkFiles(dir, MAX_UNPACKED_FILES, '', [], signal)) await scanFile(join(dir, f), `${label}${f}`, out, seen, maxBytes, { path: f, exec: executables.has(f) }, signal);
 }
 /** Fail closed: an archive that could not be scanned is a problem, not a pass. */
 const unscannable = (a: ImageArchive, why: string, file = a.name): Finding => ({ check: 'secrets', severity: 'medium', title: 'Unscannable archive', detail: `${file} was not scanned for secrets: ${why}`, file, incomplete: true });
@@ -246,10 +292,10 @@ async function scanArchive(a: ImageArchive, work: string, o: ScanOptions, out: F
   const budget = new Budget(o.maxUnpackedBytes);
   const outer = join(work, 'outer');
   const plain = await toPlainTar(a.path, join(work, 'plain.tar'), decompressBudget, o.decompressXz, o.signal);
-  const outerRes = await unpackTar(plain, outer, budget);
+  const outerRes = await unpackTar(plain, outer, budget, o.signal);
   reportUnpack(a, a.name, outerRes, out);
   let n = 0;
-  for (const f of await walkFiles(outer, MAX_UNPACKED_FILES)) {
+  for (const f of await walkFiles(outer, MAX_UNPACKED_FILES, '', [], o.signal)) {
     o.signal?.throwIfAborted();
     const p = join(outer, f);
     const label = `${a.name}!/${f}`;
@@ -279,7 +325,7 @@ async function scanArchive(a: ImageArchive, work: string, o: ScanOptions, out: F
     }
     const dest = join(work, `layer-${n++}`);
     o.signal?.throwIfAborted();
-    const layerRes = await unpackTar(layerTar, dest, budget);
+    const layerRes = await unpackTar(layerTar, dest, budget, o.signal);
     reportUnpack(a, label, layerRes, out);
     await scanTree(dest, `${label}!/`, out, seen, o.maxScanFileBytes, layerRes.executables, o.signal);
   }

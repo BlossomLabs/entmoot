@@ -97,7 +97,7 @@ Past it the job fails at once with `review timed out after … ms`, nothing is p
 payer and settlement transaction for a refund like any other failed job. The secrets scan has its own deadline inside
 that one, `REVIEW_SECRETS_TIMEOUT_MS` (default 10 minutes); past it the scan stops and the job fails the same way.
 The deadline's abort signal reaches every stage: the IPFS downloads, `xz` and gzip decompression, syft and grype (the
-child processes are killed), the secrets scan loop, the version-history reads and the model request. A stage that
+child processes are killed), the secrets scan (tar unpacking, file walks, executable parsing and the scan loop; it is awaited, so its unpack directories are gone before the job ends), the version-history reads and the model request. A stage that
 still finishes after the abort is ignored: a timed-out job never pins or attests. Until the aborted stages have
 actually stopped, the job keeps its slot (`MAX_CONCURRENT_JOBS`) and its work directory, so the next job does not
 start beside it; if they have not stopped 10 s after the abort, the service logs it and keeps waiting.

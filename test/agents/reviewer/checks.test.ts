@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { generateKeyPairSync } from 'node:crypto';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -518,6 +519,34 @@ describe('checkSecrets', () => {
         expect(await scan(name, 'Expects -----BEGIN PRIVATE KEY----- at the start.\n')).toEqual([['medium', 'Possible private key (incomplete)', name]]);
       },
     );
+    describe('a key body anywhere in the file keeps a header literal medium (R23 probes)', () => {
+      const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+      const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+      const body = pem.split('\n').filter((l) => l && !l.startsWith('-----')).join('');
+      const chunks = (t: string, n: number) => t.match(new RegExp(`.{1,${n}}`, 'g'))!;
+      const H = '-----BEGIN PRIVATE KEY-----';
+      const E = '-----END PRIVATE KEY-----';
+      const medium = (name: string) => [['medium', 'Possible private key (incomplete)', name]];
+      it.each([
+        ['A body const before the header', 'app.js', `const BODY = "${body}";\nconst PEM = "${H}\\n" + BODY + "\\n${E}\\n";\n`],
+        ['B /* */ comments between literals', 'app.js', `const PEM = "${H}\\n"\n` + chunks(body, 60).map((c) => `  /* l */ + "${c}"`).join('\n') + `\n + "\\n${E}";\n`],
+        ['C Python implicit concat with comments', 'lib.py', `PEM = ("${H}\\n"\n` + chunks(body, 60).map((c) => `    "${c}"  # x`).join('\n') + `\n    "${E}")\n`],
+        ['I template interpolation joins', 'app.js', 'const PEM = `' + H + '\\n' + chunks(body, 60).join('${""}') + '\\n' + E + '`;\n'],
+        ['G real newlines with a mismatched END', 'lib.py', `PEM = """${H}\n${chunks(body, 60).join('\n')}\n-----END RSA PRIVATE KEY-----"""\n`],
+        ['J dist-packages .txt with no END', 'usr/lib/python3/dist-packages/x/key.txt', `${H}\n${chunks(body, 60).join('\n')}\n`],
+      ])('%s stays medium', async (_case, name, content) => {
+        expect(await scan(name, content)).toEqual(medium(name));
+      });
+      it('comment markers inside string literals do not hide a body (one line, // and # literals)', async () => {
+        const line = chunks(body, 40).map((c, i) => (i === 1 ? `" // x" + " # y" + "${c}"` : `"${c}"`)).join(' + ');
+        expect(await scan('app.js', `const PEM = "${H}\\n" + ${line} + "\\n${E}";\n`)).toEqual(medium('app.js'));
+        expect(await scan('lib.py', `PEM = "${H}\\n" ${line.replace(/ \+ /g, ' ')} "\\n${E}"\n`)).toEqual(medium('lib.py'));
+      });
+      it('a body containing // inside one literal stays medium', async () => {
+        const slashed = body.slice(0, 30) + '//' + body.slice(30, 100);
+        expect(await scan('app.js', `const PEM = "${H}\\n" + " ${slashed}" + "\\n${E}";\n`)).toEqual(medium('app.js'));
+      });
+    });
     describe('a key body after the header keeps it medium whatever the path (R22)', () => {
       const body = 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7qqqqqqqqqqqqMIIEvQIBADANBgkqhkiG9w0BAQEFAASC';
       const medium = (name: string) => [['medium', 'Possible private key (incomplete)', name]];
