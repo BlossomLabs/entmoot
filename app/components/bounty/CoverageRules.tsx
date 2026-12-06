@@ -1,5 +1,6 @@
 // What the bounty pays for: the agreed scope, copied from docs/superpowers/specs/2026-12-06-agent-reviews-design.md
-// §5 "What counts as a bug", with ruling R22's severity mapping (low and info findings are never claimable).
+// §5 "What counts as a bug", with ruling R22's severity mapping (low and info findings are never claimable) and
+// the §5 accepted residual: keys inside executables, listed as info, stay in bounty scope.
 
 const PAYS = [
   'Something malicious or hidden: an image not built from the upstream version the manifest names, extra binaries, undisclosed data sent elsewhere.',
@@ -62,6 +63,11 @@ export default function CoverageRules() {
           A reviewer's report also lists low and info findings, which leave its verdict good to go: for example known vulnerabilities the scanner
           rates Medium (low) or Low, Negligible or Unknown (info), while Critical or High ones are high. The pool pays only on critical, high and
           medium, so low and info findings are never claimable.
+        </p>
+        <p className="m-0">
+          A private key inside a program or library's data section is listed by the reviewer as info rather than flagged, because libraries ship
+          real self-test keys. A careful reviewer reading the listed paths can still catch a real key hidden that way, so it remains in scope for the
+          bounty.
         </p>
       </div>
     </section>

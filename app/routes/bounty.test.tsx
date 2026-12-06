@@ -110,6 +110,7 @@ describe('Bounty page', () => {
       /medium.*a mismatch with no direct harm/,
       /low.*info.*never claimable/i,
       /90 days/,
+      /private key inside a program or library.*remains in scope for the bounty/,
     ])
       expect(within(rules).getAllByText(text).length).toBeGreaterThan(0);
   });

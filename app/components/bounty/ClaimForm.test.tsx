@@ -1,16 +1,23 @@
 import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { Link } from 'react-router';
 import type { ReactNode } from 'react';
 import { type Address, type Hex, BaseError, ContractFunctionExecutionError, ContractFunctionRevertedError, encodeErrorResult, keccak256, toBytes } from 'viem';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { renderRoutes } from '../../../test/app/render';
 import type { Release } from '../../lib/packages';
 import type { ReviewListJson } from '../../lib/reviews-api';
 import { bountyPoolAbi } from '../../lib/wallet';
+import { evidenceCommitment } from '../../../reviews/evidence';
 
 const POOL: Address = '0x1111111111111111111111111111111111111111';
 const CH = `0xe30101701220${'22'.repeat(32)}` as Hex;
 const TX = `0x${'ee'.repeat(32)}` as Hex;
 const REPORT = 'The setup wizard defaults the fee recipient to the packager address.';
+const SALT = `0x${'5a'.repeat(32)}` as Hex;
+vi.mock('../../../reviews/evidence', async (orig) => ({
+  ...(await orig<typeof import('../../../reviews/evidence')>()),
+  newSalt: () => SALT,
+}));
 
 const resolveRelease = vi.fn();
 const readRootText = vi.fn();
@@ -39,6 +46,9 @@ const switchChain = vi.fn(async () => {});
 let chainId = 42161;
 let status: 'connected' | 'disconnected' = 'connected';
 const ADDRESS: Address = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8';
+const ADDRESS2: Address = '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC';
+/** What wallet.account() answers live (the wallet may change after render). */
+let live: { address: Address; chainId: number };
 vi.mock('../../lib/wallet', async (orig) => ({
   ...(await orig<typeof import('../../lib/wallet')>()),
   WalletProvider: ({ children }: { children: ReactNode }) => children,
@@ -49,7 +59,7 @@ vi.mock('../../lib/wallet', async (orig) => ({
     connectors: [{ id: 'injected', name: 'Browser wallet' }],
     connect: vi.fn(),
     disconnect: vi.fn(),
-    wallet: { account: () => ({ address: ADDRESS, chainId }), signTypedData: vi.fn(), switchChain },
+    wallet: { account: () => live, signTypedData: vi.fn(), switchChain },
     claim: { simulate, send },
   }),
 }));
@@ -79,8 +89,11 @@ let fetchCalls: { url: string; body?: unknown }[];
 const open = (path = '/bounty?ns=dnp&name=prysm&version=3.0.29') => renderRoutes(path, [{ path: '/bounty', element: <ClaimForm /> }]);
 const filed = () => screen.findByRole('button', { name: 'File claim on Arbitrum' });
 
+const commit = (claimant: Address, bytes: Uint8Array) => evidenceCommitment(claimant, SALT, bytes);
+
 beforeEach(() => {
   chainId = 42161;
+  live = { address: ADDRESS, chainId: 42161 };
   status = 'connected';
   fetchCalls = [];
   for (const f of [simulate, send, switchChain]) f.mockReset();
@@ -106,13 +119,14 @@ async function writeReport(text = REPORT) {
 }
 
 describe('ClaimForm', () => {
-  it('sends claim(keccak256(contenthash), keccak256(report bytes)) to the pool after a passing simulation', async () => {
+  it('sends claim(keccak256(contenthash), commitment(account, salt, report)) to the pool after a passing simulation', async () => {
     open();
     await writeReport();
     expect(await screen.findByText(keccak256(toBytes(REPORT)))).toBeInTheDocument();
+    expect(screen.getByText(SALT)).toBeInTheDocument();
     fireEvent.click(await filed());
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
-    const args = { pool: POOL, releaseHash: keccak256(CH), evidenceHash: keccak256(toBytes(REPORT)) };
+    const args = { pool: POOL, claimant: ADDRESS, releaseHash: keccak256(CH), evidenceHash: commit(ADDRESS, toBytes(REPORT)) };
     expect(simulate).toHaveBeenCalledWith(args);
     expect(send).toHaveBeenCalledWith(args);
     expect(simulate.mock.invocationCallOrder[0]).toBeLessThan(send.mock.invocationCallOrder[0]);
@@ -131,7 +145,93 @@ describe('ClaimForm', () => {
     fireEvent.change(await screen.findByLabelText('Or a report file'), { target: { files: [file] } });
     expect(await screen.findByText(keccak256(bytes))).toBeInTheDocument();
     fireEvent.click(await filed());
-    await waitFor(() => expect(send).toHaveBeenCalledWith({ pool: POOL, releaseHash: keccak256(CH), evidenceHash: keccak256(bytes) }));
+    await waitFor(() => expect(send).toHaveBeenCalledWith({ pool: POOL, claimant: ADDRESS, releaseHash: keccak256(CH), evidenceHash: commit(ADDRESS, bytes) }));
+  });
+
+  it('while a file is the report, the text box is cleared and disabled until the file is removed', async () => {
+    open();
+    await writeReport();
+    const file = new File([new Uint8Array([1, 2, 3])], 'report.bin');
+    fireEvent.change(await screen.findByLabelText('Or a report file'), { target: { files: [file] } });
+    expect(await screen.findByText(keccak256(new Uint8Array([1, 2, 3])))).toBeInTheDocument();
+    expect(screen.getByLabelText('Your report')).toHaveValue('');
+    expect(screen.getByLabelText('Your report')).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove the file' }));
+    expect(screen.getByLabelText('Your report')).toBeEnabled();
+  });
+
+  it('offers a claim receipt (claimant, salt, hashes) as a local download after sending', async () => {
+    const blobs: Blob[] = [];
+    const saved = { create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+    URL.createObjectURL = (b: Blob) => (blobs.push(b), 'blob:receipt');
+    URL.revokeObjectURL = () => {};
+    onTestFinished(() => {
+      Object.assign(URL, { createObjectURL: saved.create, revokeObjectURL: saved.revoke });
+    });
+    open();
+    await writeReport();
+    fireEvent.click(await filed());
+    fireEvent.click(await screen.findByRole('button', { name: 'Download claim receipt' }));
+    expect(blobs).toHaveLength(1);
+    expect(JSON.parse(await blobs[0].text())).toEqual({
+      releaseHash: keccak256(CH),
+      claimant: ADDRESS,
+      salt: SALT,
+      reportHash: keccak256(toBytes(REPORT)),
+      evidenceHash: commit(ADDRESS, toBytes(REPORT)),
+      chainId: 42161,
+      pool: POOL,
+    });
+  });
+
+  it('an account change between simulation and sending recomputes the commitment; nothing stale is sent', async () => {
+    simulate.mockImplementationOnce(async () => {
+      live = { address: ADDRESS2, chainId: 42161 };
+    });
+    open();
+    await writeReport();
+    fireEvent.click(await filed());
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(simulate).toHaveBeenCalledTimes(2);
+    expect(simulate.mock.calls[1][0]).toMatchObject({ claimant: ADDRESS2, evidenceHash: commit(ADDRESS2, toBytes(REPORT)) });
+    expect(send).toHaveBeenCalledWith({ pool: POOL, claimant: ADDRESS2, releaseHash: keccak256(CH), evidenceHash: commit(ADDRESS2, toBytes(REPORT)) });
+  });
+
+  it('the live chain decides: rendered on Arbitrum One but the wallet now on another chain → no simulation, no send', async () => {
+    live = { address: ADDRESS, chainId: 1 };
+    open();
+    await writeReport();
+    fireEvent.click(await filed());
+    expect(await screen.findByRole('alert')).toHaveTextContent(/not on Arbitrum One/);
+    expect(simulate).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('disables filing while the picker no longer matches the checked release', async () => {
+    open();
+    await writeReport();
+    expect(await filed()).toBeEnabled();
+    fireEvent.change(screen.getByLabelText('Version or tag'), { target: { value: '3.0.30' } });
+    expect(await filed()).toBeDisabled();
+    expect(screen.getByText(/Check the release again/)).toBeInTheDocument();
+  });
+
+  it('follows a change of ?ns&name&version', async () => {
+    renderRoutes('/bounty?ns=dnp&name=prysm&version=3.0.29', [
+      {
+        path: '/bounty',
+        element: (
+          <>
+            <ClaimForm />
+            <Link to="/bounty?ns=public&name=geth&version=1.2.3">other</Link>
+          </>
+        ),
+      },
+    ]);
+    await waitFor(() => expect(resolveRelease).toHaveBeenCalledWith('dnp', 'prysm', '3.0.29', expect.anything()));
+    fireEvent.click(screen.getByRole('link', { name: 'other' }));
+    await waitFor(() => expect(resolveRelease).toHaveBeenCalledWith('public', 'geth', '1.2.3', expect.anything()));
+    expect(screen.getByLabelText('Package')).toHaveValue('geth');
   });
 
   it('refuses a report file over 10 MB', async () => {
@@ -151,9 +251,11 @@ describe('ClaimForm', () => {
     for (const c of fetchCalls) {
       expect(c.url).not.toContain('fee recipient');
       expect(String(c.body ?? '')).not.toContain('fee recipient');
+      expect(c.url + String(c.body ?? '')).not.toContain(SALT.slice(2));
     }
     const passed = JSON.stringify([...resolveRelease.mock.calls, ...fetchReviews.mock.calls, ...simulate.mock.calls, ...send.mock.calls, ...readRootText.mock.calls]);
     expect(passed).not.toContain('fee recipient');
+    expect(passed).not.toContain(SALT.slice(2));
   });
 
   it('on the wrong chain shows a switch prompt and never simulates or sends', async () => {
@@ -248,6 +350,9 @@ describe('contactLink', () => {
     expect(contactLink('javascript:alert(1)')).toBeUndefined();
     expect(contactLink('data:text/html,hi')).toBeUndefined();
     expect(contactLink('Signal: +1 555')).toBeUndefined();
+    expect(contactLink('mailto:a@b.org?cc=evil@x.org&body=hi')).toBe('mailto:a@b.org');
+    expect(contactLink('mailto:%ZZ')).toBeUndefined();
+    expect(contactLink('mailto:a%40b.org')).toBe('mailto:a@b.org');
   });
 });
 

@@ -2,21 +2,25 @@
 // verified, hash the report in the browser, then send BountyPool.claim(releaseHash, evidenceHash) from the
 // connected wallet on Arbitrum One.
 //   releaseHash = keccak256(contenthash) of this form's own verified resolve: never the URL or the index.
-//   The report never leaves the browser: only keccak256 of its bytes goes on-chain; the hunter sends the report
-//   itself privately to the `security-contact` record of dappnode.blossomlabs.eth, read verified through Colibri.
+//   evidenceHash = keccak256(abi.encode(claimant, salt, keccak256(report))) (ruling R17, reviews/evidence.ts):
+//   bound to the connected account at send time and a fresh random salt per report, so a copied hash or report
+//   can't be claimed by someone else. The report and salt never leave the browser except as a local download (the
+//   claim receipt); the hunter files on-chain first, then sends report and receipt privately to the
+//   `security-contact` record of dappnode.blossomlabs.eth, read verified through Colibri.
 //   Coverage from Entmoot's index is a hint (labelled not yet proven); the contract decides, so the claim is
 //   simulated before it is sent and a revert is shown instead of sending.
 //   The contract takes only the release and the report hash: severity and the reviewers who missed the bug are
 //   chosen by the pool owner when accepting, so here they are read-only context.
 import { useQuery } from '@tanstack/react-query';
-import { type FormEvent, useEffect, useRef, useState } from 'react';
+import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router';
 import { type Address, type Hex, BaseError, ContractFunctionRevertedError, keccak256 } from 'viem';
 import { deployment } from '../../lib/deployments';
 import { NAMESPACES, type Ns, fetchPackage, fetchPackages, isNs } from '../../lib/index-api';
 import { type ReleaseKind, readRootText, resolveRelease, versionName } from '../../lib/packages';
 import { isoDay, reviewerName, vettedReviews } from '../../lib/reviews-api';
-import { type WalletState, useWallet } from '../../lib/wallet';
+import { commitmentOfReportHash, newSalt } from '../../../reviews/evidence';
+import { type ClaimArgs, type WalletState, useWallet } from '../../lib/wallet';
 import { ARBITRUM_ONE } from '../../lib/x402';
 import TrustLabel from '../packages/TrustLabel';
 import { reviewersQuery, reviewsQuery } from '../reviews/ReviewList';
@@ -33,18 +37,28 @@ const message = (e: unknown) => (e instanceof BaseError ? e.shortMessage : e ins
 const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
 
 const EMAIL = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
-/** A safe link for a security contact: mailto: or https: as is, a bare email address as mailto:; otherwise none. */
+/**
+ * A safe link for a security contact: https: as is; mailto: rebuilt from its address alone (no ?cc=, body or
+ * other headers); a bare email address as mailto:. Anything else, or an address that doesn't decode, gets none.
+ */
 export function contactLink(v: string): string | undefined {
   const s = v.trim();
   if (EMAIL.test(s)) return `mailto:${s}`;
+  let u: URL;
   try {
-    const u = new URL(s);
-    if (u.protocol === 'https:') return u.href;
-    if (u.protocol === 'mailto:' && EMAIL.test(decodeURIComponent(u.pathname))) return s;
+    u = new URL(s);
   } catch {
-    // not a URL: plain text
+    return undefined; // not a URL: plain text
   }
-  return undefined;
+  if (u.protocol === 'https:') return u.href;
+  if (u.protocol !== 'mailto:') return undefined;
+  let address: string;
+  try {
+    address = decodeURIComponent(u.pathname);
+  } catch {
+    return undefined;
+  }
+  return EMAIL.test(address) ? `mailto:${address}` : undefined;
 }
 
 /** Why the pool would refuse (or the wallet did not send) a claim, in words. */
@@ -71,8 +85,23 @@ function poolAddress(): Address | undefined {
 }
 
 type Selected = { ns: Ns; name: string; version: string; kind?: ReleaseKind };
-type Report = { source: 'text' | 'file'; name?: string; hash?: Hex; error?: string; reading?: boolean };
-type Phase = { k: 'idle' } | { k: 'simulating' } | { k: 'wallet' } | { k: 'sent'; tx: Hex } | { k: 'error'; message: string };
+/** The report as hashed here: keccak256 of its bytes and the salt drawn for it (the bytes are not kept). */
+type Report = { source: 'text' | 'file'; name?: string; hash?: Hex; salt?: Hex; error?: string; reading?: boolean };
+/** What the hunter keeps and sends with the report: enough for the pool owner to check the commitment. */
+export type ClaimReceipt = { releaseHash: Hex; claimant: Address; salt: Hex; reportHash: Hex; evidenceHash: Hex; chainId: number; pool: Address };
+type Phase = { k: 'idle' } | { k: 'simulating' } | { k: 'wallet' } | { k: 'sent'; tx: Hex; receipt: ClaimReceipt } | { k: 'error'; message: string };
+
+const sameAddress = (a?: string, b?: string) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
+const hashed = (source: Report['source'], bytes: Uint8Array, name?: string): Report => ({ source, name, hash: keccak256(bytes), salt: newSalt() });
+
+function downloadReceipt(r: ClaimReceipt) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(r, null, 2)], { type: 'application/json' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `entmoot-claim-${r.releaseHash.slice(2, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
 
 function fromSearch(search: URLSearchParams): Selected | undefined {
   const ns = search.get('ns');
@@ -90,8 +119,16 @@ function fromSearch(search: URLSearchParams): Selected | undefined {
 
 export default function ClaimForm({ onRelease }: { onRelease?: (contenthash: Hex | undefined) => void }) {
   const [search] = useSearchParams();
-  const initial = fromSearch(search);
+  const searchKey = search.toString();
+  const initial = useMemo(() => fromSearch(new URLSearchParams(searchKey)), [searchKey]);
   const [selected, setSelected] = useState<Selected | undefined>(initial);
+  const [draft, setDraft] = useState<Pick<Selected, 'ns' | 'name' | 'version'>>();
+  // a new ?ns&name&version (e.g. a link from a version page) picks that release
+  useEffect(() => {
+    if (initial) setSelected(initial);
+  }, [initial]);
+  /** The picker was edited since the release was checked: filing waits for "Check release". */
+  const stale = !!selected && !!draft && (draft.ns !== selected.ns || draft.name !== selected.name || draft.version !== selected.version);
 
   const release = useQuery({
     queryKey: ['release', selected?.ns, selected?.name, selected?.version, selected?.kind] as const,
@@ -114,11 +151,12 @@ export default function ClaimForm({ onRelease }: { onRelease?: (contenthash: Hex
       </h2>
       <SecurityContact />
       <p className="m-0 text-[15px] leading-relaxed">
-        File the claim here. Only a hash of your report goes on-chain, so the bug stays private until it's patched; the hash proves when you
-        reported it.
+        File the claim here first. Only a commitment to your report goes on-chain, bound to your wallet and a random salt, so the bug stays
+        private until it's patched and nobody can claim it with a copy; it proves when you reported it. Then send the report and your claim
+        receipt privately to the security contact.
       </p>
 
-      <ReleasePicker initial={initial} onPick={setSelected} />
+      <ReleasePicker key={searchKey} initial={initial} onPick={setSelected} onDraft={setDraft} />
 
       {selected && (
         <div className="flex flex-col gap-2">
@@ -144,16 +182,26 @@ export default function ClaimForm({ onRelease }: { onRelease?: (contenthash: Hex
         </div>
       )}
 
-      {contenthash && <ClaimPanel key={contenthash} contenthash={contenthash} />}
+      {contenthash && stale && <p className="m-0 text-sm text-muted">Check the release again to file a claim on what the picker now shows.</p>}
+      {contenthash && <ClaimPanel key={contenthash} contenthash={contenthash} stale={stale} />}
     </section>
   );
 }
 
-function ReleasePicker({ initial, onPick }: { initial?: Selected; onPick: (s: Selected) => void }) {
+function ReleasePicker({
+  initial,
+  onPick,
+  onDraft,
+}: {
+  initial?: Selected;
+  onPick: (s: Selected) => void;
+  onDraft: (d: Pick<Selected, 'ns' | 'name' | 'version'>) => void;
+}) {
   const [ns, setNs] = useState<Ns>(initial?.ns ?? 'dnp');
   const [name, setName] = useState(initial?.name ?? '');
   const [version, setVersion] = useState(initial?.version ?? '');
   const [error, setError] = useState<string>();
+  useEffect(() => onDraft({ ns, name, version }), [ns, name, version, onDraft]);
   // the index only suggests names and versions; whatever is picked is resolved verified
   const packages = useQuery({ queryKey: ['index', 'packages', ns] as const, queryFn: ({ signal }) => fetchPackages(ns, signal), staleTime: 60_000 });
   const known = !!packages.data?.some((p) => p.name === name);
@@ -233,7 +281,7 @@ function SecurityContact() {
   const href = contact.data ? contactLink(contact.data) : undefined;
   return (
     <div className="flex flex-col gap-1.5 rounded-xl bg-[#F3F8FD] p-4 text-[15px] text-navy dark:bg-[#0E2433] dark:text-[#E6F2FA]">
-      <span>Write your full report and send it privately to the security contact:</span>
+      <span>After filing, send your full report and claim receipt privately to the security contact:</span>
       {contact.isPending ? (
         <span role="status" className="text-sm">
           Reading the security contact on Ethereum…
@@ -246,7 +294,7 @@ function SecurityContact() {
         <span className="flex flex-wrap items-center gap-2">
           {href ? (
             <a href={href} target={href.startsWith('https:') ? '_blank' : undefined} rel="noopener noreferrer nofollow" className="break-all font-semibold">
-              {href.startsWith('mailto:') ? decodeURIComponent(href.slice('mailto:'.length)) : contact.data}
+              {href.startsWith('mailto:') ? href.slice('mailto:'.length) : contact.data}
             </a>
           ) : (
             <span className="break-all font-semibold">{contact.data}</span>
@@ -266,7 +314,7 @@ function SecurityContact() {
   );
 }
 
-function ClaimPanel({ contenthash }: { contenthash: Hex }) {
+function ClaimPanel({ contenthash, stale }: { contenthash: Hex; stale: boolean }) {
   const w = useWallet();
   const pool = poolAddress();
   const releaseHash = keccak256(contenthash);
@@ -285,46 +333,67 @@ function ClaimPanel({ contenthash }: { contenthash: Hex }) {
   const coveredUntil = coveredReviews.reduce<number | undefined>((m, r) => (r.coveredUntil && (!m || r.coveredUntil > m) ? r.coveredUntil : m), undefined);
   const names = coveredReviews.map((r) => reviewerName(reviewers.data?.find((x) => x.agentId === r.agentId), r.agentId));
 
-  const evidenceHash = report.hash;
   const connected = w.status === 'connected' && !!w.address;
   const onArbitrum = connected && w.chainId === ARBITRUM_ONE;
   const working = phase.k === 'simulating' || phase.k === 'wallet';
-  const canFile = !!pool && !!evidenceHash && onArbitrum && !notCovered && !working && phase.k !== 'sent';
+  const fileSource = report.source === 'file';
+  const ready = !!report.hash && !!report.salt;
+  const canFile = !!pool && ready && onArbitrum && !notCovered && !stale && !working && phase.k !== 'sent';
+  /** The commitment for the account connected now (recomputed at send time from the live account). */
+  const preview = ready && w.address ? commitmentOfReportHash(w.address, report.salt!, report.hash!) : undefined;
 
   function onText(v: string) {
     setText(v);
     reading.current++;
+    setReport(v.length ? hashed('text', new TextEncoder().encode(v)) : { source: 'text' });
+    if (phase.k === 'error') setPhase({ k: 'idle' });
+  }
+
+  function removeFile() {
+    reading.current++;
     if (fileInput.current) fileInput.current.value = '';
-    setReport(v.length ? { source: 'text', hash: keccak256(new TextEncoder().encode(v)) } : { source: 'text' });
+    setReport({ source: 'text' });
     if (phase.k === 'error') setPhase({ k: 'idle' });
   }
 
   async function onFile(file: File | undefined) {
+    if (!file) return removeFile();
     const n = ++reading.current;
+    // one report at a time: the file replaces the typed text
+    setText('');
     if (phase.k === 'error') setPhase({ k: 'idle' });
-    if (!file) return setReport({ source: 'text', ...(text ? { hash: keccak256(new TextEncoder().encode(text)) } : {}) });
     if (file.size > MAX_REPORT_BYTES) return setReport({ source: 'file', name: file.name, error: `${file.name} is larger than 10 MB. Hash a smaller file, or a summary.` });
     setReport({ source: 'file', name: file.name, reading: true });
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      if (n === reading.current) setReport({ source: 'file', name: file.name, hash: keccak256(bytes) });
+      if (n === reading.current) setReport(hashed('file', bytes, file.name));
     } catch (e) {
       if (n === reading.current) setReport({ source: 'file', name: file.name, error: `Couldn't read ${file.name}: ${message(e)}` });
     }
   }
 
   async function file() {
-    if (busy.current || !canFile || !pool || !evidenceHash) return;
-    // read live, not from this render: never simulate or send off Arbitrum One
-    if (w.wallet.account().chainId !== ARBITRUM_ONE) return;
+    if (busy.current || !canFile || !pool || !report.hash || !report.salt) return;
+    const { salt, hash: reportHash } = report;
     busy.current = true;
-    const args = { pool, releaseHash, evidenceHash };
     try {
-      setPhase({ k: 'simulating' });
-      await w.claim.simulate(args);
-      setPhase({ k: 'wallet' });
-      const tx = await w.claim.send(args);
-      setPhase({ k: 'sent', tx });
+      // the live account and chain decide, not this render; never simulate or send off Arbitrum One
+      let now = w.wallet.account();
+      // the commitment names the claimant: if the account changes after the simulation, recompute and simulate again
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (now.chainId !== ARBITRUM_ONE) return setPhase({ k: 'error', message: 'Your wallet is not on Arbitrum One. Switch to Arbitrum One to file the claim.' });
+        if (!now.address) return setPhase({ k: 'error', message: 'Connect a wallet to file the claim.' });
+        const claimant = now.address;
+        const args: ClaimArgs = { pool, claimant, releaseHash, evidenceHash: commitmentOfReportHash(claimant, salt, reportHash) };
+        setPhase({ k: 'simulating' });
+        await w.claim.simulate(args);
+        now = w.wallet.account();
+        if (!sameAddress(now.address, claimant) || now.chainId !== ARBITRUM_ONE) continue;
+        setPhase({ k: 'wallet' });
+        const tx = await w.claim.send(args);
+        return setPhase({ k: 'sent', tx, receipt: { releaseHash, claimant, salt, reportHash, evidenceHash: args.evidenceHash, chainId: ARBITRUM_ONE, pool } });
+      }
+      setPhase({ k: 'error', message: 'Your wallet account kept changing, so nothing was sent. Try again.' });
     } catch (e) {
       setPhase({ k: 'error', message: claimRevertReason(e) });
     } finally {
@@ -357,7 +426,7 @@ function ClaimPanel({ contenthash }: { contenthash: Hex }) {
         )}
         <span className="text-muted">
           Severity (critical, high or medium) and which of these reviewers missed the bug are decided by the pool owner when accepting a claim; you
-          file only the release and your report's hash.
+          file only the release and the commitment to your report.
         </span>
       </div>
 
@@ -365,17 +434,22 @@ function ClaimPanel({ contenthash }: { contenthash: Hex }) {
         <label className="flex flex-col gap-1 text-sm font-semibold">
           Your report
           <textarea
-            className={`${field} min-h-32 py-2 font-normal`}
+            className={`${field} min-h-32 py-2 font-normal disabled:opacity-60`}
             value={text}
             onChange={(e) => onText(e.target.value)}
             spellCheck={false}
-            disabled={working || phase.k === 'sent'}
+            disabled={working || phase.k === 'sent' || fileSource}
           />
         </label>
         <label className="flex flex-col gap-1 text-sm font-semibold">
           Or a report file
           <input ref={fileInput} type="file" className="text-sm font-normal" onChange={(e) => onFile(e.target.files?.[0])} disabled={working || phase.k === 'sent'} />
         </label>
+        {fileSource && !working && phase.k !== 'sent' && (
+          <button type="button" className={`${btn2} self-start`} onClick={removeFile}>
+            Remove the file
+          </button>
+        )}
         <div aria-live="polite" className="flex flex-col gap-1 text-sm">
           {report.error ? (
             <span role="alert" className={errorText}>
@@ -386,12 +460,29 @@ function ClaimPanel({ contenthash }: { contenthash: Hex }) {
               Hashing {report.name}…
             </span>
           ) : report.hash ? (
-            <>
-              <span className="text-muted">
-                {report.source === 'file' ? `${report.name} · ` : 'The exact text above (UTF-8) · '}hashed in your browser, never uploaded
-              </span>
-              <code className="break-all font-mono text-xs">{report.hash}</code>
-            </>
+            <dl className="m-0 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+              <dt className="text-muted">Report hash</dt>
+              <dd className="m-0">
+                <span className="text-muted">
+                  {report.source === 'file' ? `${report.name} · ` : 'The exact text above (UTF-8) · '}hashed in your browser, never uploaded
+                </span>
+                <code className="block break-all font-mono text-xs">{report.hash}</code>
+              </dd>
+              <dt className="text-muted">Salt</dt>
+              <dd className="m-0">
+                <code className="block break-all font-mono text-xs">{report.salt}</code>
+                <span className="text-xs text-muted">Random, drawn for this report. Keep it: it is in the claim receipt you download after filing.</span>
+              </dd>
+              {preview && (
+                <>
+                  <dt className="text-muted">Commitment</dt>
+                  <dd className="m-0">
+                    <code className="block break-all font-mono text-xs">{preview}</code>
+                    <span className="text-xs text-muted">For {w.address ? short(w.address) : ''}; recomputed for the account your wallet sends from.</span>
+                  </dd>
+                </>
+              )}
+            </dl>
           ) : (
             <span className="text-muted">Write the report or pick its file. It is hashed in your browser and never uploaded.</span>
           )}
@@ -404,7 +495,7 @@ function ClaimPanel({ contenthash }: { contenthash: Hex }) {
         <button type="button" className={`${btn} self-start`} onClick={file} disabled={!canFile}>
           File claim on Arbitrum
         </button>
-        <span className="text-sm text-muted">No deposit. You'll be paid to this wallet if the claim is accepted.</span>
+        <span className="text-sm text-muted">No deposit. You'll be paid to this wallet if the claim is accepted. File first, then send the report.</span>
       </div>
       {phase.k === 'simulating' && (
         <p role="status" className="m-0 text-muted">
@@ -422,22 +513,31 @@ function ClaimPanel({ contenthash }: { contenthash: Hex }) {
         </p>
       )}
       {phase.k === 'sent' && (
-        <div role="status" className="flex flex-col gap-1 rounded-xl bg-[#E3F6EC] p-4 text-sm text-[#0B5A33] dark:bg-[#0B3D24] dark:text-[#B7EFCF]">
+        <div role="status" className="flex flex-col gap-2 rounded-xl bg-[#E3F6EC] p-4 text-sm text-[#0B5A33] dark:bg-[#0B3D24] dark:text-[#B7EFCF]">
           <strong>Claim sent.</strong>
           <a href={`https://arbiscan.io/tx/${phase.tx}`} target="_blank" rel="noopener noreferrer">
             View the transaction on Arbiscan
           </a>
-          <span>Entmoot's index lists it after its next refresh. Send your report to the security contact if you haven't yet.</span>
-          <button
-            type="button"
-            className={`${btn2} self-start`}
-            onClick={() => {
-              onText('');
-              setPhase({ k: 'idle' });
-            }}
-          >
-            File another claim
-          </button>
+          <span>
+            Now download your claim receipt (release, your address, the salt and both hashes) and send it with the report privately to the security
+            contact. Without the salt the pool owner can't match your report to the claim. Entmoot's index lists the claim after its next refresh.
+          </span>
+          <span className="flex flex-wrap gap-3">
+            <button type="button" className={btn2} onClick={() => downloadReceipt(phase.receipt)}>
+              Download claim receipt
+            </button>
+            <button
+              type="button"
+              className={btn2}
+              onClick={() => {
+                onText('');
+                removeFile();
+                setPhase({ k: 'idle' });
+              }}
+            >
+              File another claim
+            </button>
+          </span>
         </div>
       )}
     </div>

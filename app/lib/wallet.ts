@@ -74,7 +74,8 @@ export const bountyPoolAbi = parseAbi([
   'error EmptyEvidence()',
 ]);
 
-export type ClaimArgs = { pool: Address; releaseHash: Hex; evidenceHash: Hex };
+/** `claimant` is the account the evidence commitment names (reviews/evidence.ts); it must be the sending account. */
+export type ClaimArgs = { pool: Address; claimant: Address; releaseHash: Hex; evidenceHash: Hex };
 /** Files `BountyPool.claim(releaseHash, evidenceHash)` from the connected wallet, on Arbitrum One only. */
 export type BountyClaimer = {
   /** Runs the claim as an eth_call from the connected account; rejects with the contract's revert. */
@@ -85,18 +86,23 @@ export type BountyClaimer = {
 
 /**
  * Both refuse unless the wallet is on Arbitrum One (getConnectorClient's chain check, and the wallet's chain is
- * asserted again when sending): the chain is never switched for you.
+ * asserted again when sending): the chain is never switched for you. Both also refuse unless the wallet's account
+ * is the claimant the commitment names, so a commitment for one account is never simulated or sent from another.
  */
 export function claimerOf(cfg: Config): BountyClaimer {
   const call = (a: ClaimArgs) => ({ address: a.pool, abi: bountyPoolAbi, functionName: 'claim' as const, args: [a.releaseHash, a.evidenceHash] as const });
-  const client = () => getConnectorClient(cfg, { chainId: arbitrum.id });
+  const client = async (a: ClaimArgs) => {
+    const c = await getConnectorClient(cfg, { chainId: arbitrum.id });
+    if (c.account.address.toLowerCase() !== a.claimant.toLowerCase()) throw new Error('The wallet account changed; nothing was sent.');
+    return c;
+  };
   return {
     simulate: async (a) => {
-      const c = await client();
+      const c = await client(a);
       await simulateContract(c, { ...call(a), account: c.account, chain: arbitrum });
     },
     send: async (a) => {
-      const c = await client();
+      const c = await client(a);
       return writeContract(c, { ...call(a), account: c.account, chain: arbitrum });
     },
   };

@@ -14,6 +14,7 @@ import { type Release, loadRelease } from '../../agents/reviewer/release.ts';
 import { runHunter } from '../../agents/hunter/main.ts';
 import { type ScanDeps, newScanState, scanOnce } from '../../agents/hunter/scan.ts';
 import { SEVERITY } from '../../reviews/abi.ts';
+import { evidenceCommitment } from '../../reviews/evidence.ts';
 import { releaseHash } from '../../reviews/read.ts';
 
 const OUT = join(import.meta.dirname, '../../contracts/out');
@@ -117,7 +118,7 @@ afterAll(async () => {
 });
 
 describe('hunter', () => {
-  it('files one claim with the keccak256 of the report for an old CVE in a covered release', async () => {
+  it('files one claim with the salted, claimant-bound commitment to the report for an old CVE in a covered release', async () => {
     const { contenthash, at, block } = await attested(APPROVED);
     const { d, out, logs } = deps({ live: true, checkVulns: vulnsPublished(at - 86400) });
     const before = await claimCount();
@@ -129,10 +130,17 @@ describe('hunter', () => {
     const c = await claimAt(before);
     expect(c.releaseHash).toBe(rh);
     expect(c.claimant.toLowerCase()).toBe(hunter.address.toLowerCase());
-    expect(c.evidenceHash).toBe(keccak256(bytes));
-    expect(res.filter((r) => r.releaseHash === rh)).toMatchObject([{ action: 'claimed', evidenceHash: keccak256(bytes) }]);
+    // R17: the commitment binds the claimant and a salt saved next to the report, never logged
+    const receipt = JSON.parse(readFileSync(join(out, `${rh}.claim.json`), 'utf8'));
+    expect(receipt).toMatchObject({ releaseHash: rh, claimant: hunter.address, reportHash: keccak256(bytes), pool, chainId: 42161 });
+    expect(receipt.salt).toMatch(/^0x[0-9a-f]{64}$/);
+    const commitment = evidenceCommitment(hunter.address, receipt.salt, bytes);
+    expect(receipt.evidenceHash).toBe(commitment);
+    expect(c.evidenceHash).toBe(commitment);
+    expect(res.filter((r) => r.releaseHash === rh)).toMatchObject([{ action: 'claimed', evidenceHash: commitment }]);
     expect(bytes.toString()).toContain('CVE-2020-0001');
     expect(logs.join('\n')).not.toContain('CVE-2020-0001 in libfoo'); // the report is never printed
+    expect(logs.join('\n')).not.toContain(receipt.salt.slice(2));
   });
 
   it('does not claim twice for the same release', async () => {
