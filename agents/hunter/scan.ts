@@ -15,6 +15,8 @@ const PASS = 0;
 
 const DEFAULT_CHUNK = 50_000n;
 
+const FINAL_REVERTS = new Set(['NotCovered', 'EmptyEvidence']);
+
 /** Transient failures a release may have before the hunter gives up on it. */
 export const MAX_ATTEMPTS = 5;
 
@@ -99,7 +101,9 @@ export async function scanOnce(d: ScanDeps, fromBlock: bigint): Promise<ScanResu
     }
     try {
       const r = await scanRelease(d, rh, contenthash, [...agents], now);
-      if (r.action === 'incomplete') state.terminal.set(rh, 'incomplete');
+      // Terminal outcomes are not rescanned; a release that completed a scan starts over on failures.
+      if (r.action === 'incomplete' || r.action === 'claim-would-revert') state.terminal.set(rh, r.action);
+      state.attempts.delete(rh);
       results.push(r);
     } catch (e) {
       // Transient (RPC, OSV, network, scanner crash): retry on the next poll, a bounded number of times.
@@ -177,7 +181,11 @@ async function scanRelease(d: ScanDeps, rh: Hex, contenthash: Hex, agents: bigin
   try {
     ({ request } = await simulateContract(client, { address: a.pool, abi: CLAIM_ABI, functionName: 'claim', args: [rh, evidenceHash], account: d.claimer } as any));
   } catch (e: any) {
-    d.log(`claim-would-revert for ${summary}: ${errText(e?.cause?.data?.errorName ? `${e.cause.data.errorName}: ${e.shortMessage}` : (e?.shortMessage ?? e))}`);
+    const reason = e?.cause?.data?.errorName ?? e?.data?.errorName;
+    // Reverts that cannot change (not covered any more, empty evidence) are final; anything else (paused pool,
+    // RPC error) is transient and goes through the per-release retry counter.
+    if (!FINAL_REVERTS.has(reason)) throw new Error(`claim simulation failed: ${errText(e?.shortMessage ?? e)}`);
+    d.log(`claim-would-revert for ${summary}: ${reason}`);
     return { releaseHash: rh, action: 'claim-would-revert', evidenceHash };
   }
   const txHash = await writeContract(client, request as any);

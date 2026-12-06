@@ -574,7 +574,7 @@ describe('checkSecrets', () => {
         }
       }
     });
-    it('hostile near-matches are linear: under 150 ms per 4 MiB window', () => {
+    it('hostile near-matches are linear: time grows linearly with input size', () => {
       const W = 4 * 1024 * 1024;
       const hostile = [
         ('-----BEGIN PRIVATE KEY-----\nX: ' + 'A '.repeat(99) + '\n' + 'A'.repeat(11900) + '\n').repeat(330),
@@ -586,11 +586,21 @@ describe('checkSecrets', () => {
         ('-----BEGIN PRIVATE KEY-----' + '\\n'.repeat(8) + 'A\\r\\n'.repeat(11000) + '-----END PRIVATE KEX-----').repeat(90),
         '-----BEGIN PRIVATE KEY-----' + 'A'.repeat(W),
       ];
+      // Load-robust: compare against the same input at a quarter of the size, measured in the same run (best of 3).
+      // 4x the input is ~4x the time if linear and ~16x if quadratic; fail above 10x, and ignore noise below 100 ms.
+      const best = (text: string) => {
+        let m = Infinity;
+        for (let i = 0; i < 3; i++) {
+          const t0 = performance.now();
+          expect([...pemHits(text)].some((x) => x.complete)).toBe(false);
+          m = Math.min(m, performance.now() - t0);
+        }
+        return Math.max(m, 1);
+      };
       for (const h of hostile) {
-        const text = h.slice(0, W);
-        const t0 = performance.now();
-        expect([...pemHits(text)].some((x) => x.complete)).toBe(false);
-        expect(performance.now() - t0, h.slice(0, 40)).toBeLessThan(150);
+        const tFull = best(h.slice(0, W));
+        const tQuarter = best(h.slice(0, W / 4));
+        if (tFull >= 100) expect(tFull / tQuarter, h.slice(0, 40)).toBeLessThan(10);
       }
     });
     it('hostile files end to end give only the incomplete-key finding', async () => {

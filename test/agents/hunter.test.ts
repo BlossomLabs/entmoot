@@ -5,14 +5,14 @@ import { createServer as netServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Instance } from 'prool';
-import { type Abi, type Address, type Hex, createTestClient, http, keccak256, publicActions, walletActions } from 'viem';
+import { type Abi, type Address, type Hex, createClient, createTestClient, custom, http, keccak256, publicActions, toFunctionSelector, walletActions } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { arbitrum } from 'viem/chains';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Finding } from '../../agents/reviewer/checks/report.ts';
 import { type Release, loadRelease } from '../../agents/reviewer/release.ts';
 import { runHunter } from '../../agents/hunter/main.ts';
-import { type ScanDeps, scanOnce } from '../../agents/hunter/scan.ts';
+import { type ScanDeps, newScanState, scanOnce } from '../../agents/hunter/scan.ts';
 import { SEVERITY } from '../../reviews/abi.ts';
 import { releaseHash } from '../../reviews/read.ts';
 
@@ -311,7 +311,6 @@ describe('hunter', () => {
   });
 
   describe('main --once', () => {
-    const envFor = (from: bigint) => ({ RPC_URL_ARB: 'http://unused', REVIEW_REGISTRY: registry, BOUNTY_POOL: pool, REVIEW_FROM_BLOCK: String(from) });
 
     it('one dry-run cycle sends nothing, prints the would-claim line and advances the cursor', async () => {
       const { contenthash, at, block } = await attested(APPROVED);
@@ -342,6 +341,119 @@ describe('hunter', () => {
 
     it('refuses --live without --yes', async () => {
       await expect(runHunter(['--live', '--once'], envFor(0n), { client: chain })).rejects.toThrow('--yes');
+    });
+  });
+
+  const envFor = (from: bigint, stateFile = join(deps().out, 'state.json')) => ({ RPC_URL_ARB: 'http://unused', REVIEW_REGISTRY: registry, BOUNTY_POOL: pool, REVIEW_FROM_BLOCK: String(from), HUNTER_STATE_FILE: stateFile });
+
+  const CLAIM_SELECTOR = toFunctionSelector('function claim(bytes32,bytes32)');
+  /** A client over the anvil chain whose requests can be intercepted. */
+  const proxied = (intercept: (method: string, params: any, real: () => Promise<any>) => Promise<any>) =>
+    createClient({ chain: arbitrum, transport: custom({ request: async ({ method, params }: any) => intercept(method, params, () => chain.request({ method, params })) }) });
+
+  it('a non-final simulated revert is transient: counted, retried, gave-up after 5', async () => {
+    const { contenthash, at, block } = await attested(APPROVED);
+    const client = proxied(async (m, p, real) => {
+      if (m === 'eth_call' && p[0]?.data?.startsWith(CLAIM_SELECTOR)) throw new Error('pool is paused');
+      return real();
+    });
+    const state = newScanState();
+    const { d } = deps({ live: true, client, state, checkVulns: vulnsPublished(at - 86400) });
+    const rh = releaseHash(contenthash);
+    const actions: string[] = [];
+    for (let i = 0; i < 6; i++) actions.push((await scanOnce(d, block)).find((r) => r.releaseHash === rh)!.action);
+    expect(actions).toEqual(['scan-failed', 'scan-failed', 'scan-failed', 'scan-failed', 'gave-up', 'gave-up']);
+  });
+
+  it('a final simulated revert (NotCovered) is terminal and does not hold the cursor', async () => {
+    const { contenthash, block } = await attested(APPROVED);
+    const state = newScanState();
+    const { d } = deps({
+      live: true,
+      state,
+      checkVulns: async (_r, atDate) => {
+        await chain.increaseTime({ seconds: 91 * 86400 });
+        await chain.mine({ blocks: 1 });
+        return [vuln(Math.floor(atDate.getTime() / 1000) - 86400)];
+      },
+    });
+    const rh = releaseHash(contenthash);
+    expect((await scanOnce(d, block)).find((r) => r.releaseHash === rh)!.action).toBe('claim-would-revert');
+    expect(state.terminal.get(rh)).toBe('claim-would-revert');
+    expect(state.attempts.get(rh)).toBeUndefined();
+  });
+
+  it('clears the attempt counter on success: fail, succeed, fail leaves 1', async () => {
+    const { contenthash, block } = await attested(APPROVED);
+    const rh = releaseHash(contenthash);
+    const state = newScanState();
+    let mode: 'fail' | 'ok' = 'fail';
+    const { d } = deps({ state, checkVulns: async () => { if (mode === 'fail') throw new Error('osv down'); return []; } });
+    await scanOnce(d, block);
+    expect(state.attempts.get(rh)).toBe(1);
+    mode = 'ok';
+    await scanOnce(d, block);
+    expect(state.attempts.has(rh)).toBe(false);
+    mode = 'fail';
+    state.terminal.delete(rh);
+    await scanOnce(d, block);
+    expect(state.attempts.get(rh)).toBe(1);
+  });
+
+  it('reports claim-reverted with the tx hash when the mined claim has a reverted receipt', async () => {
+    const { contenthash, at, block } = await attested(APPROVED);
+    let sent: string | undefined;
+    const client = proxied(async (m, p, real) => {
+      const r = await real();
+      if (m === 'eth_sendRawTransaction') sent = r;
+      if (m === 'eth_getTransactionReceipt' && r && r.transactionHash === sent) return { ...r, status: '0x0' };
+      return r;
+    });
+    const { d, logs } = deps({ live: true, client, checkVulns: vulnsPublished(at - 86400) });
+    const res = await scanOnce(d, block);
+    const r = res.find((x) => x.releaseHash === releaseHash(contenthash))!;
+    expect(r.action).toBe('claim-reverted');
+    expect(r.txHash).toBe(sent);
+    expect(logs.join('\n')).toContain(sent!);
+  });
+
+  describe('state file', () => {
+    it('restart resumes the cursor, attempts and terminal outcomes', async () => {
+      const A = await attested(APPROVED);
+      const B = await attested(APPROVED);
+      const stateFile = join(deps().out, 'state.json');
+      const env = envFor(A.block, stateFile);
+      const loads: Hex[] = [];
+      const run = (extra: Partial<Parameters<typeof runHunter>[2]> = {}) =>
+        runHunter(['--once'], env, {
+          client: chain,
+          outDir: deps().out,
+          log: () => {},
+          loadRelease: async (ch) => (loads.push(ch), release),
+          checkVulns: async () => {
+            if (loads[loads.length - 1] === B.contenthash) throw new Error('osv down');
+            return [];
+          },
+          checkSecrets: async () => (loads[loads.length - 1] === A.contenthash ? [{ check: 'secrets', severity: 'medium', title: 'Archive too large to scan', detail: 'x', file: 'a.tar', incomplete: true }] : []),
+          ...extra,
+        });
+      const r1 = await run();
+      expect(r1.from).toBe(A.block); // B failed: cursor held
+      expect(loads.filter((c) => c === A.contenthash)).toHaveLength(1);
+      loads.length = 0;
+      const r2 = await run(); // a fresh process: state comes from the file
+      expect(loads.filter((c) => c === A.contenthash)).toHaveLength(0); // terminal incomplete remembered
+      expect(loads.filter((c) => c === B.contenthash)).toHaveLength(1);
+      const saved = JSON.parse(readFileSync(stateFile, 'utf8'));
+      expect(saved.attempts).toContainEqual([releaseHash(B.contenthash), 2]);
+      expect(saved.terminal).toContainEqual([releaseHash(A.contenthash), 'incomplete']);
+      expect(r2.from).toBe(A.block);
+      // when nothing fails, the cursor advances and a later start resumes from it, whatever REVIEW_FROM_BLOCK says
+      const head = await chain.getBlockNumber();
+      const r3 = await run({ checkVulns: async () => [] });
+      expect(r3.from).toBe(head + 1n);
+      const r4 = await runHunter(['--once'], { ...env, REVIEW_FROM_BLOCK: '0' }, { client: chain, outDir: deps().out, log: () => {}, loadRelease: async () => release });
+      expect(r4.from).toBe(head + 1n);
     });
   });
 });
