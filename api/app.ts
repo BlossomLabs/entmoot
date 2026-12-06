@@ -21,6 +21,7 @@ const TYPES: Record<string, string> = {
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
   '.map': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
 };
 
 // The site must never be framed (clickjacking of the wallet buttons). Only frame-ancestors: a full CSP would have to

@@ -71,7 +71,7 @@ DAppNode colors (blues `#06D4E7` `#00B1F4` `#007DFC`, purple `#9333EA`/`#7A27D3`
 ## 9. Testing
 
 - Vitest + Testing Library for components and data hooks (mocked clients).
-- API routes tested with Hono's request helper; the RPC proxy's allowlist and redaction tested explicitly.
+- API routes tested with Hono's request helper; the API never proxies RPC (asserted by a 404 test).
 - One fork test: the Version page's data layer resolves a real package version end to end against a local L1/L2 setup (reuse the repo's e2e harness).
 - `deno check server.ts` and `typecheck` clean.
 
