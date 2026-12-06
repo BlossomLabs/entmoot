@@ -1,4 +1,5 @@
-// Bug-hunter entrypoint (bun). Dry-run by default: prints what it would claim and sends nothing.
+// Bug-hunter entrypoint (bun). Dry-run by default: prints what it would claim and sends nothing; a dry run reads the
+// state file but never advances or writes it.
 // `--live --yes` files claims. `--once` scans a single time and exits. Configuration is environment only:
 // RPC_URL_ARB, REVIEW_REGISTRY, BOUNTY_POOL, REVIEW_FROM_BLOCK (deployment block), HUNTER_KEY_FILE (live only),
 // IPFS_GATEWAY, POLL_SECONDS. The key is read from a file; keys and RPC URLs are never logged.
@@ -101,16 +102,17 @@ export async function runHunter(argv: string[], env: Env, o: RunOverrides = {}):
 
   let from = saved && saved.from > addresses.fromBlock ? saved.from : addresses.fromBlock;
   for (;;) {
-    const head = await getBlockNumber(client);
+    const head = await getBlockNumber(client, { cacheTime: 0 });
     try {
       const results = await scanOnce(deps, from);
       // Advance only when every release was handled, so failed scans are retried. Releases handled (including
       // clean ones) are not re-scanned afterwards, so advisories published later are not rechecked.
-      if (!results.some((r: ScanResult) => r.action === 'scan-failed')) from = head + 1n;
+      // A dry run never moves or saves the cursor, so a later --live run still sees the releases it previewed.
+      if (live && !results.some((r: ScanResult) => r.action === 'scan-failed')) from = head + 1n;
     } catch (e: any) {
       log(`scan error: ${redact(String(e?.message ?? e), secrets)}`);
     }
-    saveState(stateFile, from, state);
+    if (live) saveState(stateFile, from, state);
     if (once) return { from, state };
     await new Promise((r) => setTimeout(r, Number(env.POLL_SECONDS ?? 300) * 1000));
   }

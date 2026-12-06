@@ -15,7 +15,7 @@ contract DeployL2NamesTest is Test {
     using stdJson for string;
 
     string constant OK = "/test/fixtures/l2names-test.json";
-    string constant PLACEHOLDER = "/script/l2names.json";
+    string constant PLACEHOLDER = "/test/fixtures/l2names-placeholder.json";
     address constant SAFE = 0x00000000000000000000000000000000000000A1;
     address constant BOT = 0x00000000000000000000000000000000000000A2;
 
@@ -47,7 +47,8 @@ contract DeployL2NamesTest is Test {
             assertEq(uint8(d.root.getStatus(id)), uint8(IPermissionedRegistry.Status.RESERVED), labels[i]);
             assertEq(d.root.getExpiry(id), type(uint64).max, labels[i]);
             assertEq(
-                c.baseNode(), NameCoder.namehash(NameCoder.encode(string.concat(labels[i], ".dappnode.blossomlabs.eth")), 0)
+                c.baseNode(),
+                NameCoder.namehash(NameCoder.encode(string.concat(labels[i], ".dappnode.blossomlabs.eth")), 0)
             );
             assertEq(address(c.factory()), address(d.factory));
             assertTrue(c.isNamespaceAdmin(SAFE));
@@ -65,6 +66,14 @@ contract DeployL2NamesTest is Test {
         s.deploy(PLACEHOLDER, address(s));
     }
 
+    function test_deployL2Names_runRefusesOtherChains() public {
+        vm.setEnv("L2NAMES_CONFIG", OK);
+        vm.chainId(10);
+        DeployL2Names s = new DeployL2Names();
+        vm.expectRevert(bytes("DeployL2Names: chain must be Arbitrum One (42161) or a local anvil (31337)"));
+        s.run();
+    }
+
     function test_deployL2Names_runWritesDryrunFile() public {
         vm.setEnv("L2NAMES_CONFIG", OK);
         string memory path = string.concat(vm.projectRoot(), "/deployments/arbitrum.l2names.dryrun.json");
@@ -80,8 +89,8 @@ contract DeployL2NamesTest is Test {
 
     /// The namespaces are fixed in the script (`dnp`, `public`); the config carries no unused key for them.
     function test_deployL2Names_configHasOnlyReadKeys() public view {
-        string[2] memory files = [OK, PLACEHOLDER];
-        for (uint256 i; i < 2; ++i) {
+        string[3] memory files = [OK, PLACEHOLDER, "/script/l2names.json"];
+        for (uint256 i; i < files.length; ++i) {
             string memory j = vm.readFile(string.concat(vm.projectRoot(), files[i]));
             assertFalse(j.keyExists(".arb.namespaces"), files[i]);
             assertTrue(j.keyExists(".arb.baseName"), files[i]);

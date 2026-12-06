@@ -31,6 +31,10 @@ contract DeployReviews is Script {
     }
 
     function run() external {
+        require(
+            block.chainid == 42161 || block.chainid == 31337,
+            "DeployReviews: chain must be Arbitrum One (42161) or a local anvil (31337)"
+        );
         string memory cfg = vm.envOr("REVIEWS_CONFIG", string("/script/reviews.json"));
         vm.startBroadcast();
         (, address broadcaster,) = vm.readCallers();

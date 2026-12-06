@@ -8,6 +8,28 @@ import {UnruggableEnsResolver} from "../src/UnruggableEnsResolver.sol";
 
 /// Offline: the mainnet config (script/chains.json, Arbitrum only) with a stand-in verifier.
 contract DeployEnsResolverTest is Test {
+    function test_runNeedsL1Set() public {
+        vm.setEnv("L1", "");
+        DeployEnsResolver d = new DeployEnsResolver();
+        vm.expectRevert(bytes("DeployEnsResolver: set L1 (mainnet or sepolia) explicitly"));
+        d.run();
+    }
+
+    function test_runRefusesL1ThatIsNotTheChain() public {
+        vm.setEnv("L1", "mainnet");
+        vm.chainId(11155111);
+        DeployEnsResolver d = new DeployEnsResolver();
+        vm.expectRevert(bytes("DeployEnsResolver: L1 does not match the RPC's chain id"));
+        d.run();
+        vm.setEnv("L1", "sepolia");
+        vm.chainId(1);
+        vm.expectRevert(bytes("DeployEnsResolver: L1 does not match the RPC's chain id"));
+        d.run();
+        vm.setEnv("L1", "holesky");
+        vm.expectRevert(bytes("DeployEnsResolver: unknown L1"));
+        d.run();
+    }
+
     function test_deployEnsResolver_mainnetLinkedAndSized() public {
         address[] memory v = new address[](1);
         v[0] = address(0xB1);

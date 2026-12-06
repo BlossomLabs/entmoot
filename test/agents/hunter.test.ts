@@ -1,6 +1,6 @@
 // Bug-hunter: a local anvil (chain id 42161) with the real ReviewRegistry and BountyPool artifacts.
 // Release loading, checkVulns and checkSecrets are injected fixtures; no network, no real scanners.
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as netServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -222,12 +222,14 @@ describe('hunter', () => {
   });
 
   it('ignores info findings and severities the pool does not pay (medium cap 0)', async () => {
-    const { block } = await attested(APPROVED);
+    const { contenthash, block } = await attested(APPROVED);
     const info: Finding = { check: 'vulns', severity: 'info', title: 'unverified', detail: 'x' };
     const med: Finding = { check: 'secrets', severity: 'medium', title: 'weak', detail: 'x' };
+    const low: Finding = { check: 'vulns', severity: 'low', title: 'CVE-2020-0002 in libmed 1.0', detail: 'x' };
     const before = await claimCount();
-    await scanOnce(deps({ live: true, checkVulns: async () => [info], checkSecrets: async () => [med] }).d, block);
+    const res = await scanOnce(deps({ live: true, checkVulns: async () => [info, low], checkSecrets: async () => [med] }).d, block);
     expect(await claimCount()).toBe(before);
+    expect(res.find((r) => r.releaseHash === releaseHash(contenthash))?.action).toBe('clean');
   });
 
   it.each([
@@ -312,30 +314,49 @@ describe('hunter', () => {
 
   describe('main --once', () => {
 
-    it('one dry-run cycle sends nothing, prints the would-claim line and advances the cursor', async () => {
+    it('one dry-run cycle sends nothing, prints the would-claim line, never advances the cursor and writes no state file', async () => {
       const { contenthash, at, block } = await attested(APPROVED);
       const { d, logs, out } = deps();
+      const stateFile = join(out, 'dry-state.json');
       const before = await claimCount();
-      const head = await chain.getBlockNumber();
-      const { from } = await runHunter(['--once'], envFor(block), { client: chain, outDir: out, log: (m) => logs.push(m), loadRelease: d.loadRelease, checkVulns: vulnsPublished(at - 86400), checkSecrets: async () => [] });
+      const { from } = await runHunter(['--once'], envFor(block, stateFile), { client: chain, outDir: out, log: (m) => logs.push(m), loadRelease: d.loadRelease, checkVulns: vulnsPublished(at - 86400), checkSecrets: async () => [] });
       expect(await claimCount()).toBe(before);
       expect(logs.join('\n')).toContain(`would claim ${releaseHash(contenthash)}`);
-      expect(from).toBe(head + 1n);
+      expect(from).toBe(block);
+      expect(existsSync(stateFile)).toBe(false);
+    });
+
+    it('dry run then --live on the same state file files the claim', async () => {
+      const { contenthash, at, block } = await attested(APPROVED);
+      const { d, out } = deps();
+      const stateFile = join(out, 'state.json');
+      const keyFile = join(out, 'hunter.key');
+      writeFileSync(keyFile, HUNTER_KEY, { mode: 0o600 });
+      const env = { ...envFor(block, stateFile), HUNTER_KEY_FILE: keyFile };
+      const o = { client: chain, outDir: out, log: () => {}, loadRelease: d.loadRelease, checkVulns: vulnsPublished(at - 86400), checkSecrets: async () => [] };
+      const before = await claimCount();
+      await runHunter(['--once'], env, o);
+      expect(await claimCount()).toBe(before);
+      expect(existsSync(stateFile)).toBe(false);
+      await runHunter(['--live', '--yes', '--once'], env, o);
+      expect(await claimCount()).toBe(before + 1);
+      expect((await claimAt(before)).releaseHash).toBe(releaseHash(contenthash));
+      expect(existsSync(stateFile)).toBe(true);
     });
 
     it('an incomplete release is terminal and does not hold the cursor', async () => {
       const { block } = await attested(APPROVED);
       const { logs, out } = deps();
       const big: Finding = { check: 'secrets', severity: 'medium', title: 'Archive too large to scan', detail: 'x', file: 'a.tar', incomplete: true };
-      const head = await chain.getBlockNumber();
-      const { from } = await runHunter(['--once'], envFor(block), { client: chain, outDir: out, log: (m) => logs.push(m), loadRelease: async () => release, checkSecrets: async () => [big] });
+      const head = await chain.getBlockNumber({ cacheTime: 0 });
+      const { from } = await runHunter(LIVE, liveEnvFor(block), { client: chain, outDir: out, log: (m) => logs.push(m), loadRelease: async () => release, checkVulns: async () => [], checkSecrets: async () => [big] });
       expect(from).toBe(head + 1n);
     });
 
     it('keeps the cursor when a scan fails so it is retried', async () => {
       const { block } = await attested(APPROVED);
       const { logs, out } = deps();
-      const { from } = await runHunter(['--once'], envFor(block), { client: chain, outDir: out, log: (m) => logs.push(m), loadRelease: async () => release, checkVulns: async () => { throw new Error('boom'); } });
+      const { from } = await runHunter(LIVE, liveEnvFor(block), { client: chain, outDir: out, log: (m) => logs.push(m), loadRelease: async () => release, checkVulns: async () => { throw new Error('boom'); } });
       expect(from).toBe(block);
     });
 
@@ -345,6 +366,13 @@ describe('hunter', () => {
   });
 
   const envFor = (from: bigint, stateFile = join(deps().out, 'state.json')) => ({ RPC_URL_ARB: 'http://unused', REVIEW_REGISTRY: registry, BOUNTY_POOL: pool, REVIEW_FROM_BLOCK: String(from), HUNTER_STATE_FILE: stateFile });
+  /** envFor plus a hunter key file, for `--live --yes` runs (only a live run advances and saves the cursor). */
+  const liveEnvFor = (from: bigint, stateFile = join(deps().out, 'state.json')) => {
+    const keyFile = join(deps().out, 'hunter.key');
+    writeFileSync(keyFile, HUNTER_KEY, { mode: 0o600 });
+    return { ...envFor(from, stateFile), HUNTER_KEY_FILE: keyFile };
+  };
+  const LIVE = ['--live', '--yes', '--once'];
 
   const CLAIM_SELECTOR = toFunctionSelector('function claim(bytes32,bytes32)');
   /** A client over the anvil chain whose requests can be intercepted. */
@@ -422,10 +450,10 @@ describe('hunter', () => {
       const A = await attested(APPROVED);
       const B = await attested(APPROVED);
       const stateFile = join(deps().out, 'state.json');
-      const env = envFor(A.block, stateFile);
+      const env = liveEnvFor(A.block, stateFile);
       const loads: Hex[] = [];
       const run = (extra: Partial<Parameters<typeof runHunter>[2]> = {}) =>
-        runHunter(['--once'], env, {
+        runHunter(LIVE, env, {
           client: chain,
           outDir: deps().out,
           log: () => {},
@@ -449,10 +477,10 @@ describe('hunter', () => {
       expect(saved.terminal).toContainEqual([releaseHash(A.contenthash), 'incomplete']);
       expect(r2.from).toBe(A.block);
       // when nothing fails, the cursor advances and a later start resumes from it, whatever REVIEW_FROM_BLOCK says
-      const head = await chain.getBlockNumber();
+      const head = await chain.getBlockNumber({ cacheTime: 0 });
       const r3 = await run({ checkVulns: async () => [] });
       expect(r3.from).toBe(head + 1n);
-      const r4 = await runHunter(['--once'], { ...env, REVIEW_FROM_BLOCK: '0' }, { client: chain, outDir: deps().out, log: () => {}, loadRelease: async () => release });
+      const r4 = await runHunter(LIVE, { ...env, REVIEW_FROM_BLOCK: '0' }, { client: chain, outDir: deps().out, log: () => {}, loadRelease: async () => release });
       expect(r4.from).toBe(head + 1n);
     });
   });

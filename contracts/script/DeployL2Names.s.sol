@@ -42,6 +42,10 @@ contract DeployL2Names is Script {
     }
 
     function run() external {
+        require(
+            block.chainid == 42161 || block.chainid == 31337,
+            "DeployL2Names: chain must be Arbitrum One (42161) or a local anvil (31337)"
+        );
         string memory cfg = vm.envOr("L2NAMES_CONFIG", string("/script/l2names.json"));
         vm.startBroadcast();
         (, address broadcaster,) = vm.readCallers();
@@ -67,7 +71,9 @@ contract DeployL2Names is Script {
         address[] memory admins = json.readAddressArray(".arb.namespaceAdmins");
         require(admins.length > 0, "DeployL2Names: no namespace admins in script/l2names.json");
         for (uint256 i; i < admins.length; ++i) {
-            require(admins[i] != address(0), "DeployL2Names: namespace admin is a placeholder; fill in script/l2names.json");
+            require(
+                admins[i] != address(0), "DeployL2Names: namespace admin is a placeholder; fill in script/l2names.json"
+            );
         }
 
         d.resolverImplementation = new FixedPermissionedResolver(admins[0]);
@@ -84,9 +90,10 @@ contract DeployL2Names is Script {
         returns (PackageController c)
     {
         c = new PackageController(d.factory, NameCoder.encode(string.concat(label, ".", baseName)), admins);
-        d.root.register(
-            label, address(0), IRegistry(address(c.registry())), address(c.namespaceResolver()), 0, NEVER_EXPIRES
-        );
+        d.root
+            .register(
+                label, address(0), IRegistry(address(c.registry())), address(c.namespaceResolver()), 0, NEVER_EXPIRES
+            );
     }
 
     function _deploymentPath() internal view returns (string memory) {

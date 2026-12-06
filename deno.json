@@ -7,7 +7,7 @@
   "tasks": {
     "gateway": "deno run --env-file=.env --allow-net --allow-env --allow-read gateway/main.ts",
     "check:gateway": "deno check gateway/main.ts",
-    "mirror": "deno run --env-file=.env --allow-net --allow-env --allow-read --unstable-cron mirror/main.ts",
+    "mirror": "deno run --env-file=.env --allow-net --allow-env --allow-read --unstable-cron --unstable-kv mirror/main.ts",
     "check:mirror": "deno check mirror/main.ts",
     "dev": {
       "dependencies": [

@@ -41,11 +41,12 @@ const counter = (b: Budget) =>
     },
   });
 
-export type Decompress = (src: string, dest: string, budget: Budget) => Promise<void>;
+/** `signal` kills the decompressor when it aborts. */
+export type Decompress = (src: string, dest: string, budget: Budget, signal?: AbortSignal) => Promise<void>;
 
 /** `xz -dc` with an argument array; nothing from the archive reaches a shell. Bounded in memory and time. */
-export const decompressXzWithBinary: Decompress = async (src, dest, budget) => {
-  const child = spawn('xz', ['-dc', '--memlimit-decompress=512MiB', '--', src], { stdio: ['ignore', 'pipe', 'ignore'], timeout: TOOL_TIMEOUT_MS });
+export const decompressXzWithBinary: Decompress = async (src, dest, budget, signal) => {
+  const child = spawn('xz', ['-dc', '--memlimit-decompress=512MiB', '--', src], { stdio: ['ignore', 'pipe', 'ignore'], timeout: TOOL_TIMEOUT_MS, signal });
   const exited = new Promise<void>((ok, fail) => {
     child.on('error', fail);
     child.on('close', (code) => (code === 0 ? ok() : fail(new Error(`xz exited with code ${code}`))));
@@ -59,13 +60,13 @@ export const decompressXzWithBinary: Decompress = async (src, dest, budget) => {
 };
 
 /** Returns a path to a plain tar for `archive`, decompressing into `dest` when needed. */
-export async function toPlainTar(archive: string, dest: string, budget: Budget, xz: Decompress): Promise<string> {
+export async function toPlainTar(archive: string, dest: string, budget: Budget, xz: Decompress, signal?: AbortSignal): Promise<string> {
   if (/\.(tar\.xz|txz)$/i.test(archive)) {
-    await xz(archive, dest, budget);
+    await xz(archive, dest, budget, signal);
     return dest;
   }
   if (/\.(tar\.gz|tgz)$/i.test(archive)) {
-    await gunzipTo(archive, dest, budget);
+    await gunzipTo(archive, dest, budget, signal);
     return dest;
   }
   return archive;
@@ -89,8 +90,8 @@ export async function sniff(path: string): Promise<Sniffed> {
   }
 }
 
-export async function gunzipTo(src: string, dest: string, budget: Budget): Promise<void> {
-  await pipeline(createReadStream(src), createGunzip(), counter(budget), createWriteStream(dest));
+export async function gunzipTo(src: string, dest: string, budget: Budget, signal?: AbortSignal): Promise<void> {
+  await pipeline(createReadStream(src), createGunzip(), counter(budget), createWriteStream(dest), signal ? { signal } : {});
 }
 
 export type UnpackResult = {

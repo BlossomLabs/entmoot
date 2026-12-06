@@ -2,7 +2,8 @@ import type { Release } from '../release.ts';
 
 export type Finding = {
   check: 'manifest' | 'compose' | 'secrets' | 'vulns' | 'model';
-  severity: 'critical' | 'high' | 'medium' | 'info';
+  /** `low` and `info` never make the verdict `problems` (ruling R22). */
+  severity: 'critical' | 'high' | 'medium' | 'low' | 'info';
   title: string;
   detail: string;
   file?: string;
@@ -28,7 +29,7 @@ export type Report = {
   verdict: Verdict;
 };
 
-const ORDER: Finding['severity'][] = ['critical', 'high', 'medium', 'info'];
+const ORDER: Finding['severity'][] = ['critical', 'high', 'medium', 'low', 'info'];
 
 /** Strips control characters and collapses all whitespace (newlines included) to single spaces. */
 const oneLine = (v: unknown) =>
@@ -65,7 +66,7 @@ function normalise(f: Finding): Finding {
 export function buildReport(release: Release, findings: Finding[], modelReview: ModelReview): Report {
   const all = [...findings, ...(modelReview.findings ?? []).map(normalise)];
   const sorted = all.map((f, i) => [f, i] as const).sort((a, b) => ORDER.indexOf(a[0].severity) - ORDER.indexOf(b[0].severity) || a[1] - b[1]).map(([f]) => f);
-  const counts = { critical: 0, high: 0, medium: 0, info: 0 };
+  const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
   for (const f of sorted) counts[f.severity]++;
   const verdict: Verdict = counts.critical + counts.high + counts.medium > 0 ? 'problems' : 'pass';
   const { name, version } = release.manifest;
@@ -75,7 +76,7 @@ export function buildReport(release: Release, findings: Finding[], modelReview: 
     '',
     `Verdict: **${verdict === 'pass' ? 'Pass' : 'Problems'}**`,
     '',
-    `Findings: ${counts.critical} critical, ${counts.high} high, ${counts.medium} medium, ${counts.info} info`,
+    `Findings: ${counts.critical} critical, ${counts.high} high, ${counts.medium} medium, ${counts.low} low, ${counts.info} info`,
     '',
   ];
   const summary = oneLine(modelReview.summary);

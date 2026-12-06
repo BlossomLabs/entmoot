@@ -26,7 +26,11 @@ export type SecretOptions = {
   decompressXz?: Decompress;
   /** Files longer than this are only scanned up to it, with a medium finding. Default 512 MiB. */
   maxScanFileBytes?: number;
+  /** Stops the scan (rejecting with the signal's reason) when aborted: checked per file and per 4 MiB window. */
+  signal?: AbortSignal;
 };
+
+type ScanOptions = Required<Omit<SecretOptions, 'signal'>> & Pick<SecretOptions, 'signal'>;
 
 const WINDOW = 4 * 1024 * 1024;
 /** Overlap between windows: line secrets and the longest PEM block recognised (PEM_MAX_SPAN) fit inside it. */
@@ -93,6 +97,47 @@ function pemBody(mid: string): boolean {
   return rest.every((l) => PEM_BODY.test(l)) && rest.join('').replace(/[^A-Za-z0-9+/=]/g, '').length >= 64;
 }
 
+/** Source-file extensions where a bare PEM header is a parser or test constant (ruling R22). */
+const SOURCE_EXT = /\.(?:py|js|go|rs|c|h|java|rb)$/i;
+/**
+ * Install roots of language runtimes' library code (ruling R22), anchored at the image root: Python's dist- and
+ * site-packages, global node_modules, and node_modules directly under a conventional app root. A directory merely
+ * named like one elsewhere does not count.
+ */
+const LIBRARY_DIR = new RegExp(
+  '^(?:' +
+    [
+      String.raw`usr/lib/python3/dist-packages/`,
+      String.raw`usr/(?:local/)?lib/python3\.\d+/(?:site|dist)-packages/`,
+      String.raw`usr/(?:local/)?lib/node_modules/`,
+      String.raw`(?:app|usr/src/app|usr/app|home/node/app|opt/[^/]+)/node_modules/`,
+    ].join('|') +
+    ')',
+);
+/** Whether `path` is library source or under a library install root, where a bare BEGIN line is a parser or test constant. */
+export const headerLiteralPath = (path: string): boolean => SOURCE_EXT.test(path) || LIBRARY_DIR.test(path);
+
+/** Joins adjacent string literals: closing quote, an optional concatenation operator or comma, opening quote. */
+const LITERAL_JOIN = /["'`]\s*(?:(?:\+|\.\.?|&|\|\||,|\\)\s*)?[bru]{0,2}["'`]/gi;
+/** Header literals examined for a body per file; past this many the file is treated as having one (medium). */
+const MAX_BODY_CHECKS = 32;
+/** A run long enough to be (part of) a key body; pure hex (hashes) does not count. */
+const BASE64_RUN = /[A-Za-z0-9+/=]{64,}/g;
+/**
+ * Whether the text after a BEGIN line (up to PEM_MAX_SPAN) holds a key body once source syntax is removed: `\n` and
+ * `\r` escapes, adjacent-literal joins and concatenation operators, and the remaining quotes. A header literal with
+ * no such body is only downgraded in library code (ruling R22); with one, it stays medium wherever it is.
+ */
+export function keyBodyAfter(text: string, from: number): boolean {
+  const flat = text
+    .slice(from, from + PEM_MAX_SPAN)
+    .replace(/\\[nr]/g, '')
+    .replace(LITERAL_JOIN, '')
+    .replace(/["'`]/g, '');
+  for (const m of flat.matchAll(BASE64_RUN)) if (/[^0-9a-fA-F]/.test(m[0])) return true;
+  return false;
+}
+
 type PemHit = { start: number; end: number; complete: boolean };
 /**
  * PEM private keys in `text`: a complete one has BEGIN, a valid body and the matching END within PEM_MAX_SPAN; a
@@ -119,13 +164,16 @@ type FileHint = { path: string; exec: boolean };
  * and line only: the secret itself is never echoed. A file longer than `maxBytes` is scanned up to that limit and
  * reported as partially scanned.
  */
-async function scanFile(path: string, label: string, out: Finding[], seen: Set<string>, maxBytes: number, hint: FileHint): Promise<void> {
+async function scanFile(path: string, label: string, out: Finding[], seen: Set<string>, maxBytes: number, hint: FileHint, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   const st = await stat(path);
   if (!st.isFile()) return;
   const limit = Math.min(st.size, maxBytes);
   const fh = await open(path, 'r');
   let completeKey = false;
   let incompleteAt: number | undefined;
+  let incompleteBody = false;
+  let bodyChecks = 0;
   const add = (title: string, severity: Finding['severity'], detail: string) => {
     const key = `${label}\0${title}`;
     if (seen.has(key)) return;
@@ -138,6 +186,7 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
     let data: Range[] | undefined;
     let line = 1; // number of the first line of the current window
     for (let pos = 0; pos < limit; pos += WINDOW) {
+      signal?.throwIfAborted();
       const len = Math.min(WINDOW + OVERLAP, limit - pos);
       const buf = Buffer.alloc(len);
       const { bytesRead } = await fh.read(buf, 0, len, pos);
@@ -155,6 +204,7 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
         if (!last && hit.start >= WINDOW) break;
         if (!hit.complete) {
           incompleteAt ??= lineAt(hit.start);
+          if (!binary && !incompleteBody) incompleteBody = ++bodyChecks > MAX_BODY_CHECKS || keyBodyAfter(text, hit.end);
           continue;
         }
         const at = lineAt(hit.start);
@@ -172,35 +222,41 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
       line += bytes.subarray(0, Math.min(WINDOW, bytesRead)).reduce((n, c) => n + (c === 10 ? 1 : 0), 0);
     }
     // A BEGIN line with no complete key in a text file: maybe a key in a form not recognised. Never for binaries.
-    if (!binary && !completeKey && incompleteAt !== undefined) add('Possible private key (incomplete)', 'medium', `A private key BEGIN line at line ${incompleteAt} has no complete key after it (value not shown).`);
+    // With no key body after it, in library source or under a library install root, it is a parser or test
+    // constant: listed as info (ruling R22). A body after it (even split across literals) keeps it medium.
+    if (!binary && !completeKey && incompleteAt !== undefined) {
+      if (!incompleteBody && headerLiteralPath(hint.path)) add('Private key header (no key body)', 'info', `A private key BEGIN line at line ${incompleteAt} with no key body after it, in library source; usually a parser or test constant (value not shown).`);
+      else add('Possible private key (incomplete)', 'medium', `A private key BEGIN line at line ${incompleteAt} has no complete key after it (value not shown).`);
+    }
   } finally {
     await fh.close();
   }
   if (st.size > limit) out.push({ check: 'secrets', severity: 'medium', title: 'File partially scanned', detail: `${label} is ${st.size} bytes; only the first ${limit} were scanned.`, file: label, incomplete: true });
 }
 
-async function scanTree(dir: string, label: string, out: Finding[], seen: Set<string>, maxBytes: number, executables: Set<string>): Promise<void> {
-  for (const f of await walkFiles(dir, MAX_UNPACKED_FILES)) await scanFile(join(dir, f), `${label}${f}`, out, seen, maxBytes, { path: f, exec: executables.has(f) });
+async function scanTree(dir: string, label: string, out: Finding[], seen: Set<string>, maxBytes: number, executables: Set<string>, signal?: AbortSignal): Promise<void> {
+  for (const f of await walkFiles(dir, MAX_UNPACKED_FILES)) await scanFile(join(dir, f), `${label}${f}`, out, seen, maxBytes, { path: f, exec: executables.has(f) }, signal);
 }
 /** Fail closed: an archive that could not be scanned is a problem, not a pass. */
 const unscannable = (a: ImageArchive, why: string, file = a.name): Finding => ({ check: 'secrets', severity: 'medium', title: 'Unscannable archive', detail: `${file} was not scanned for secrets: ${why}`, file, incomplete: true });
 
 /** Unpacks a docker-save archive (and its layer tars) into `work` and scans every file. */
-async function scanArchive(a: ImageArchive, work: string, o: Required<SecretOptions>, out: Finding[], seen: Set<string>): Promise<void> {
+async function scanArchive(a: ImageArchive, work: string, o: ScanOptions, out: Finding[], seen: Set<string>): Promise<void> {
   const decompressBudget = new Budget(o.maxUnpackedBytes);
   const budget = new Budget(o.maxUnpackedBytes);
   const outer = join(work, 'outer');
-  const plain = await toPlainTar(a.path, join(work, 'plain.tar'), decompressBudget, o.decompressXz);
+  const plain = await toPlainTar(a.path, join(work, 'plain.tar'), decompressBudget, o.decompressXz, o.signal);
   const outerRes = await unpackTar(plain, outer, budget);
   reportUnpack(a, a.name, outerRes, out);
   let n = 0;
   for (const f of await walkFiles(outer, MAX_UNPACKED_FILES)) {
+    o.signal?.throwIfAborted();
     const p = join(outer, f);
     const label = `${a.name}!/${f}`;
     const kind = await sniff(p);
     const hint: FileHint = { path: f, exec: outerRes.executables.has(f) };
     if (kind === 'other') {
-      await scanFile(p, label, out, seen, o.maxScanFileBytes, hint);
+      await scanFile(p, label, out, seen, o.maxScanFileBytes, hint, o.signal);
       continue;
     }
     if (kind === 'unsupported') {
@@ -210,21 +266,22 @@ async function scanArchive(a: ImageArchive, work: string, o: Required<SecretOpti
     // A layer: unpack it (gunzip first when compressed) and scan its files. One level only.
     const layerTar = kind === 'gzip' ? join(work, `layer-${n}.tar`) : p;
     if (kind === 'gzip') {
-      await gunzipTo(p, layerTar, decompressBudget);
+      await gunzipTo(p, layerTar, decompressBudget, o.signal);
       const inner = await sniff(layerTar);
       if (inner === 'unsupported') {
         out.push(unscannable(a, 'a gzip blob wraps a format this tool cannot open.', label));
         continue;
       }
       if (inner !== 'tar') {
-        await scanFile(layerTar, label, out, seen, o.maxScanFileBytes, hint);
+        await scanFile(layerTar, label, out, seen, o.maxScanFileBytes, hint, o.signal);
         continue;
       }
     }
     const dest = join(work, `layer-${n++}`);
+    o.signal?.throwIfAborted();
     const layerRes = await unpackTar(layerTar, dest, budget);
     reportUnpack(a, label, layerRes, out);
-    await scanTree(dest, `${label}!/`, out, seen, o.maxScanFileBytes, layerRes.executables);
+    await scanTree(dest, `${label}!/`, out, seen, o.maxScanFileBytes, layerRes.executables, o.signal);
   }
 }
 
@@ -236,16 +293,17 @@ function reportUnpack(a: ImageArchive, label: string, r: UnpackResult, out: Find
 
 /** Secrets in the release's files and in the unpacked image layers. */
 export async function checkSecrets(r: Release, opts: SecretOptions = {}): Promise<Finding[]> {
-  const o = { maxUnpackedBytes: opts.maxUnpackedBytes ?? DEFAULT_MAX_UNPACKED_BYTES, decompressXz: opts.decompressXz ?? decompressXzWithBinary, maxScanFileBytes: opts.maxScanFileBytes ?? DEFAULT_MAX_SCAN_FILE_BYTES };
+  const o: ScanOptions = { maxUnpackedBytes: opts.maxUnpackedBytes ?? DEFAULT_MAX_UNPACKED_BYTES, decompressXz: opts.decompressXz ?? decompressXzWithBinary, maxScanFileBytes: opts.maxScanFileBytes ?? DEFAULT_MAX_SCAN_FILE_BYTES, signal: opts.signal };
   const out: Finding[] = [];
   const seen = new Set<string>();
   const archiveNames = new Set(r.archives.map((a) => a.name));
-  for (const f of r.files) if (!archiveNames.has(f)) await scanFile(join(r.dir, f), f, out, seen, o.maxScanFileBytes, { path: f, exec: false });
+  for (const f of r.files) if (!archiveNames.has(f)) await scanFile(join(r.dir, f), f, out, seen, o.maxScanFileBytes, { path: f, exec: false }, o.signal);
   for (const a of r.archives) {
     const work = await mkdtemp(join(tmpdir(), 'review-unpack-'));
     try {
       await scanArchive(a, work, o, out, seen);
     } catch (e: any) {
+      if (o.signal?.aborted) throw o.signal.reason;
       out.push(e instanceof BudgetError ? { check: 'secrets', severity: 'medium', title: 'Archive too large to scan', detail: `${a.name}: ${e.message}. It was not fully scanned.`, file: a.name, incomplete: true } : unscannable(a, String(e?.message ?? e).slice(0, 200)));
     } finally {
       await rm(work, { recursive: true, force: true });

@@ -23,7 +23,8 @@ import { type Abi, type Address, type Hex, bytesToHex, createTestClient, http, k
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { arbitrum } from 'viem/chains';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { createApp } from '../../../agents/reviewer/app.ts';
+import { assertFacilitatorSupportsNetwork, createApp } from '../../../agents/reviewer/app.ts';
+import { dryRunReview } from '../../../agents/reviewer/dryrun.ts';
 import { decodePaymentSignatureHeader } from '@x402/core/http';
 import { fetchRelease } from '../../../agents/reviewer/ipfs.ts';
 import { JobStore, envFileFindings } from '../../../agents/reviewer/jobs.ts';
@@ -253,7 +254,7 @@ function mocks(): Mocks {
 }
 
 async function makeApp(
-  o: { m?: Mocks; rpcUrl?: string; storeFile?: string; maxBytes?: number; reg?: Address; agentId?: bigint; client?: any; account?: any; minGasWei?: bigint; concurrency?: number; onRpc?: () => void; receiptTimeoutMs?: number; breakRpc?: { on: boolean; methods: string[] } } = {},
+  o: { m?: Mocks; rpcUrl?: string; storeFile?: string; maxBytes?: number; timeoutMs?: number; reg?: Address; agentId?: bigint; client?: any; account?: any; minGasWei?: bigint; concurrency?: number; onRpc?: () => void; receiptTimeoutMs?: number; breakRpc?: { on: boolean; methods: string[] } } = {},
 ) {
   const m = o.m ?? mocks();
   const x402 = new x402ResourceServer(new HTTPFacilitatorClient({ url: facilitatorUrl })).register('eip155:42161', new ExactEvmScheme());
@@ -290,6 +291,7 @@ async function makeApp(
       checks: m.checks,
       review: m.review,
       pin: m.pin,
+      timeoutMs: o.timeoutMs,
     },
     secrets: [url],
     minGasBalanceWei: o.minGasWei ?? 0n,
@@ -359,6 +361,26 @@ describe('name parsing', () => {
     for (const bad of ['prysm.dnp.dappnode.blossomlabs.eth', 'v1.prysm.other.dappnode.blossomlabs.eth', 'v1.prysm.dnp.dappnode.eth', 'a.b.v1.prysm.dnp.dappnode.blossomlabs.eth', 'v1.pr_ysm.dnp.dappnode.blossomlabs.eth']) {
       expect(parseName(bad)).toBeUndefined();
     }
+  });
+});
+
+describe('startup check of the x402 facilitator', () => {
+  const facilitatorListing = async (kinds: unknown[]) => {
+    const app = new Hono();
+    app.get('/supported', (c) => c.json({ kinds, extensions: [], signers: {} }));
+    const port = await freePort();
+    servers.push(serve({ fetch: app.fetch, port, hostname: '127.0.0.1' }));
+    const x402 = new x402ResourceServer(new HTTPFacilitatorClient({ url: `http://127.0.0.1:${port}` })).register('eip155:42161', new ExactEvmScheme());
+    await x402.initialize();
+    return x402;
+  };
+  it('refuses to start when the facilitator does not list exact on eip155:42161', async () => {
+    const x402 = await facilitatorListing([{ x402Version: 2, scheme: 'exact', network: 'eip155:8453' }]);
+    expect(() => assertFacilitatorSupportsNetwork(x402)).toThrow(/facilitator does not list the x402 v2 "exact" scheme on eip155:42161/);
+  });
+  it('accepts a facilitator that lists it', async () => {
+    const x402 = await facilitatorListing([{ x402Version: 2, scheme: 'exact', network: 'eip155:42161' }]);
+    expect(() => assertFacilitatorSupportsNetwork(x402)).not.toThrow();
   });
 });
 
@@ -706,6 +728,39 @@ describe('POST /review', () => {
   });
 });
 
+describe('review --dry-run', () => {
+  it('runs fetch, checks and model and prints the report; pins, attests and charges nothing', async () => {
+    const m = mocks();
+    const out: string[] = [];
+    const settled = fac.settle;
+    const dir = variant('clean', bumpDescription('dryrun'));
+    const car = await carOf(dir, releaseFiles(dir));
+    host(car);
+    const report = await dryRunReview(['review', '--dry-run', car.contenthash], { IPFS_GATEWAY: gateway }, { checks: m.checks, review: m.review, print: (t) => out.push(t) });
+    expect(report.verdict).toBe('pass');
+    expect(m.checks).toHaveBeenCalledTimes(1);
+    expect(m.review).toHaveBeenCalledTimes(1);
+    expect(m.pin).not.toHaveBeenCalled();
+    expect(fac.settle).toBe(settled);
+    expect((await attestation(car.contenthash)).timestamp).toBe(0n);
+    const text = out.join('\n');
+    expect(text).toContain('Verdict: **Pass**');
+    expect(text).toMatch(/dry run: not pinned, not attested, nothing paid/);
+  });
+  it('without ANTHROPIC_API_KEY the model review is skipped and said so', async () => {
+    const m = mocks();
+    const out: string[] = [];
+    const report = await dryRunReview(['review', '--dry-run', v29.contenthash], { IPFS_GATEWAY: gateway }, { checks: m.checks, print: (t) => out.push(t) });
+    expect(report.json.summary).toMatch(/model review skipped/i);
+    expect(m.review).not.toHaveBeenCalled();
+  });
+  it('refuses anything but `review --dry-run <contenthash>`', async () => {
+    const o = { checks: mocks().checks, print: () => {} };
+    await expect(dryRunReview(['review', v29.contenthash], { IPFS_GATEWAY: gateway }, o)).rejects.toThrow(/--dry-run/);
+    await expect(dryRunReview(['review', '--dry-run', '0x1234'], { IPFS_GATEWAY: gateway }, o)).rejects.toThrow(/contenthash/);
+  });
+});
+
 describe('job failures never attest', () => {
   it('a job that keeps crashing the service is failed after 2 attempts', async () => {
     const file = join(scratch(), 'jobs.json');
@@ -771,6 +826,86 @@ describe('job failures never attest', () => {
 
   it('a release over the download cap fails the job', async () => {
     await failing('toolarge', () => {}, { maxBytes: 2048 });
+  });
+
+  describe('job wall-clock timeout (REVIEW_JOB_TIMEOUT_MS)', () => {
+    const never = () => new Promise<never>(() => {});
+    async function timedOut(tag: string, setup: (m: Mocks) => void) {
+      const m = mocks();
+      setup(m);
+      const { app, store } = await makeApp({ m, timeoutMs: 400 });
+      const dir = variant('clean', bumpDescription(tag));
+      const car = await carOf(dir, releaseFiles(dir));
+      host(car);
+      const res = await post(app, { contenthash: car.contenthash }, await pay(await post(app, { contenthash: car.contenthash })));
+      expect(res.status).toBe(202);
+      const { jobId } = await res.json();
+      const started = Date.now();
+      const job = await waitJob(app, jobId, 10_000);
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(job.status).toBe('failed');
+      expect(job.error).toMatch(/timed out after 400 ms/);
+      expect(job.attestationTx).toBeUndefined();
+      expect((await attestation(car.contenthash)).timestamp).toBe(0n);
+      // recorded for a refund like any other failure: the settled payment stays on the failed job
+      expect(store.get(jobId)?.payment?.key).toBeTruthy();
+      expect(m.pin).not.toHaveBeenCalled();
+      return m;
+    }
+    it('checks that never finish fail the job at the deadline, no attest, payment kept for refund', async () => {
+      await timedOut('slowchecks', (m) => m.checks.mockImplementation(never));
+    });
+    it('a model that never answers fails the job at the deadline', async () => {
+      const m = await timedOut('slowmodel', (m) => m.review.mockImplementation(never));
+      expect(m.checks).toHaveBeenCalled();
+    });
+    it('passes the deadline signal to the checks and the model', async () => {
+      const m = await timedOut('signals', (m) => m.review.mockImplementation(never));
+      const signal: AbortSignal = m.checks.mock.calls[0][2];
+      expect(signal).toBeInstanceOf(AbortSignal);
+      expect(signal.aborted).toBe(true);
+      expect(m.review.mock.calls[0][0].signal.aborted).toBe(true);
+    });
+    it('a stage that resolves after the abort cannot attest', async () => {
+      let late!: () => void;
+      const settled = new Promise<void>((r) => (late = r));
+      const m = await timedOut('latemodel', (m) =>
+        m.review.mockImplementation(async () => {
+          await new Promise((r) => setTimeout(r, 700)); // past the 400 ms deadline, ignoring the signal
+          late();
+          return { summary: 'late pass', findings: [] };
+        }),
+      );
+      await settled;
+      await new Promise((r) => setTimeout(r, 300));
+      expect(m.pin).not.toHaveBeenCalled();
+    });
+    it('after a timeout the job slot is held until the timed-out pipeline settles', async () => {
+      let release!: () => void;
+      const stuck = new Promise<void>((r) => (release = r));
+      const m = mocks();
+      // ignores its abort signal: the slot must stay taken until it returns
+      m.checks.mockImplementationOnce(async () => (await stuck, []));
+      const { app } = await makeApp({ m, timeoutMs: 300, concurrency: 1 });
+      const ids: string[] = [];
+      const cars: Car[] = [];
+      for (const tag of ['slotA', 'slotB']) {
+        const dir = variant('clean', bumpDescription(tag));
+        const car = await carOf(dir, releaseFiles(dir));
+        host(car);
+        cars.push(car);
+        const res = await post(app, { contenthash: car.contenthash }, await pay(await post(app, { contenthash: car.contenthash })));
+        ids.push((await res.json()).jobId);
+      }
+      expect((await waitJob(app, ids[0], 5_000)).status).toBe('failed');
+      await new Promise((r) => setTimeout(r, 600));
+      expect(m.checks).toHaveBeenCalledTimes(1); // the second job has not started
+      expect((await (await app.request(`http://reviewer.test/review/${ids[1]}`)).json()).status).toBe('queued');
+      release();
+      expect((await waitJob(app, ids[1], 10_000)).status).toBe('done');
+      expect(m.checks).toHaveBeenCalledTimes(2);
+      expect((await attestation(cars[0].contenthash)).timestamp).toBe(0n);
+    });
   });
 });
 

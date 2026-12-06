@@ -38,6 +38,8 @@ export type IpfsOptions = {
   maxBlocks?: number;
   timeoutMs?: number;
   fetch?: typeof fetch;
+  /** Aborts the download and the walk (the job's deadline). */
+  signal?: AbortSignal;
 };
 
 export class IpfsError extends Error {}
@@ -65,7 +67,7 @@ async function downloadCar(cid: CID, path: string, file: string, o: IpfsOptions,
   const url = `${base}/ipfs/${cid.toString()}${path ? '/' + path.split('/').map(encodeURIComponent).join('/') : ''}?format=car&dag-scope=${scope}`;
   const res = await (o.fetch ?? fetch)(url, {
     headers: { accept: 'application/vnd.ipld.car;version=1;order=dfs;dups=n' },
-    signal: AbortSignal.timeout(o.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+    signal: o.signal ? AbortSignal.any([AbortSignal.timeout(o.timeoutMs ?? DEFAULT_TIMEOUT_MS), o.signal]) : AbortSignal.timeout(o.timeoutMs ?? DEFAULT_TIMEOUT_MS),
   });
   if (res.status === 404) return false;
   if (!res.ok || !res.body) throw new IpfsError(`gateway answered HTTP ${res.status}`);
@@ -161,6 +163,7 @@ export async function fetchRelease(contenthash: Hex, dest: string, o: IpfsOption
     const walk = async (dir: any, rel: string, depth: number): Promise<void> => {
       if (depth > MAX_DEPTH) throw new IpfsError(`directories nested deeper than ${MAX_DEPTH}`);
       for await (const e of dir.entries()) {
+        o.signal?.throwIfAborted();
         if (!SAFE_NAME.test(e.name) || e.name === '.' || e.name === '..') throw new IpfsError(`unsafe entry name ${JSON.stringify(e.name.slice(0, 80))}`);
         const path = rel ? `${rel}/${e.name}` : e.name;
         if (++entries > maxFiles) throw new IpfsError(`more than ${maxFiles} entries`);

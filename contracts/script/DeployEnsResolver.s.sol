@@ -26,7 +26,14 @@ contract DeployEnsResolver is Script {
     using stdJson for string;
 
     function run() external {
-        string memory l1 = vm.envOr("L1", string("sepolia"));
+        string memory l1 = vm.envOr("L1", string(""));
+        require(bytes(l1).length != 0, "DeployEnsResolver: set L1 (mainnet or sepolia) explicitly");
+        bytes32 l1Hash = keccak256(bytes(l1));
+        require(l1Hash == keccak256("mainnet") || l1Hash == keccak256("sepolia"), "DeployEnsResolver: unknown L1");
+        require(
+            block.chainid == (l1Hash == keccak256("mainnet") ? 1 : 11155111),
+            "DeployEnsResolver: L1 does not match the RPC's chain id"
+        );
         string memory path = _deploymentPath(l1);
         address[] memory v = vm.readFile(path).readAddressArray(".verifiers");
         vm.startBroadcast();
@@ -59,8 +66,7 @@ contract DeployEnsResolver is Script {
         for (uint256 i; i < paths.length; ++i) {
             require(v[i] != address(0), "DeployEnsResolver: missing verifier");
             chains[i] = ResolverChain({
-                chainId: uint64(json.readUint(string.concat(paths[i], ".chainId"))),
-                verifier: IGatewayVerifier(v[i])
+                chainId: uint64(json.readUint(string.concat(paths[i], ".chainId"))), verifier: IGatewayVerifier(v[i])
             });
         }
         return new UnruggableEnsResolver(IRegistry(root), chains);

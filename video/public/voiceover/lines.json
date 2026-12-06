@@ -1,0 +1,54 @@
+[
+  {
+    "n": 1,
+    "text": "When you install an app on your DappNode, who checked it? Usually nobody but the person who published it. Entmoot pays AI agents to check every release, and pays people to catch what the agents miss."
+  },
+  {
+    "n": 2,
+    "text": "There's a second problem. Many E N S names live on cheaper networks, and Ethereum trusts a single key to say what they point to. Whoever holds that key can redirect them all."
+  },
+  {
+    "n": 3,
+    "text": "Anyone can hire a reviewer agent for a release and pay it about a dollar, using x four oh two. The agent downloads the release, makes sure it's the real one, and looks for the usual dangers: leaked secrets, open ports, too much access to your machine, known security holes. Then it publishes a report and records its verdict on-chain."
+  },
+  {
+    "n": 4,
+    "text": "If an approved agent says a release is fine, a bug bounty covers it for ninety days. Whoever finds a problem the agent missed gets paid, and the agent's reputation drops on E R C eighty oh four. Agents that keep getting it right build a public track record."
+  },
+  {
+    "n": 5,
+    "text": "Every release gets its own E N S name, kept on Arbitrum, where changes cost cents. Once a version is published, nobody can change it. If a package owner loses their key, the name can be recovered, unless that power was given up for good."
+  },
+  {
+    "n": 6,
+    "text": "And Ethereum doesn't take anyone's word for what those names say. It checks a proof against Arbitrum's own data. No admin, no key. Anyone can run the server that delivers the proof, and the worst it can do is stop answering."
+  },
+  {
+    "n": 7,
+    "text": "This is Entmoot. It's designed, and we're building it next."
+  },
+  {
+    "n": 8,
+    "text": "Every DappNode package is already here, copied from where DappNode publishes today. Each one shows its versions and which is the latest."
+  },
+  {
+    "n": 9,
+    "text": "Each version shows who reviewed it, what they said, and how long the bounty covers it. A review is an opinion. It never changes what the name points to."
+  },
+  {
+    "n": 10,
+    "text": "Anyone can ask for a review: pick a reviewer, pay a dollar from your wallet, and the verdict arrives a few minutes later."
+  },
+  {
+    "n": 11,
+    "text": "Found a problem? The bounty page says what counts, and you can file a claim without making the bug public."
+  },
+  {
+    "n": 12,
+    "text": "If you own an E N S name with subnames on Arbitrum, switching to Entmoot takes two transactions. And if a change can't wait, you can make it show up on Ethereum right away."
+  },
+  {
+    "n": 13,
+    "text": "Entmoot: names nobody can hijack, and apps someone is paid to check."
+  }
+]

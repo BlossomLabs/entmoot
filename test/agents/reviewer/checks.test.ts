@@ -8,7 +8,8 @@ import { checkCompose } from '../../../agents/reviewer/checks/compose.ts';
 import { checkManifest } from '../../../agents/reviewer/checks/manifest.ts';
 import { buildReport, type Finding } from '../../../agents/reviewer/checks/report.ts';
 import { checkSecrets, pemHits } from '../../../agents/reviewer/checks/secrets.ts';
-import { checkVulns, type VulnDeps } from '../../../agents/reviewer/checks/vulns.ts';
+import { checkVulns, defaultRun, type VulnDeps } from '../../../agents/reviewer/checks/vulns.ts';
+import { defaultChecks } from '../../../agents/reviewer/jobs.ts';
 import { loadRelease } from '../../../agents/reviewer/release.ts';
 
 const FIX = join(import.meta.dirname, '../fixtures/releases');
@@ -494,6 +495,73 @@ describe('checkSecrets', () => {
       expect(await scan('notes.md', hdr)).toEqual([['medium', 'Possible private key (incomplete)', 'notes.md']]);
       expect(await scan('notes.md', hdr + pemKey())).toEqual(crit('notes.md'));
     });
+    it.each(['app/keys.py', 'cmd/tls.go', 'src/pem.rs', 'crypto/pem.c', 'crypto/pem.h', 'x/Pem.java', 'lib/pem.rb', 'web/pem.js'])(
+      'a header literal with no key body in source file %s is info (R22)',
+      async (name) => {
+        const src = 'PEM_HEADER = "-----BEGIN RSA PRIVATE KEY-----"\nif line.startswith("-----BEGIN PRIVATE KEY-----"): pass\n';
+        expect(await scan(name, src)).toEqual([['info', 'Private key header (no key body)', name]]);
+      },
+    );
+    it.each(['usr/lib/python3/dist-packages/cryptography/README', 'app/node_modules/node-forge/docs/pem.md', 'usr/local/lib/python3.11/site-packages/x/notes.txt', 'usr/lib/node_modules/npm/docs/pem.md'])(
+      'a header literal with no key body under a known library path %s is info (R22)',
+      async (name) => {
+        expect(await scan(name, 'Expects -----BEGIN PRIVATE KEY----- at the start.\n')).toEqual([['info', 'Private key header (no key body)', name]]);
+      },
+    );
+    it('a real PEM block in a source file or library path stays critical (R22)', async () => {
+      expect(await scan('app/keys.py', `KEY = '''\n${pemKey()}'''\n`)).toEqual(crit('app/keys.py'));
+      expect(await scan('app/node_modules/x/key.pem', pemKey())).toEqual(crit('app/node_modules/x/key.pem'));
+    });
+    it.each(['config/site-packages/notes.txt', 'keys/node_modules/x.md', 'data/vendor/notes.txt', 'usr/share/doc/openssl/pem.txt'])(
+      'a library-looking segment that is not an install root (%s) does not downgrade (R22)',
+      async (name) => {
+        expect(await scan(name, 'Expects -----BEGIN PRIVATE KEY----- at the start.\n')).toEqual([['medium', 'Possible private key (incomplete)', name]]);
+      },
+    );
+    describe('a key body after the header keeps it medium whatever the path (R22)', () => {
+      const body = 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7qqqqqqqqqqqqMIIEvQIBADANBgkqhkiG9w0BAQEFAASC';
+      const medium = (name: string) => [['medium', 'Possible private key (incomplete)', name]];
+      it('a real key body inside a .py file under site-packages', async () => {
+        const name = 'usr/local/lib/python3.11/site-packages/app/key.py';
+        expect(await scan(name, `KEY = "-----BEGIN PRIVATE KEY-----\\n${body}\\n"\n`)).toEqual(medium(name));
+      });
+      it('a key split across concatenated string literals in a .js file', async () => {
+        const name = 'app/node_modules/x/key.js';
+        const pieces = body.match(/.{1,20}/g)!.map((p) => `  '${p}' +`).join('\n');
+        expect(await scan(name, `const k = '-----BEGIN RSA PRIVATE KEY-----\\n' +\n${pieces}\n  '\\n';\n`)).toEqual(medium(name));
+        expect(await scan('web/key.js', `const k = "-----BEGIN PRIVATE KEY-----" +\n${body.match(/.{1,16}/g)!.map((p) => `"${p}"`).join(' + ')};\n`)).toEqual(medium('web/key.js'));
+      });
+      it("cryptography's ssh.py header-only literals are info", async () => {
+        const name = 'usr/local/lib/python3.11/site-packages/cryptography/hazmat/primitives/serialization/ssh.py';
+        const ssh = [
+          '# This file is dual licensed under the terms of the Apache License, Version',
+          '# 2.0, and the BSD License. See the LICENSE file in the root of this repository',
+          '# for complete details.',
+          'from __future__ import annotations',
+          'import binascii',
+          '_SSH_ED25519 = b"ssh-ed25519"',
+          '_SK_MAGIC = b"openssh-key-v1\\0"',
+          '_SK_START = b"-----BEGIN OPENSSH PRIVATE KEY-----"',
+          '_SK_END = b"-----END OPENSSH PRIVATE KEY-----"',
+          '_BCRYPT = b"bcrypt"',
+          '_NONE = b"none"',
+          '_DEFAULT_CIPHER = b"aes256-ctr"',
+          '_DEFAULT_ROUNDS = 16',
+          '_PEM_RC = re.compile(_SK_START + b"(.*?)" + _SK_END, re.DOTALL)',
+          'def load_ssh_private_key(data, password, backend=None, *, unsafe_skip_rsa_key_validation=False):',
+          '    """Load private key from OpenSSH custom encoding."""',
+          '    m = _PEM_RC.search(data)',
+          '    if not m:',
+          '        raise ValueError("Not OpenSSH private key format")',
+          '',
+        ].join('\n');
+        expect(await scan(name, ssh)).toEqual([['info', 'Private key header (no key body)', name]]);
+      });
+    });
+    it('a header without a body elsewhere (config, docs outside library paths) stays medium (R22)', async () => {
+      expect(await scan('config/validator.conf', '-----BEGIN PRIVATE KEY-----\n...\n')).toEqual([['medium', 'Possible private key (incomplete)', 'config/validator.conf']]);
+      expect(await scan('lib.py.txt', '-----BEGIN PRIVATE KEY-----\n')).toEqual([['medium', 'Possible private key (incomplete)', 'lib.py.txt']]);
+    });
     it('a key in .rodata of a valid ELF at lib/x.so is info, listed with its path', async () => {
       expect(await scan('lib/x.so', elfFile([{ exec: true, data: 'code' }, { exec: false, data: '\x00' + pemKey('RSA PRIVATE KEY') + '\x00' }]))).toEqual(info('lib/x.so'));
     });
@@ -645,6 +713,44 @@ describe('checkSecrets', () => {
     const fs = await checkSecrets({ ...r, archives: r.archives.filter((a) => a.name.startsWith('big')) }, { maxUnpackedBytes: 100_000 });
     expect(fs.map((f) => [f.severity, f.title])).toEqual([['medium', 'Archive too large to scan']]);
     expect(fs.every((x) => x.incomplete === true)).toBe(true);
+  });
+});
+
+describe('secrets scan deadline', () => {
+  it('an aborted signal stops checkSecrets with the abort reason', async () => {
+    const r = await loadRelease(join(FIX, 'oldcve'));
+    await expect(checkSecrets(r, { signal: AbortSignal.abort(new Error('stop now')) })).rejects.toThrow('stop now');
+  });
+  it('defaultChecks gives the secrets scan its own deadline inside the job', async () => {
+    const r = await loadRelease(join(FIX, 'oldcve'));
+    const vuln: VulnDeps = { run: async (cmd) => (cmd === 'syft' ? '{"artifacts":[]}' : '{"matches":[]}'), fetch };
+    await expect(defaultChecks(vuln, { secretsTimeoutMs: 1 })(r, new Date())).rejects.toThrow(/secrets scan timed out after 1 ms/);
+    expect(await defaultChecks(vuln, { secretsTimeoutMs: 60_000 })(r, new Date())).toBeInstanceOf(Array);
+  });
+});
+
+describe('scanner processes on abort', () => {
+  it('an abort kills the running syft child process', async () => {
+    const bin = scratch();
+    const pidFile = join(bin, 'pid');
+    // a stand-in syft that records its pid and sleeps (exec: the sleep keeps that pid)
+    writeFileSync(join(bin, 'syft'), `#!/bin/sh\necho $$ > ${pidFile}\nexec sleep 30\n`, { mode: 0o755 });
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    try {
+      const r = await loadRelease(join(FIX, 'oldcve'));
+      const ac = new AbortController();
+      const run = checkVulns({ ...r, archives: r.archives.slice(0, 1) }, new Date(), { run: defaultRun, fetch }, ac.signal);
+      for (let i = 0; i < 100 && !existsSync(pidFile); i++) await new Promise((res) => setTimeout(res, 50));
+      const pid = Number(readFileSync(pidFile, 'utf8').trim());
+      expect(() => process.kill(pid, 0)).not.toThrow();
+      ac.abort(new Error('deadline'));
+      await expect(run).rejects.toThrow();
+      await new Promise((res) => setTimeout(res, 200));
+      expect(() => process.kill(pid, 0)).toThrow();
+    } finally {
+      process.env.PATH = path;
+    }
   });
 });
 
@@ -800,6 +906,25 @@ describe('checkVulns', () => {
       osv['CVE-2020-0001'] = { id: 'CVE-2020-0001', published: '2020-03-04T10:00:00Z' };
     }
   });
+  it('maps the scanner severity (R22): Critical/High -> high, Medium -> low, Low/Negligible/Unknown -> info', async () => {
+    const sev = ['Critical', 'High', 'Medium', 'Low', 'Negligible', 'Unknown', undefined];
+    const matches = sev.map((s, i) => ({ vulnerability: { id: `CVE-2020-100${i}`, ...(s ? { severity: s } : {}), fix: { state: 'fixed', versions: ['9.9'] } }, artifact: { name: `lib${i}`, version: '1.0' } }));
+    const deps: VulnDeps = {
+      run: async (cmd) => (cmd === 'syft' ? '{"artifacts":[]}' : JSON.stringify({ matches })),
+      fetch: (async (url: string) => new Response(JSON.stringify({ id: url.split('/').pop(), published: '2020-01-01T00:00:00Z' }))) as unknown as typeof fetch,
+    };
+    const r = await loadRelease(join(FIX, 'oldcve'));
+    const fs = await checkVulns({ ...r, archives: r.archives.slice(0, 1) }, at, deps);
+    expect(fs.map((f) => [f.title.split(' ')[0], f.severity])).toEqual([
+      ['CVE-2020-1000', 'high'],
+      ['CVE-2020-1001', 'high'],
+      ['CVE-2020-1002', 'low'],
+      ['CVE-2020-1003', 'info'],
+      ['CVE-2020-1004', 'info'],
+      ['CVE-2020-1005', 'info'],
+      ['CVE-2020-1006', 'info'],
+    ]);
+  });
   it('a scanner failure propagates rather than looking like a clean scan', async () => {
     const deps: VulnDeps = { run: async () => Promise.reject(new Error('syft not found')), fetch };
     await expect(checkVulns(await loadRelease(join(FIX, 'oldcve')), at, deps)).rejects.toThrow('syft not found');
@@ -815,6 +940,14 @@ describe('buildReport', () => {
     expect(rep.json.verdict).toBe('pass');
     expect(rep.markdown).toContain('prysm.dnp.dappnode.eth');
     expect(rep.markdown).toContain('Looks fine.');
+  });
+  it('pass with low findings, which are counted and listed (R22)', async () => {
+    const r = await loadRelease(join(FIX, 'clean'));
+    const rep = buildReport(r, [f('low', 'CVE-2020-1 in libx'), f('info')], { summary: '', findings: [] });
+    expect(rep.verdict).toBe('pass');
+    expect(rep.json.counts).toEqual({ critical: 0, high: 0, medium: 0, low: 1, info: 1 });
+    expect(rep.markdown).toContain('0 medium, 1 low, 1 info');
+    expect(rep.markdown).toContain('### [low] CVE-2020-1 in libx');
   });
   it.each(['critical', 'high', 'medium'] as const)('problems on a %s finding', async (s) => {
     const r = await loadRelease(join(FIX, 'clean'));

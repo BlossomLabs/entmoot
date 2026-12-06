@@ -85,7 +85,22 @@ The facilitator is Coinbase's hosted one, with CDP API keys. Tests use a local s
    within 5 minutes, the job stays `running` with its transaction and the attestation is polled (every 15 s, up to a
    day). It becomes `done` once the attestation is on chain. A job is marked `failed` after an attest transaction was
    sent only if that transaction reverted and no attestation exists. The same check runs before a job is given up
-   after two attempts, so the refund ledger never lists an attested review.
+   after two attempts. One gap remains: if the RPC accepted the attest transaction but its reply (the hash) was lost,
+   the job has no `attestationTx`, fails as if nothing was sent, and the transaction may still mine. So the refund
+   ledger (failed jobs with a payment) can list a review that is in fact attested. **Before refunding a failed job,
+   check the chain:**
+   `cast call <reviewRegistry> "attestation(bytes32,uint256)((uint256,uint8,uint64,string))" <releaseHash> <agentId> --rpc-url $RPC_URL_ARB`
+   (`releaseHash` is in the job). A non-zero timestamp means it was attested: do not refund.
+
+Steps 2–5 (fetch, checks, model) run under one wall-clock deadline, `REVIEW_JOB_TIMEOUT_MS` (default 15 minutes).
+Past it the job fails at once with `review timed out after … ms`, nothing is pinned or attested, and the job keeps its
+payer and settlement transaction for a refund like any other failed job. The secrets scan has its own deadline inside
+that one, `REVIEW_SECRETS_TIMEOUT_MS` (default 10 minutes); past it the scan stops and the job fails the same way.
+The deadline's abort signal reaches every stage: the IPFS downloads, `xz` and gzip decompression, syft and grype (the
+child processes are killed), the secrets scan loop, the version-history reads and the model request. A stage that
+still finishes after the abort is ignored: a timed-out job never pins or attests. Until the aborted stages have
+actually stopped, the job keeps its slot (`MAX_CONCURRENT_JOBS`) and its work directory, so the next job does not
+start beside it; if they have not stopped 10 s after the abort, the service logs it and keeps waiting.
 
 Any failure in steps 2–7 marks the job `failed`, and nothing is attested. A `Pass` is written only when the full
 report exists and is pinned.
@@ -114,8 +129,10 @@ a truncated reply or invalid JSON fails the job. No fallback model is used, beca
 | `ANTHROPIC_API_KEY` | model API key |
 | `PIN_PROVIDER`, `PINATA_JWT` | pinning: `pinata` (the only provider in v1) and its JWT |
 | `IPFS_GATEWAY` | trustless gateway, default `https://gateway.ipfs.dappnode.io` |
-| `MAX_RELEASE_BYTES` | download cap, default 1 GiB (the unpacked size has the same cap) |
+| `MAX_RELEASE_BYTES` | download cap, default 1 GiB (the release's files, as written from the CAR, have the same cap). Image archives are unpacked by the checks under a separate fixed cap of 2 GiB **per archive** (decompressed tar and unpacked layers each), not under this variable. |
 | `MAX_CONCURRENT_JOBS` | default 1 |
+| `REVIEW_JOB_TIMEOUT_MS` | wall-clock limit on one job's fetch, checks and model review, default `900000` (15 minutes); past it the job fails without attesting |
+| `REVIEW_SECRETS_TIMEOUT_MS` | the secrets scan's own limit inside the job's, default `600000` (10 minutes) |
 | `MIN_GAS_WEI` | agent-wallet balance below which payments are refused (`503`), default `500000000000000` (0.0005 ETH); checked at startup (warning) and on every request that would ask for payment |
 | `DATA_DIR` | where `reviewer-jobs.json` (jobs and used payments) lives, default `.` |
 | `PORT` | default 8080 |
@@ -123,6 +140,19 @@ a truncated reply or invalid JSON fails the job. No fallback model is used, beca
 ## Running
 
 Locally: `bun run reviewer`. This needs `syft`, `grype` and `xz` on `PATH`.
+
+### Dry run
+
+```sh
+bun --env-file=.env agents/reviewer/main.ts review --dry-run <contenthash>
+```
+
+Runs one review like a paid job (fetch and CID check, every deterministic check, and the model review when
+`ANTHROPIC_API_KEY` is set; otherwise the report says it was skipped) and prints the Markdown report and verdict. It
+pins nothing, attests nothing and takes no payment, so it needs no agent key, CDP keys or RPC. `IPFS_GATEWAY`,
+`MAX_RELEASE_BYTES`, `REVIEW_JOB_TIMEOUT_MS` and `REVIEW_SECRETS_TIMEOUT_MS` apply. Run it on 2–3 real mirrored
+releases before turning on the copy bot's `REVIEW_BUDGET_USDC_PER_DAY` (`docs/reviews-runbook.md` step 5), to check
+that routine findings do not make the verdict `Problems` (ruling R22: `low` and `info` findings leave it `Pass`).
 
 Register the agent first. Pin `registration.json` after replacing its `REPLACE_ME` values. Call `register(agentURI)`
 on the ERC-8004 Identity registry (`0x8004A169FB4a3325136EB29fA0ceB6D2e539a432`) from the agent wallet. Put the
@@ -152,8 +182,25 @@ Resource limits and their reasons:
   one decompressed image archive (≤ 2 GiB, the checks' unpack budget). The secrets scan also unpacks layers under
   the same 2 GiB budget. The service deletes each work directory when the job ends.
 - **Memory (4 GiB).** `xz` is limited to 512 MiB. syft and grype on a ~200 MB image use about 1–2 GiB.
-- **CPU and time.** Each external tool times out after 10 minutes, and the IPFS download after 15 minutes.
+- **CPU and time.** Each external tool times out after 10 minutes, and the IPFS download after 15 minutes; the
+  whole job (fetch, checks, model) after `REVIEW_JOB_TIMEOUT_MS`, and the secrets scan after `REVIEW_SECRETS_TIMEOUT_MS`.
 - Raise `MAX_CONCURRENT_JOBS` only together with these limits.
+
+## Operations: a job stuck in `running`
+
+A job whose attest transaction was sent but has no receipt stays `running` and is watched for a day; a restart
+looks at it again (attested → `done`; a receipt showing a revert → re-attested or failed). If one is still `running`
+after that (for example the transaction was dropped from the mempool):
+
+1. Stop the service (one instance owns `reviewer-jobs.json`).
+2. Check the chain: the attestation (command above) and the transaction,
+   `cast receipt <attestationTx> --rpc-url $RPC_URL_ARB`, and the agent wallet's pending nonce
+   (`cast nonce <agent wallet> --block pending` against `--block latest`).
+3. If the attestation exists, leave the job: the next start marks it `done`. If there is no attestation, no receipt
+   and no pending transaction from the agent wallet, edit `DATA_DIR/reviewer-jobs.json` (keep a copy first): set
+   that job's `status` to `failed` and `error` to a short note, and remove its `attestationTx`. It is then in the
+   refund ledger with its payment. Never mark a job `failed` while its transaction could still mine.
+4. Start the service again.
 
 ## Tests
 

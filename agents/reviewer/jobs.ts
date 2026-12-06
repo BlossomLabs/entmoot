@@ -11,7 +11,7 @@ import { redact } from '../../gateway/app.ts';
 import { REGISTRY_ABI } from '../../reviews/abi.ts';
 import { checkCompose } from './checks/compose.ts';
 import { checkManifest } from './checks/manifest.ts';
-import { type Finding, type Verdict, buildReport } from './checks/report.ts';
+import { type Finding, type Report, type Verdict, buildReport } from './checks/report.ts';
 import { checkSecrets } from './checks/secrets.ts';
 import { type VulnDeps, checkVulns } from './checks/vulns.ts';
 import { type IpfsOptions, fetchFile, fetchRelease } from './ipfs.ts';
@@ -42,9 +42,29 @@ export type Job = {
 
 export type Attestation = { releaseHash: Hex; agentId: string; verdict: Verdict; timestamp: number; reportURI: string };
 
-/** Deterministic checks: every Task 6 check. A scanner failure throws (checkVulns), which fails the job. */
-export type Checks = (r: Release, at: Date) => Promise<Finding[]>;
-export type JobDeps = { ipfs: IpfsOptions; checks: Checks; review: ReviewModel; pin: PinJson };
+/**
+ * Deterministic checks: every Task 6 check. A scanner failure throws (checkVulns), which fails the job. `signal`
+ * aborts when the job's deadline passes.
+ */
+export type Checks = (r: Release, at: Date, signal?: AbortSignal) => Promise<Finding[]>;
+export type JobDeps = {
+  ipfs: IpfsOptions;
+  checks: Checks;
+  review: ReviewModel;
+  pin: PinJson;
+  /** Wall-clock limit on fetch, checks and model together (REVIEW_JOB_TIMEOUT_MS). Default 15 minutes. */
+  timeoutMs?: number;
+  /**
+   * After a timeout, how long to wait for the aborted stages to stop before logging that one is still running. The
+   * job slot stays taken until they stop either way. Default 10 s.
+   */
+  abortGraceMs?: number;
+};
+
+export const DEFAULT_JOB_TIMEOUT_MS = 15 * 60 * 1000;
+/** The secrets scan's own deadline inside the job's (REVIEW_SECRETS_TIMEOUT_MS). */
+export const DEFAULT_SECRETS_TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_ABORT_GRACE_MS = 10_000;
 export type ChainDeps = {
   client: Client;
   account: Account;
@@ -57,6 +77,7 @@ export type ChainDeps = {
   receiptTimeoutMs?: number;
   /** Poll interval of that watch. */
   watchIntervalMs?: number;
+  log?: (msg: string) => void;
 };
 
 const DEFAULT_RECEIPT_TIMEOUT_MS = 5 * 60 * 1000;
@@ -81,8 +102,38 @@ const ATTEST_ABI = parseAbi(['function attest(bytes contenthash, uint256 agentId
 const PREVIOUS_FILE_MAX_BYTES = 5 * 1024 * 1024;
 const MAX_ERROR = 300;
 
-export function defaultChecks(vuln: VulnDeps): Checks {
-  return async (r, at) => [...checkManifest(r), ...checkCompose(r), ...(await checkSecrets(r)), ...(await checkVulns(r, at, vuln))];
+/** A signal that aborts with `message` after `ms`, or when `parent` aborts (with the parent's reason). */
+function deadline(ms: number, message: string, parent?: AbortSignal): { signal: AbortSignal; clear: () => void } {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error(message)), ms);
+  const onParent = () => ac.abort(parent!.reason);
+  if (parent?.aborted) onParent();
+  else parent?.addEventListener('abort', onParent, { once: true });
+  return { signal: ac.signal, clear: () => (clearTimeout(timer), parent?.removeEventListener('abort', onParent)) };
+}
+
+/** Settles with `p`, or rejects with the signal's reason as soon as it aborts. */
+function raceAbort<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
+export function defaultChecks(vuln: VulnDeps, o: { secretsTimeoutMs?: number } = {}): Checks {
+  return async (r, at, signal) => {
+    const ms = o.secretsTimeoutMs ?? DEFAULT_SECRETS_TIMEOUT_MS;
+    const d = deadline(ms, `secrets scan timed out after ${ms} ms (REVIEW_SECRETS_TIMEOUT_MS)`, signal);
+    let secrets: Finding[];
+    try {
+      secrets = await raceAbort(checkSecrets(r, { signal: d.signal }), d.signal);
+    } finally {
+      d.clear();
+    }
+    return [...checkManifest(r), ...checkCompose(r), ...secrets, ...(await checkVulns(r, at, vuln, signal))];
+  };
 }
 
 const UNCHECKED: Record<Release['envFileUnchecked'][number]['reason'], string> = {
@@ -321,6 +372,68 @@ async function settleSent(store: JobStore, id: string, chain: ChainDeps): Promis
   return 'none';
 }
 
+type ReviewOptions = { client?: Client; secrets: string[]; work: string; onSubject?: (s: Subject) => void };
+type Reviewed = { subject: Subject; report: Report; at: Date };
+
+/**
+ * fetch → verify → checks → model → report for `subject`, inside one wall-clock deadline (`deps.timeoutMs`). Every
+ * stage gets the deadline's signal (IPFS fetches, scanners, secrets scan, version history, model request). Past the
+ * deadline `result` rejects at once; `settled` resolves only when the pipeline itself has stopped, so the caller can
+ * keep its work directory and job slot until then. Nothing after the abort reaches `onSubject` or the result.
+ * Pins nothing and attests nothing (also the dry run). `client` reads the version history of a subject with a package.
+ */
+export function startReview(subject: Subject, deps: JobDeps, o: ReviewOptions): { result: Promise<Reviewed>; settled: Promise<void>; signal: AbortSignal } {
+  const ms = deps.timeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
+  const d = deadline(ms, `review timed out after ${ms} ms (REVIEW_JOB_TIMEOUT_MS)`);
+  const { signal } = d;
+  const { secrets } = o;
+  const ipfs = { ...deps.ipfs, signal };
+  const pipeline = async (): Promise<Reviewed> => {
+    const at = new Date();
+    const dir = join(o.work, 'release');
+    await stage('fetch', secrets, () => fetchRelease(subject.contenthash, dir, ipfs));
+    signal.throwIfAborted();
+    const release = await stage('release parse', secrets, () => loadRelease(dir));
+    const findings = [...envFileFindings(release), ...(await stage('checks', secrets, () => deps.checks(release, at, signal)))];
+    signal.throwIfAborted();
+    if (subject.pkg && o.client) {
+      // the version history is read only now, after payment (up to 258 reads)
+      try {
+        const h = await releaseHistory(o.client, subject.pkg, subject.contenthash, signal);
+        subject = { ...subject, version: h.version ?? subject.version, previous: h.previous };
+      } catch {
+        subject = { ...subject, previous: undefined };
+        findings.push({ check: 'model', severity: 'info', title: 'Changes since the previous version not reviewed', detail: 'The version history could not be read, so the diff was not reviewed.' });
+      }
+      signal.throwIfAborted();
+      o.onSubject?.(subject);
+    }
+    const previous = subject.previous ? await previousFiles(subject.previous, ipfs) : undefined;
+    if (previous && 'unavailable' in previous) {
+      findings.push({ check: 'model', severity: 'info', title: 'Changes since the previous version not reviewed', detail: `The previous version${previous.version ? ` ${versionText(previous.version)}` : ''} could not be read, so the diff was not reviewed.` });
+    }
+    signal.throwIfAborted();
+    const modelReview = await stage('model review', secrets, () => deps.review({ release, findings, previous, signal }));
+    signal.throwIfAborted();
+    return { subject, report: buildReport(release, findings, modelReview), at };
+  };
+  const run = pipeline();
+  const settled = run.then(
+    () => {},
+    () => {},
+  );
+  const result = raceAbort(run, signal).finally(() => {
+    // on success the deadline is over; after an abort it stays aborted for the late stages
+    if (!signal.aborted) d.clear();
+  });
+  return { result, settled, signal };
+}
+
+/** `startReview` for a caller that only needs the result (the dry run). */
+export function reviewRelease(subject: Subject, deps: JobDeps, o: ReviewOptions): Promise<Reviewed> {
+  return startReview(subject, deps, o).result;
+}
+
 /** Runs one job to `done` (attested) or `failed` (not attested). Never throws. */
 export async function runJob(store: JobStore, id: string, deps: JobDeps, chain: ChainDeps): Promise<void> {
   const { client, account, agentId, reviewRegistry, secrets } = chain;
@@ -339,31 +452,12 @@ export async function runJob(store: JobStore, id: string, deps: JobDeps, chain: 
   }
   // counted before the run: a job that crashes the process cannot be resumed forever
   const job = store.update(id, { status: 'running', error: undefined, attempts: attempts + 1 });
-  let subject = job.subject;
   const work = mkdtempSync(join(tmpdir(), 'review-job-'));
+  let review: ReturnType<typeof startReview> | undefined;
   try {
-    const at = new Date();
-    const dir = join(work, 'release');
-    await stage('fetch', secrets, () => fetchRelease(subject.contenthash, dir, deps.ipfs));
-    const release = await stage('release parse', secrets, () => loadRelease(dir));
-    const findings = [...envFileFindings(release), ...(await stage('checks', secrets, () => deps.checks(release, at)))];
-    if (subject.pkg) {
-      // the version history is read only now, after payment (up to 258 reads)
-      try {
-        const h = await releaseHistory(client, subject.pkg, subject.contenthash);
-        subject = { ...subject, version: h.version ?? subject.version, previous: h.previous };
-      } catch {
-        subject = { ...subject, previous: undefined };
-        findings.push({ check: 'model', severity: 'info', title: 'Changes since the previous version not reviewed', detail: 'The version history could not be read, so the diff was not reviewed.' });
-      }
-      store.update(id, { subject });
-    }
-    const previous = subject.previous ? await previousFiles(subject.previous, deps.ipfs) : undefined;
-    if (previous && 'unavailable' in previous) {
-      findings.push({ check: 'model', severity: 'info', title: 'Changes since the previous version not reviewed', detail: `The previous version${previous.version ? ` ${versionText(previous.version)}` : ''} could not be read, so the diff was not reviewed.` });
-    }
-    const modelReview = await stage('model review', secrets, () => deps.review({ release, findings, previous }));
-    const report = buildReport(release, findings, modelReview);
+    review = startReview(job.subject, deps, { client, secrets, work, onSubject: (subject) => store.update(id, { subject }) });
+    const { subject, report, at } = await review.result;
+    const timedOut = review.signal;
     const reportURI = await stage('pin', secrets, () =>
       deps.pin({
         ...report.json,
@@ -376,6 +470,8 @@ export async function runJob(store: JobStore, id: string, deps: JobDeps, chain: 
     store.update(id, { reportURI, verdict: report.verdict });
     const outcome = await stage('attest', secrets, () =>
       serialTx(async () => {
+        // a timed-out review never attests, whatever finishes late
+        timedOut.throwIfAborted();
         const hash = await writeContract(client, {
           address: reviewRegistry,
           abi: ATTEST_ABI,
@@ -395,6 +491,18 @@ export async function runJob(store: JobStore, id: string, deps: JobDeps, chain: 
     if (store.get(id)?.attestationTx && (await settleSent(store, id, chain)) === 'handled') return;
     store.update(id, { status: 'failed', error: String(e?.message ?? e).slice(0, MAX_ERROR * 2) });
   } finally {
+    // After a timeout the aborted stages may still be running: the job slot (this promise) and the work directory
+    // are held until they stop, so MAX_CONCURRENT_JOBS keeps bounding the work actually running.
+    if (review?.signal.aborted) {
+      const grace = deps.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<'late'>((r) => (timer = setTimeout(() => r('late'), grace)));
+      if ((await Promise.race([review.settled, late])) === 'late') {
+        chain.log?.(`job ${id}: timed-out review still running ${grace} ms after the abort; its slot stays taken until it stops`);
+        await review.settled;
+      }
+      clearTimeout(timer);
+    }
     rmSync(work, { recursive: true, force: true });
   }
 }

@@ -21,7 +21,8 @@ export type PreviousVersion = { version?: string; files: Partial<Record<string, 
 const VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]{1,32})?$/;
 /** A version string fit to appear outside a data block; anything else is replaced. */
 export const versionText = (v: string | undefined): string => (v === undefined ? '' : VERSION.test(v) ? v : '(invalid version string)');
-export type ModelInput = { release: Release; findings: Finding[]; previous?: PreviousVersion };
+/** `signal` aborts the model request (the job's deadline). */
+export type ModelInput = { release: Release; findings: Finding[]; previous?: PreviousVersion; signal?: AbortSignal };
 export type ReviewModel = (input: ModelInput) => Promise<ModelReview>;
 
 export const REVIEW_SCHEMA = {
@@ -178,7 +179,7 @@ export function anthropicReviewer(client: Pick<Anthropic, 'messages'>): ReviewMo
       system,
       messages: [{ role: 'user', content: user }],
       output_config: { effort: 'high', format: { type: 'json_schema', schema: REVIEW_SCHEMA as any } },
-    } as any);
+    } as any, input.signal ? { signal: input.signal } : undefined);
     if (res.stop_reason === 'refusal') throw new Error('model declined to review');
     if (res.stop_reason !== 'end_turn') throw new Error(`model stopped early (${res.stop_reason})`);
     const text = res.content.find((b: any) => b.type === 'text') as { text: string } | undefined;

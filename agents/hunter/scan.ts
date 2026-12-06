@@ -157,7 +157,8 @@ async function scanRelease(d: ScanDeps, rh: Hex, contenthash: Hex, agents: bigin
   const incompleteFiles = secretFindings.filter((f) => f.incomplete).map((f) => f.file ?? '');
   const hadIncomplete = incompleteFiles.length > 0;
   const trusted = secretFindings.filter((f) => !f.incomplete && !incompleteFiles.some((x) => f.file === x || f.file?.startsWith(`${x}!`)));
-  const findings = [...vulns, ...trusted].filter((f) => f.severity !== 'info');
+  // Only severities the pool has a cap for (critical, high, medium) can pay; low and info never do.
+  const findings = [...vulns, ...trusted].filter((f) => f.severity in SEVERITY);
 
   const paying: Finding[] = [];
   for (const f of findings) {

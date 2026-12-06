@@ -68,9 +68,25 @@ contract DeployReviewsTest is Test {
         d.deploy(PLACEHOLDER, address(this));
     }
 
-    function test_shippedConfigIsPlaceholderUntilFilled() public {
+    function test_runRefusesOtherChains() public {
+        vm.setEnv("REVIEWS_CONFIG", OK);
+        uint256[3] memory wrong = [uint256(1), 10, 421614];
+        for (uint256 i; i < wrong.length; i++) {
+            vm.chainId(wrong[i]);
+            DeployReviews d = new DeployReviews();
+            vm.expectRevert(bytes("DeployReviews: chain must be Arbitrum One (42161) or a local anvil (31337)"));
+            d.run();
+        }
+    }
+
+    function test_shippedConfigDeploysWithConfiguredOwnerAndDependencies() public {
+        string memory j = vm.readFile(string.concat(vm.projectRoot(), "/script/reviews.json"));
         DeployReviews d = new DeployReviews();
-        vm.expectRevert(bytes("DeployReviews: owner is a placeholder; fill in script/reviews.json"));
-        d.deploy("/script/reviews.json", address(this));
+        (ReviewRegistry r, BountyPool p,) = d.deploy("/script/reviews.json", address(this));
+        assertEq(p.owner(), j.readAddress(".arbitrum.owner"));
+        assertEq(address(r.identity()), j.readAddress(".arbitrum.identity"));
+        assertEq(address(p.reputation()), j.readAddress(".arbitrum.reputation"));
+        assertEq(address(p.usdc()), j.readAddress(".arbitrum.usdc"));
+        assertEq(address(p.reviews()), address(r));
     }
 }

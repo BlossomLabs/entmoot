@@ -1,0 +1,330 @@
+{
+  "chainId": 42161,
+  "status": "deployments-confirmed-final-assertion-batch-unconfirmed",
+  "checkedBlock": "530851083",
+  "batches": [
+    {
+      "batch": 1,
+      "hash": "0xb9891562690e3071f8c60fbd4556fa769cb544181052c91c0268e1c840f3c1f9",
+      "status": "success",
+      "blockNumber": "530849174",
+      "callCount": 10,
+      "gasUsed": "22863914",
+      "feeEth": 0.00045727828
+    },
+    {
+      "batch": 2,
+      "hash": "0xc96cfe7145acc67f71bd1897ec3711395a3efc88688e21e622c9b76846a5c9fd",
+      "status": "success",
+      "blockNumber": "530849206",
+      "callCount": 10,
+      "gasUsed": "148381",
+      "feeEth": 0.00000298839334
+    },
+    {
+      "batch": 3,
+      "hash": "0x167c04c0737a35c625bd686570b8ab1aaf7992ffacc9c225eb8b67f13b140441",
+      "status": "success",
+      "blockNumber": "530850147",
+      "callCount": 10,
+      "gasUsed": "2447467",
+      "feeEth": 0.00004894934,
+      "selectors": [
+        "0x2c8f048d",
+        "0x2c8f048d",
+        "0x120615f7",
+        "0x120615f7",
+        "0x120615f7",
+        "0x12fb5fe2",
+        "0x12fb5fe2",
+        "0x12fb5fe2",
+        "0x12fb5fe2",
+        "0x12fb5fe2"
+      ]
+    }
+  ],
+  "bytecode": [
+    {
+      "name": "resolverImplementation",
+      "address": "0xaCF9b5A48E7FA84E892EdBafC596990653708604",
+      "runtimeMatchesExceptConstructorImmutables": true,
+      "codeHash": "0x0acf2fad2adeab8fbc8f2619c35614cae9b45ae6bc2f5e42ca03619766e62419"
+    },
+    {
+      "name": "labelStore",
+      "address": "0x3ec7DC2ef51EEcA29582257E14218a08B7AeC2B9",
+      "runtimeMatchesExceptConstructorImmutables": true,
+      "codeHash": "0x3dd7bfa36087cb35a793e5c0f54c295804b4265ae9c7615034f8bd8cc629fc0d"
+    },
+    {
+      "name": "factory",
+      "address": "0x13583Dd33270BBD5D89409923C1e197077dBaF19",
+      "runtimeMatchesExceptConstructorImmutables": true,
+      "codeHash": "0x5847415faae378c2389a5b24fb845235ff2a76ee1793cfe81e42d61019b3c56d"
+    },
+    {
+      "name": "dnpController",
+      "address": "0x4e0ccDEB1CFbF8E7F11EA98CB2d9d96c606b9741",
+      "runtimeMatchesExceptConstructorImmutables": true,
+      "codeHash": "0x9b094e328e9418bfa167764658aec32797f7bb5627d9409e0aa727af3438804a"
+    },
+    {
+      "name": "publicController",
+      "address": "0x6fF6293574bF00d53C42F77BcC3385A24bBf27c2",
+      "runtimeMatchesExceptConstructorImmutables": true,
+      "codeHash": "0x727044df1aca42e96526dc8a106ab1bef8980773bc53ee1e91a1f483798299d5"
+    },
+    {
+      "name": "root",
+      "address": "0x141062F0Bf50f25D47425BcB7d18E5540B151297",
+      "runtimeMatchesExceptConstructorImmutables": true,
+      "codeHash": "0xbfc51d75bee454356444df76903d04890da0d607322f172546f70fd450ca95b2"
+    },
+    {
+      "name": "dnpRegistry",
+      "address": "0x7EB37605F39a217884268ed86E6D256D4d1d1241",
+      "runtimeMatchesExceptConstructorImmutables": true,
+      "codeHash": "0xbfc51d75bee454356444df76903d04890da0d607322f172546f70fd450ca95b2"
+    },
+    {
+      "name": "publicRegistry",
+      "address": "0xE4567Ebd3e79129aa5dda0a046C9883c4d3Ab2D4",
+      "runtimeMatchesExceptConstructorImmutables": true,
+      "codeHash": "0xbfc51d75bee454356444df76903d04890da0d607322f172546f70fd450ca95b2"
+    },
+    {
+      "name": "dnpResolver",
+      "address": "0x0867B61B12f1A1e4300B6e0A083dFde9aA0E117E",
+      "exactMinimalProxyMatch": true
+    },
+    {
+      "name": "publicResolver",
+      "address": "0x267f1243149D3C0D54D744ecE9969296e7047024",
+      "exactMinimalProxyMatch": true
+    },
+    {
+      "name": "reviewRegistry",
+      "address": "0x024e6858642f7a7255E4E440a6a1663147a3d23A",
+      "runtimeMatchesExceptConstructorImmutables": true,
+      "codeHash": "0x870de41cda7ef1dafc99669320020d397ff3155a3f89b90c7c17efe804212108"
+    },
+    {
+      "name": "bountyPool",
+      "address": "0x6519935e174EAE52d48030eA15F081CF73D8b0DB",
+      "runtimeMatchesExceptConstructorImmutables": true,
+      "codeHash": "0xa3da33a0d8973c05a2ffac8e83e7fce765b97da57883a4e4c49e6974a479ec85"
+    }
+  ],
+  "checks": [
+    {
+      "name": "dnp.isNamespaceAdmin",
+      "actual": true,
+      "expected": true,
+      "pass": true
+    },
+    {
+      "name": "dnp.namespaceAdminCount",
+      "actual": "1",
+      "expected": "1",
+      "pass": true
+    },
+    {
+      "name": "dnp.registry",
+      "actual": "0x7EB37605F39a217884268ed86E6D256D4d1d1241",
+      "expected": "0x7EB37605F39a217884268ed86E6D256D4d1d1241",
+      "pass": true
+    },
+    {
+      "name": "root.dnp.getSubregistry",
+      "actual": "0x7EB37605F39a217884268ed86E6D256D4d1d1241",
+      "expected": "0x7EB37605F39a217884268ed86E6D256D4d1d1241",
+      "pass": true
+    },
+    {
+      "name": "root.dnp.getResolver",
+      "actual": "0x0867B61B12f1A1e4300B6e0A083dFde9aA0E117E",
+      "expected": "0x0867B61B12f1A1e4300B6e0A083dFde9aA0E117E",
+      "pass": true
+    },
+    {
+      "name": "public.isNamespaceAdmin",
+      "actual": true,
+      "expected": true,
+      "pass": true
+    },
+    {
+      "name": "public.namespaceAdminCount",
+      "actual": "1",
+      "expected": "1",
+      "pass": true
+    },
+    {
+      "name": "public.registry",
+      "actual": "0xE4567Ebd3e79129aa5dda0a046C9883c4d3Ab2D4",
+      "expected": "0xE4567Ebd3e79129aa5dda0a046C9883c4d3Ab2D4",
+      "pass": true
+    },
+    {
+      "name": "root.public.getSubregistry",
+      "actual": "0xE4567Ebd3e79129aa5dda0a046C9883c4d3Ab2D4",
+      "expected": "0xE4567Ebd3e79129aa5dda0a046C9883c4d3Ab2D4",
+      "pass": true
+    },
+    {
+      "name": "root.public.getResolver",
+      "actual": "0x267f1243149D3C0D54D744ecE9969296e7047024",
+      "expected": "0x267f1243149D3C0D54D744ecE9969296e7047024",
+      "pass": true
+    },
+    {
+      "name": "root.roleCount",
+      "actual": "0",
+      "expected": "0",
+      "pass": true
+    },
+    {
+      "name": "dnp.namespaceResolver",
+      "actual": "0x0867B61B12f1A1e4300B6e0A083dFde9aA0E117E",
+      "pass": true
+    },
+    {
+      "name": "public.namespaceResolver",
+      "actual": "0x267f1243149D3C0D54D744ecE9969296e7047024",
+      "pass": true
+    },
+    {
+      "name": "reviewRegistry.identity",
+      "actual": "0x8004A169FB4a3325136EB29fA0ceB6D2e539a432",
+      "expected": "0x8004A169FB4a3325136EB29fA0ceB6D2e539a432",
+      "pass": true
+    },
+    {
+      "name": "bountyPool.owner",
+      "actual": "0xf632Ce27Ea72deA30d30C1A9700B6b3bCeAA05cF",
+      "expected": "0xf632Ce27Ea72deA30d30C1A9700B6b3bCeAA05cF",
+      "pass": true
+    },
+    {
+      "name": "bountyPool.reviews",
+      "actual": "0x024e6858642f7a7255E4E440a6a1663147a3d23A",
+      "expected": "0x024e6858642f7a7255E4E440a6a1663147a3d23A",
+      "pass": true
+    },
+    {
+      "name": "bountyPool.usdc",
+      "actual": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+      "expected": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+      "pass": true
+    },
+    {
+      "name": "bountyPool.reputation",
+      "actual": "0x8004BAa17C55a88189AE136b182e5fdA19dE9b63",
+      "expected": "0x8004BAa17C55a88189AE136b182e5fdA19dE9b63",
+      "pass": true
+    },
+    {
+      "name": "bountyPool.cap[0]",
+      "actual": "3000000",
+      "expected": "3000000",
+      "pass": true
+    },
+    {
+      "name": "bountyPool.cap[1]",
+      "actual": "10000000",
+      "expected": "10000000",
+      "pass": true
+    },
+    {
+      "name": "bountyPool.cap[2]",
+      "actual": "30000000",
+      "expected": "30000000",
+      "pass": true
+    }
+  ],
+  "sourceVerification": {
+    "status": "verified",
+    "explorer": "https://arbiscan.io",
+    "contracts": [
+      {
+        "name": "resolverImplementation",
+        "address": "0xaCF9b5A48E7FA84E892EdBafC596990653708604",
+        "contract": "src/l2/FixedPermissionedResolver.sol:FixedPermissionedResolver",
+        "status": "verified",
+        "result": "Pass - Verified",
+        "url": "https://arbiscan.io/address/0xaCF9b5A48E7FA84E892EdBafC596990653708604#code"
+      },
+      {
+        "name": "labelStore",
+        "address": "0x3ec7DC2ef51EEcA29582257E14218a08B7AeC2B9",
+        "contract": "lib/contracts-v2/contracts/src/utils/LabelStore.sol:LabelStore",
+        "status": "verified",
+        "result": "Pass - Verified",
+        "url": "https://arbiscan.io/address/0x3ec7DC2ef51EEcA29582257E14218a08B7AeC2B9#code"
+      },
+      {
+        "name": "factory",
+        "address": "0x13583Dd33270BBD5D89409923C1e197077dBaF19",
+        "contract": "src/l2/L2NamesFactory.sol:L2NamesFactory",
+        "status": "verified",
+        "result": "Pass - Verified",
+        "url": "https://arbiscan.io/address/0x13583Dd33270BBD5D89409923C1e197077dBaF19#code"
+      },
+      {
+        "name": "dnpController",
+        "address": "0x4e0ccDEB1CFbF8E7F11EA98CB2d9d96c606b9741",
+        "contract": "src/l2/PackageController.sol:PackageController",
+        "status": "verified",
+        "result": "Pass - Verified",
+        "url": "https://arbiscan.io/address/0x4e0ccDEB1CFbF8E7F11EA98CB2d9d96c606b9741#code"
+      },
+      {
+        "name": "publicController",
+        "address": "0x6fF6293574bF00d53C42F77BcC3385A24bBf27c2",
+        "contract": "src/l2/PackageController.sol:PackageController",
+        "status": "verified",
+        "result": "Pass - Verified",
+        "url": "https://arbiscan.io/address/0x6fF6293574bF00d53C42F77BcC3385A24bBf27c2#code"
+      },
+      {
+        "name": "root",
+        "address": "0x141062F0Bf50f25D47425BcB7d18E5540B151297",
+        "contract": "lib/contracts-v2/contracts/src/registry/PermissionedRegistry.sol:PermissionedRegistry",
+        "status": "verified",
+        "result": "Pass - Verified",
+        "url": "https://arbiscan.io/address/0x141062F0Bf50f25D47425BcB7d18E5540B151297#code"
+      },
+      {
+        "name": "dnpRegistry",
+        "address": "0x7EB37605F39a217884268ed86E6D256D4d1d1241",
+        "contract": "lib/contracts-v2/contracts/src/registry/PermissionedRegistry.sol:PermissionedRegistry",
+        "status": "verified",
+        "result": "Pass - Verified",
+        "url": "https://arbiscan.io/address/0x7EB37605F39a217884268ed86E6D256D4d1d1241#code"
+      },
+      {
+        "name": "publicRegistry",
+        "address": "0xE4567Ebd3e79129aa5dda0a046C9883c4d3Ab2D4",
+        "contract": "lib/contracts-v2/contracts/src/registry/PermissionedRegistry.sol:PermissionedRegistry",
+        "status": "verified",
+        "result": "Pass - Verified",
+        "url": "https://arbiscan.io/address/0xE4567Ebd3e79129aa5dda0a046C9883c4d3Ab2D4#code"
+      },
+      {
+        "name": "reviewRegistry",
+        "address": "0x024e6858642f7a7255E4E440a6a1663147a3d23A",
+        "contract": "src/reviews/ReviewRegistry.sol:ReviewRegistry",
+        "status": "verified",
+        "result": "Pass - Verified",
+        "url": "https://arbiscan.io/address/0x024e6858642f7a7255E4E440a6a1663147a3d23A#code"
+      },
+      {
+        "name": "bountyPool",
+        "address": "0x6519935e174EAE52d48030eA15F081CF73D8b0DB",
+        "contract": "src/reviews/BountyPool.sol:BountyPool",
+        "status": "verified",
+        "result": "Pass - Verified",
+        "url": "https://arbiscan.io/address/0x6519935e174EAE52d48030eA15F081CF73D8b0DB#code"
+      }
+    ]
+  }
+}

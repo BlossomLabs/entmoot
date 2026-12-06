@@ -1,4 +1,5 @@
 // Reviewer service entrypoint (bun). Configuration is environment only; see agents/reviewer/README.md.
+// `review --dry-run <contenthash>` runs one review and prints it instead of serving (dryrun.ts).
 // Secrets are never logged: the agent key is read from AGENT_KEY_FILE, and every logged error is redacted.
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -10,10 +11,11 @@ import { type Address, type Hex, createWalletClient, http, isAddress, parseAbi, 
 import { privateKeyToAccount } from 'viem/accounts';
 import { arbitrum } from 'viem/chains';
 import { redact } from '../../gateway/app.ts';
-import { NETWORK, createApp } from './app.ts';
+import { NETWORK, assertFacilitatorSupportsNetwork, createApp } from './app.ts';
 import { defaultRun } from './checks/vulns.ts';
+import { dryRunReview } from './dryrun.ts';
 import { DEFAULT_GATEWAY, DEFAULT_MAX_BYTES } from './ipfs.ts';
-import { JobStore, defaultChecks } from './jobs.ts';
+import { DEFAULT_JOB_TIMEOUT_MS, DEFAULT_SECRETS_TIMEOUT_MS, JobStore, defaultChecks } from './jobs.ts';
 import { anthropicReviewer } from './model.ts';
 import { checkBaseNodes } from './resolve.ts';
 import { pinnerFromEnv } from './pin.ts';
@@ -82,6 +84,7 @@ async function main() {
   const facilitator = new HTTPFacilitatorClient({ ...cdp, ...(env.X402_FACILITATOR_URL ? { url: env.X402_FACILITATOR_URL } : {}) });
   const x402 = new x402ResourceServer(facilitator).register(NETWORK, new ExactEvmScheme());
   await x402.initialize();
+  assertFacilitatorSupportsNetwork(x402);
 
   const dataDir = env.DATA_DIR ?? '.';
   const { app } = createApp({
@@ -95,9 +98,10 @@ async function main() {
     store: new JobStore(join(dataDir, 'reviewer-jobs.json')),
     job: {
       ipfs: { gateway: env.IPFS_GATEWAY ?? DEFAULT_GATEWAY, maxBytes: positiveInt('MAX_RELEASE_BYTES', DEFAULT_MAX_BYTES) },
-      checks: defaultChecks({ run: defaultRun, fetch }),
+      checks: defaultChecks({ run: defaultRun, fetch }, { secretsTimeoutMs: positiveInt('REVIEW_SECRETS_TIMEOUT_MS', DEFAULT_SECRETS_TIMEOUT_MS) }),
       review: anthropicReviewer(new Anthropic({ apiKey: need('ANTHROPIC_API_KEY') })),
       pin: pinnerFromEnv(env),
+      timeoutMs: positiveInt('REVIEW_JOB_TIMEOUT_MS', DEFAULT_JOB_TIMEOUT_MS),
     },
     secrets,
     maxConcurrentJobs: positiveInt('MAX_CONCURRENT_JOBS', 1),
@@ -109,7 +113,16 @@ async function main() {
   console.log(`reviewer agent ${agentId} (${account.address}) listening on :${port}`);
 }
 
-main().catch((e) => {
-  console.error(`reviewer failed to start: ${redact(String(e?.message ?? e), secrets)}`);
-  process.exit(1);
-});
+const argv = process.argv.slice(2);
+if (argv[0] === 'review') {
+  // `review --dry-run <contenthash>`: no server, no key, no payment, no attestation (agents/reviewer/README.md)
+  dryRunReview(argv, env).catch((e) => {
+    console.error(`dry run failed: ${redact(String(e?.message ?? e), secrets)}`);
+    process.exit(1);
+  });
+} else {
+  main().catch((e) => {
+    console.error(`reviewer failed to start: ${redact(String(e?.message ?? e), secrets)}`);
+    process.exit(1);
+  });
+}

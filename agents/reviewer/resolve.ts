@@ -101,8 +101,8 @@ export async function resolveName(c: Client, controllers: PackageControllers, na
 }
 
 /** Up to 258 reads, so only called from a paid job. The published version string of `contenthash` and the version right before it, scanning back from the newest. */
-export async function releaseHistory(c: Client, pkg: { controller: Address; name: string }, contenthash: Hex): Promise<{ version?: string; previous?: Subject['previous'] }> {
-  const at = (i: bigint) => readContract(c, { address: pkg.controller, abi: CONTROLLER_ABI, functionName: 'versionAt', args: [pkg.name, i] });
+export async function releaseHistory(c: Client, pkg: { controller: Address; name: string }, contenthash: Hex, signal?: AbortSignal): Promise<{ version?: string; previous?: Subject['previous'] }> {
+  const at = (i: bigint) => (signal?.throwIfAborted(), readContract(c, { address: pkg.controller, abi: CONTROLLER_ABI, functionName: 'versionAt', args: [pkg.name, i] }));
   const count = await readContract(c, { address: pkg.controller, abi: CONTROLLER_ABI, functionName: 'versionCount', args: [pkg.name] });
   const stop = count > BigInt(MAX_HISTORY) ? count - BigInt(MAX_HISTORY) : 0n;
   for (let i = count - 1n; i >= stop && i >= 0n; i--) {
