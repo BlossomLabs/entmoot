@@ -99,10 +99,44 @@ function pemBody(mid: string): boolean {
 
 /** Source-file extensions where a bare PEM header is a parser or test constant (ruling R22). */
 const SOURCE_EXT = /\.(?:py|js|go|rs|c|h|java|rb)$/i;
-/** Directories where language runtimes and package managers install library code and its docs (ruling R22). */
-const LIBRARY_DIR = /(?:^|\/)(?:node_modules|site-packages|dist-packages|vendor|gems|usr\/(?:local\/)?lib|usr\/share|usr\/include)\//;
-/** Whether a BEGIN line without a key body at `path` is a library's header literal rather than a possible key. */
+/**
+ * Install roots of language runtimes' library code (ruling R22), anchored at the image root: Python's dist- and
+ * site-packages, global node_modules, and node_modules directly under a conventional app root. A directory merely
+ * named like one elsewhere does not count.
+ */
+const LIBRARY_DIR = new RegExp(
+  '^(?:' +
+    [
+      String.raw`usr/lib/python3/dist-packages/`,
+      String.raw`usr/(?:local/)?lib/python3\.\d+/(?:site|dist)-packages/`,
+      String.raw`usr/(?:local/)?lib/node_modules/`,
+      String.raw`(?:app|usr/src/app|usr/app|home/node/app|opt/[^/]+)/node_modules/`,
+    ].join('|') +
+    ')',
+);
+/** Whether `path` is library source or under a library install root, where a bare BEGIN line is a parser or test constant. */
 export const headerLiteralPath = (path: string): boolean => SOURCE_EXT.test(path) || LIBRARY_DIR.test(path);
+
+/** Joins adjacent string literals: closing quote, an optional concatenation operator or comma, opening quote. */
+const LITERAL_JOIN = /["'`]\s*(?:(?:\+|\.\.?|&|\|\||,|\\)\s*)?[bru]{0,2}["'`]/gi;
+/** Header literals examined for a body per file; past this many the file is treated as having one (medium). */
+const MAX_BODY_CHECKS = 32;
+/** A run long enough to be (part of) a key body; pure hex (hashes) does not count. */
+const BASE64_RUN = /[A-Za-z0-9+/=]{64,}/g;
+/**
+ * Whether the text after a BEGIN line (up to PEM_MAX_SPAN) holds a key body once source syntax is removed: `\n` and
+ * `\r` escapes, adjacent-literal joins and concatenation operators, and the remaining quotes. A header literal with
+ * no such body is only downgraded in library code (ruling R22); with one, it stays medium wherever it is.
+ */
+export function keyBodyAfter(text: string, from: number): boolean {
+  const flat = text
+    .slice(from, from + PEM_MAX_SPAN)
+    .replace(/\\[nr]/g, '')
+    .replace(LITERAL_JOIN, '')
+    .replace(/["'`]/g, '');
+  for (const m of flat.matchAll(BASE64_RUN)) if (/[^0-9a-fA-F]/.test(m[0])) return true;
+  return false;
+}
 
 type PemHit = { start: number; end: number; complete: boolean };
 /**
@@ -138,6 +172,8 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
   const fh = await open(path, 'r');
   let completeKey = false;
   let incompleteAt: number | undefined;
+  let incompleteBody = false;
+  let bodyChecks = 0;
   const add = (title: string, severity: Finding['severity'], detail: string) => {
     const key = `${label}\0${title}`;
     if (seen.has(key)) return;
@@ -168,6 +204,7 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
         if (!last && hit.start >= WINDOW) break;
         if (!hit.complete) {
           incompleteAt ??= lineAt(hit.start);
+          if (!binary && !incompleteBody) incompleteBody = ++bodyChecks > MAX_BODY_CHECKS || keyBodyAfter(text, hit.end);
           continue;
         }
         const at = lineAt(hit.start);
@@ -185,9 +222,10 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
       line += bytes.subarray(0, Math.min(WINDOW, bytesRead)).reduce((n, c) => n + (c === 10 ? 1 : 0), 0);
     }
     // A BEGIN line with no complete key in a text file: maybe a key in a form not recognised. Never for binaries.
-    // In library source and library paths it is a parser or test constant: listed as info (ruling R22).
+    // With no key body after it, in library source or under a library install root, it is a parser or test
+    // constant: listed as info (ruling R22). A body after it (even split across literals) keeps it medium.
     if (!binary && !completeKey && incompleteAt !== undefined) {
-      if (headerLiteralPath(hint.path)) add('Private key header (no key body)', 'info', `A private key BEGIN line at line ${incompleteAt} with no key body after it, in library source; usually a parser or test constant (value not shown).`);
+      if (!incompleteBody && headerLiteralPath(hint.path)) add('Private key header (no key body)', 'info', `A private key BEGIN line at line ${incompleteAt} with no key body after it, in library source; usually a parser or test constant (value not shown).`);
       else add('Possible private key (incomplete)', 'medium', `A private key BEGIN line at line ${incompleteAt} has no complete key after it (value not shown).`);
     }
   } finally {

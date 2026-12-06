@@ -502,7 +502,7 @@ describe('checkSecrets', () => {
         expect(await scan(name, src)).toEqual([['info', 'Private key header (no key body)', name]]);
       },
     );
-    it.each(['usr/lib/python3/dist-packages/cryptography/README', 'app/node_modules/node-forge/docs/pem.md', 'usr/local/lib/python3.11/site-packages/x/notes.txt', 'usr/share/doc/openssl/pem.txt'])(
+    it.each(['usr/lib/python3/dist-packages/cryptography/README', 'app/node_modules/node-forge/docs/pem.md', 'usr/local/lib/python3.11/site-packages/x/notes.txt', 'usr/lib/node_modules/npm/docs/pem.md'])(
       'a header literal with no key body under a known library path %s is info (R22)',
       async (name) => {
         expect(await scan(name, 'Expects -----BEGIN PRIVATE KEY----- at the start.\n')).toEqual([['info', 'Private key header (no key body)', name]]);
@@ -511,6 +511,52 @@ describe('checkSecrets', () => {
     it('a real PEM block in a source file or library path stays critical (R22)', async () => {
       expect(await scan('app/keys.py', `KEY = '''\n${pemKey()}'''\n`)).toEqual(crit('app/keys.py'));
       expect(await scan('app/node_modules/x/key.pem', pemKey())).toEqual(crit('app/node_modules/x/key.pem'));
+    });
+    it.each(['config/site-packages/notes.txt', 'keys/node_modules/x.md', 'data/vendor/notes.txt', 'usr/share/doc/openssl/pem.txt'])(
+      'a library-looking segment that is not an install root (%s) does not downgrade (R22)',
+      async (name) => {
+        expect(await scan(name, 'Expects -----BEGIN PRIVATE KEY----- at the start.\n')).toEqual([['medium', 'Possible private key (incomplete)', name]]);
+      },
+    );
+    describe('a key body after the header keeps it medium whatever the path (R22)', () => {
+      const body = 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7qqqqqqqqqqqqMIIEvQIBADANBgkqhkiG9w0BAQEFAASC';
+      const medium = (name: string) => [['medium', 'Possible private key (incomplete)', name]];
+      it('a real key body inside a .py file under site-packages', async () => {
+        const name = 'usr/local/lib/python3.11/site-packages/app/key.py';
+        expect(await scan(name, `KEY = "-----BEGIN PRIVATE KEY-----\\n${body}\\n"\n`)).toEqual(medium(name));
+      });
+      it('a key split across concatenated string literals in a .js file', async () => {
+        const name = 'app/node_modules/x/key.js';
+        const pieces = body.match(/.{1,20}/g)!.map((p) => `  '${p}' +`).join('\n');
+        expect(await scan(name, `const k = '-----BEGIN RSA PRIVATE KEY-----\\n' +\n${pieces}\n  '\\n';\n`)).toEqual(medium(name));
+        expect(await scan('web/key.js', `const k = "-----BEGIN PRIVATE KEY-----" +\n${body.match(/.{1,16}/g)!.map((p) => `"${p}"`).join(' + ')};\n`)).toEqual(medium('web/key.js'));
+      });
+      it("cryptography's ssh.py header-only literals are info", async () => {
+        const name = 'usr/local/lib/python3.11/site-packages/cryptography/hazmat/primitives/serialization/ssh.py';
+        const ssh = [
+          '# This file is dual licensed under the terms of the Apache License, Version',
+          '# 2.0, and the BSD License. See the LICENSE file in the root of this repository',
+          '# for complete details.',
+          'from __future__ import annotations',
+          'import binascii',
+          '_SSH_ED25519 = b"ssh-ed25519"',
+          '_SK_MAGIC = b"openssh-key-v1\\0"',
+          '_SK_START = b"-----BEGIN OPENSSH PRIVATE KEY-----"',
+          '_SK_END = b"-----END OPENSSH PRIVATE KEY-----"',
+          '_BCRYPT = b"bcrypt"',
+          '_NONE = b"none"',
+          '_DEFAULT_CIPHER = b"aes256-ctr"',
+          '_DEFAULT_ROUNDS = 16',
+          '_PEM_RC = re.compile(_SK_START + b"(.*?)" + _SK_END, re.DOTALL)',
+          'def load_ssh_private_key(data, password, backend=None, *, unsafe_skip_rsa_key_validation=False):',
+          '    """Load private key from OpenSSH custom encoding."""',
+          '    m = _PEM_RC.search(data)',
+          '    if not m:',
+          '        raise ValueError("Not OpenSSH private key format")',
+          '',
+        ].join('\n');
+        expect(await scan(name, ssh)).toEqual([['info', 'Private key header (no key body)', name]]);
+      });
     });
     it('a header without a body elsewhere (config, docs outside library paths) stays medium (R22)', async () => {
       expect(await scan('config/validator.conf', '-----BEGIN PRIVATE KEY-----\n...\n')).toEqual([['medium', 'Possible private key (incomplete)', 'config/validator.conf']]);
