@@ -47,6 +47,22 @@ describe('createServer', () => {
     expect(res.headers.get('content-type')).toContain('application/json');
   });
 
+  it('does not mount the /api/rpc/arb proxy (I1: unmetered quota drain)', async () => {
+    const res = await createServer((k) => (k === 'RPC_URL_ARB' ? 'https://arb.example.test' : undefined), { root: siteRoot() })
+      .request('/api/rpc/arb', { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }), headers: { 'content-type': 'application/json' } });
+    expect(res.status).toBe(404);
+  });
+
+  it('site responses forbid framing (frame-ancestors none + X-Frame-Options DENY)', async () => {
+    const server = createServer(env, { root: siteRoot() });
+    for (const path of ['/', '/packages/dnp/prysm', '/assets/app.js']) {
+      const res = await server.request(path);
+      expect(res.status, path).toBe(200);
+      expect(res.headers.get('content-security-policy'), path).toBe("frame-ancestors 'none'");
+      expect(res.headers.get('x-frame-options'), path).toBe('DENY');
+    }
+  });
+
   it('falls back to index.html for client routes', async () => {
     const res = await createServer(env, { root: siteRoot() }).request('/packages/dnp/prysm');
     expect(res.status).toBe(200);

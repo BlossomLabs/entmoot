@@ -63,7 +63,7 @@ The verifier's gateway URL is frozen, so the app **must** be served at `https://
 | Name | Read by |
 |---|---|
 | `RPC_URL_MAINNET` | gateway (L1), copy bot (APM) |
-| `RPC_URL_ARB` | gateway (L2: an archive Arbitrum One RPC), `/api/rpc/arb`, both indexers, copy bot |
+| `RPC_URL_ARB` | gateway (L2: an archive Arbitrum One RPC), both indexers, copy bot |
 | `PACKAGE_CONTROLLER_DNP`, `PACKAGE_CONTROLLER_PUBLIC` | `package-index` and the copy bot. Set them to `dnpController` and `publicController` from `arbitrum.json`: the package index has no default. |
 | `PACKAGE_INDEX_FROM_BLOCK` | `package-index`. Set it to the deploy block `530849174` (`arbitrum.json` `fromBlock`). Unset means block 0, which takes thousands of chunks to catch up. |
 | `PACKAGE_INDEX_CONFIRMATIONS`, `REVIEW_INDEX_CONFIRMATIONS` | optional, default 64 |
@@ -77,7 +77,7 @@ Leave `RPC_URL_OP`, `RPC_URL_SEPOLIA`, `RPC_URL_ARB_SEPOLIA` and `RPC_URL_OP_SEP
 
 The env names match the task brief: `MIRROR_KEY` and `MIRROR_ADMIN` are the mirror's own names (`mirror/sync.ts`), so nothing is renamed. The copy bot also needs `PACKAGE_CONTROLLER_DNP` and `PACKAGE_CONTROLLER_PUBLIC`.
 
-**Check the RPC's `eth_getLogs` range before relying on the indexers.** The indexers, `reviews/read.ts` and the `/api/rpc/arb` proxy all ask for up to 50,000 blocks per `eth_getLogs` call. Make sure dRPC (or whichever provider you use) serves that range for Arbitrum One on your plan, with one call over a full 50k window from the deploy block:
+**Check the RPC's `eth_getLogs` range before relying on the indexers.** The indexers and `reviews/read.ts` ask for up to 50,000 blocks per `eth_getLogs` call. Make sure dRPC (or whichever provider you use) serves that range for Arbitrum One on your plan, with one call over a full 50k window from the deploy block:
 
 ```sh
 cast logs --from-block 530849174 --to-block 530899173 --address 0x4e0ccDEB1CFbF8E7F11EA98CB2d9d96c606b9741 --rpc-url $RPC_URL_ARB | head -5
