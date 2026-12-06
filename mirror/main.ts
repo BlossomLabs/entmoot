@@ -1,7 +1,8 @@
 // Hosted mirror (Deno Deploy): every 10 minutes copy new APM versions to the Arbitrum PackageControllers.
 // Env: RPC_URL_MAINNET, RPC_URL_ARB, MIRROR_KEY, MIRROR_ADMIN (Blossom Safe: package admin, never the key),
 // PACKAGE_CONTROLLER_DNP, PACKAGE_CONTROLLER_PUBLIC (optional MIRROR_CHUNK). Each pass pre-flights the roles before writing;
-// the key must be a publisher only, never a namespace admin (ruling R18).
+// the key must be a publisher only, never a namespace admin (ruling R18). Optional review hook: REVIEW_ENDPOINT, REVIEW_PAY_TO,
+// REVIEW_BUDGET_USDC_PER_DAY (default 0 = off) and REVIEW_MAX_PRICE_USDC hire the reviewer with x402 for newly published versions (mirror/review.ts).
 import { redact } from '../gateway/app.ts';
 import { secretsOf, sync } from './sync.ts';
 

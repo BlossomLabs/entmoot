@@ -1,75 +1,117 @@
-# DAppNode packages: launch runbook
+# DAppNode packages on the ENSv2 stack: launch runbook
 
-Order matters. Nothing here is broadcast by tooling in this repo: every on-chain step is run by a person with the right key. RPC URLs contain API keys; never paste them into logs, tickets or chat.
+Order matters. Nothing in this repo broadcasts for you: every on-chain step is a command **you** run, signing with your own Foundry keystore (`--account <keystore>`) or from the Safe. Never put a private key in a file or a command-line flag. RPC URLs carry API keys: never paste them into logs, tickets or chat.
 
-Config files: `contracts/script/packages.json` (admin, adder, registries; placeholders are refused), `contracts/script/chains.json` (verifier parameters), `.env` (git-ignored).
+Design: `docs/superpowers/specs/2026-12-06-ensv2-l2-registries-design.md` (§4 topology, §5 packages, §7 L1 resolver). Mirror details: `mirror/README.md`.
 
-## 1. Durin verifier deployed
+Environment (in the git-ignored `.env`, values never committed): `RPC_URL_MAINNET`, `RPC_URL_ARB` (an archive Arbitrum One RPC), `GATEWAY_URL_ARB` (for `DeployVerifiers`), `PACKAGE_CONTROLLER_DNP`, `PACKAGE_CONTROLLER_PUBLIC`, `MIRROR_ADMIN`. `MIRROR_KEY` is **not** kept in `.env` (step 4).
 
-`contracts/deployments/mainnet.json` must exist (written by `DeployVerifiers` on a real broadcast, `L1=mainnet`). The package resolver reuses the ownerless Arbitrum verifier: the entry of `verifiers` at the position of the enabled `arb` L2 among the enabled mainnet L2s of `script/chains.json` (index 0 while only `arb` is enabled). A `mainnet.dryrun.json` is not enough and is never read.
+Roles: the **Safe** (Blossom Labs) is namespace admin of both `PackageController`s and package admin (token owner) of every mirrored package. The **mirror key** is the publisher of every mirrored package and, after the one-time import, nothing else (ruling R18).
 
-## 2. DeployPackages on Arbitrum One
+## 1. Durin verifier on mainnet
 
-1. Fill `arb.admin` and `arb.adder` in `contracts/script/packages.json` (admin: the account that will later hand over, ideally a Safe; adder: the mirror key's address).
-2. Dry run: `cd contracts && forge script script/DeployPackages.s.sol --rpc-url $RPC_URL_ARB` (writes `deployments/arbitrum.packages.dryrun.json`).
-3. The user broadcasts with their keystore: `... --account <keystore> --broadcast`. This writes `deployments/arbitrum.packages.json` (`factory`, `dnp`, `public`). Commit it.
+`contracts/deployments/mainnet.json` must exist with the Arbitrum verifier, written by a real broadcast of `DeployVerifiers` (`L1=mainnet`, needs `GATEWAY_URL_ARB`):
 
-## 3. Import from APM
-
-Export `REGISTRY_DNP`, `REGISTRY_PUBLIC` (from step 2), `MIRROR_KEY` (the bot; needs ADD_PACKAGE_ROLE on both) and `MIRROR_ADMIN` (the Blossom Safe from step 2, `arb.admin`). Every mirrored repo is created with `MIRROR_ADMIN` as its DEFAULT_ADMIN_ROLE and the key only as its CREATE_VERSION_ROLE holder (spec §7.3).
-
-`import --live` and `sync` refuse unless all four are set, `MIRROR_ADMIN` is a valid address and is not the key's own address. Before writing anything they check on-chain that `MIRROR_ADMIN` holds DEFAULT_ADMIN_ROLE and the key holds ADD_PACKAGE_ROLE on both registries, and refuse otherwise.
-
-1. `bun run mirror:import import --fork` rehearses the whole import on an Arbitrum fork and verifies every contenthash against APM byte-for-byte. It must exit 0.
-2. `bun run mirror:import import --live --yes [--chunk N]` runs it for real. Re-running is safe (it only adds what is missing). `--chunk` (default 64, else env `MIRROR_CHUNK`) is the number of versions per transaction; `mirror/out/report.json` records the one used.
-
-Measured on the fork: 283 transactions, ~510M gas (~$14 at 0.02 gwei, L1 data fee extra).
-
-## 4. Wait about 3 hours
-
-The gateway proves Arbitrum state against an assertion confirmed on L1. Newly written registries are not provable until the assertion covering their blocks is confirmed (BoLD plus the verifier's `minAge`). Testing earlier fails with a stale-state error.
-
-## 5. Mainnet fork test
-
+```sh
+cd contracts
+L1=mainnet forge script script/DeployVerifiers.s.sol --rpc-url $RPC_URL_MAINNET                                   # dry run
+L1=mainnet forge script script/DeployVerifiers.s.sol --rpc-url $RPC_URL_MAINNET --account <keystore> --broadcast   # you
 ```
-export PACKAGES_DNP_REGISTRY=<dnp from arbitrum.packages.json>
-export PACKAGES_PUBLIC_REGISTRY=<public from arbitrum.packages.json>
+
+A `mainnet.dryrun.json` is never read by later steps.
+
+## 2. DeployL2Names on Arbitrum One
+
+1. In `contracts/script/l2names.json` set `arb.namespaceAdmins` to `[<Safe>]` (the first entry also names the resolver implementation). Keep `arb.baseName` = `dappnode.blossomlabs.eth`. Do not list the mirror key.
+2. Dry run, read the simulated addresses and the per-namespace registrations:
+   ```sh
+   cd contracts && forge script script/DeployL2Names.s.sol --rpc-url $RPC_URL_ARB
+   ```
+   It writes `deployments/arbitrum.l2names.dryrun.json`.
+3. Broadcast (you):
+   ```sh
+   forge script script/DeployL2Names.s.sol --rpc-url $RPC_URL_ARB --account <keystore> --broadcast
+   ```
+   It writes `deployments/arbitrum.l2names.json` (`factory`, `resolverImplementation`, `labelStore`, `root`, `dnp`, `dnpRegistry`, `public`, `publicRegistry`). Commit it. Set `PACKAGE_CONTROLLER_DNP` / `PACKAGE_CONTROLLER_PUBLIC` to `dnp` / `public`, and `MIRROR_ADMIN` to the Safe. The root registry's own roles are renounced in the same run, so nobody can add, repoint or remove a namespace; your deployer account keeps no role.
+
+## 3. Rehearse the import on a fork
+
+```sh
+bun run mirror:import import --fork
+```
+
+It forks Arbitrum in anvil, deploys the tree as `DeployL2Names` does, imports all of APM through the controllers and verifies every contenthash and `latest` byte for byte. It must exit 0. About 271k gas per version, in batches of 64 versions (about 17M gas per batch, under Arbitrum's 32M block limit); the full import is about 845M gas (about $23 at 0.02 gwei, L1 data fee extra). While it runs, `ps` shows the RPC URL: use a single-user machine.
+
+## 4. Import with a temporary namespace-admin key, then remove it
+
+1. From the Safe, on **both** controllers: `setNamespaceAdmin(<mirror key address>, true)` (the key must create packages during the import).
+2. Run the import (you). Take the key from your keystore for this one command only:
+   ```sh
+   MIRROR_KEY=$(cast wallet decrypt-keystore <mirror-keystore> | awk '{print $NF}') bun run mirror:import import --live --yes
+   ```
+   It refuses unless `MIRROR_KEY`, `MIRROR_ADMIN`, `PACKAGE_CONTROLLER_DNP`, `PACKAGE_CONTROLLER_PUBLIC` are set, `MIRROR_ADMIN` is a valid address other than the key's, `MIRROR_ADMIN` is a namespace admin of both controllers and the key can create packages on both. Re-running is safe (it adds only what is missing). `--chunk N` overrides the batch size; `mirror/out/report.json` records it.
+3. **Right after**, from the Safe, on both controllers: `setNamespaceAdmin(<mirror key address>, false)`. The Safe stays namespace admin. The import prints this reminder even when it fails.
+4. Check: `cast call <controller> "isNamespaceAdmin(address)(bool)" <mirror key address> --rpc-url $RPC_URL_ARB` returns `false` on both.
+
+## 5. Wait about 3 hours
+
+The gateway proves Arbitrum state against an assertion confirmed on L1 (BoLD plus the verifier's `minAge`). New state is not provable before that; earlier lookups fail with a stale-state error.
+
+## 6. Mainnet fork test
+
+```sh
 bun run test:mainnet -- packages-fork
 ```
 
-Needs `RPC_URL_MAINNET` and `RPC_URL_ARB` in `.env`. It deploys the resolver on a mainnet fork, wires `dappnode.blossomlabs.eth` by impersonating the on-chain `blossomlabs.eth` owner, and resolves `prysm` and `mev-boost` (both namespaces) through UniversalResolverV2 with real proofs. Without the two registry variables it reports skipped. Do not continue until it passes.
+Needs `RPC_URL_MAINNET` and `RPC_URL_ARB`. It deploys the tree and the resolver on forks, configures `dappnode.blossomlabs.eth` by impersonating the real `blossomlabs.eth` owner, and resolves packages in both namespaces through the real UniversalResolverV2. Do not continue until it passes.
 
-## 6. DeployPackageResolver on mainnet
+## 7. DeployEnsResolver on mainnet
 
-1. Fill `mainnet.namespaces[].registry` in `packages.json` with the step 2 addresses.
-2. Dry run: `forge script script/DeployPackageResolver.s.sol --rpc-url $RPC_URL_MAINNET` (reads `deployments/mainnet.json`, writes `mainnet.packages.dryrun.json`).
-3. The user broadcasts (`--account <keystore> --broadcast`), writing `deployments/mainnet.packages.json`. Commit it.
+`UnruggableEnsResolver` links the external library `EnsV2RequestsLinked` (it keeps the resolver under EIP-170). forge deploys the library in the same run, through the deterministic CREATE2 proxy, before the resolver; the simulation lists both transactions.
 
-## 7. ENSv2 wiring
-
-With the `blossomlabs.eth` owner key:
-
-1. Give `blossomlabs.eth` a subregistry (a standard ENSv2 user registry, created with ENS's own tooling), if it has none.
-2. Register `dappnode` in it with the resolver from step 6 as its resolver.
-3. Check with a real client: `contenthash` of `prysm.dnp.dappnode.blossomlabs.eth`.
-
-## 8. Deploy the mirror on Deno Deploy
-
-Separate project: `deno task mirror` (`mirror/main.ts`, `Deno.cron`). Env: `RPC_URL_MAINNET`, `RPC_URL_ARB`, `MIRROR_KEY`, `MIRROR_ADMIN` (required: the Blossom Safe that admins every new repo; never the key's address), `REGISTRY_DNP`, `REGISTRY_PUBLIC`; optional `MIRROR_CHUNK`. Each pass runs the same role pre-flight as step 3 and writes nothing if it fails. Each pass re-reads all of APM and both Arbitrum registries (about 1,000 mainnet calls plus `eth_getLogs` from block 0 every 10 minutes): size the RPC plan for that. It stops being needed once DAppNode publishes directly.
-
-## 9. Handover (later)
-
-`mirror/handover.ts` only reads the chain and writes a Safe Transaction Builder batch (chainId 42161); it never sends transactions.
-
-```
-bun --env-file=.env mirror/handover.ts --dnp $REGISTRY_DNP --public $REGISTRY_PUBLIC \
-  --from <current admin Safe> --admin <DAppNode admin> --publisher <DAppNode publisher> --out handover.safe.json
+```sh
+cd contracts
+L1=mainnet forge script script/DeployEnsResolver.s.sol --rpc-url $RPC_URL_MAINNET                                   # dry run
+L1=mainnet forge script script/DeployEnsResolver.s.sol --rpc-url $RPC_URL_MAINNET --account <keystore> --broadcast   # you
 ```
 
-Import `handover.safe.json` into the current admin's Safe (Transaction Builder) and execute. Per registry and per repo it first grants the roles to DAppNode, then revokes every other member, then the `--from` Safe renounces its own roles last (DEFAULT_ADMIN last within each group), so the Safe stays admin while it revokes. The batch is large (about 4 calls per registry and 3 per repo); split it if the Safe app complains. Then:
+It reads `deployments/mainnet.json` (verifiers) and `script/chains.json` (`mainnet.rootRegistry`, enabled L2s: chainKey 0 = Arbitrum One) and writes the `resolver` into `deployments/mainnet.json`. The linked library address is under `libraries` in `broadcast/DeployEnsResolver.s.sol/1/run-latest.json`. Commit both.
 
-```
-bun --env-file=.env mirror/handover.ts --check --dnp $REGISTRY_DNP --public $REGISTRY_PUBLIC --admin <DAppNode admin> --publisher <DAppNode publisher>
+## 8. Point `dappnode.blossomlabs.eth` at the resolver in ENSv2
+
+With the `blossomlabs.eth` owner (you, or its Safe):
+
+1. Give `blossomlabs.eth` a subregistry (a standard ENSv2 user registry, created with ENS's own tooling) if it has none.
+2. Register `dappnode` in it with the step 7 resolver as its resolver.
+3. Configure the name on the resolver (the caller must control `dappnode.blossomlabs.eth`):
+   ```sh
+   N=0x08646170706e6f64650b626c6f73736f6d6c6162730365746800   # DNS-encoded dappnode.blossomlabs.eth
+   cast send <resolver> "setConfig(bytes,uint64,address,address,bytes,bool,address)" \
+     $N 0 <root from arbitrum.l2names.json> <apex resolver or 0x0000000000000000000000000000000000000000> $N true 0x0000000000000000000000000000000000000000 \
+     --rpc-url $RPC_URL_MAINNET --account <keystore>
+   ```
+   `$N` is the DNS-encoded name (also the L2 base name), chainKey `0` is Arbitrum One, `wildcard` = `true`, verifier `0` = the resolver's own. The apex resolver holds the records of `dappnode.blossomlabs.eth` itself (for example `security-contact`, see `docs/reviews-runbook.md` step 6); with `0` the name has no records of its own, and `setConfig` can be sent again later with one.
+4. Check with a real client: `contenthash` of `prysm.dnp.dappnode.blossomlabs.eth` and of `latest.prysm.dnp.dappnode.blossomlabs.eth` equal the APM contenthash of prysm's latest version.
+
+## 9. Start the hosted mirror (publisher only)
+
+Deno Deploy project running `deno task mirror` (`mirror/main.ts`, `Deno.cron` every 10 minutes). Env, as project secrets: `RPC_URL_MAINNET`, `RPC_URL_ARB`, `MIRROR_KEY`, `MIRROR_ADMIN`, `PACKAGE_CONTROLLER_DNP`, `PACKAGE_CONTROLLER_PUBLIC`; optional `MIRROR_CHUNK`, and the review hook's `REVIEW_ENDPOINT`, `REVIEW_PAY_TO`, `REVIEW_BUDGET_USDC_PER_DAY`, `REVIEW_MAX_PRICE_USDC` (off unless the budget is above 0; `docs/reviews-runbook.md`).
+
+Each pass pre-flights the roles and refuses to run while the key is a namespace admin (step 4.3 not done). A new APM package is logged as "awaiting creation by the namespace admin": the Safe creates it with `createPackage(<name>, <Safe>, [<mirror key address>])` and the next pass mirrors its versions. Each pass re-reads all of APM and the controllers (about 1,000 mainnet calls plus `eth_getLogs` from block 0 every 10 minutes): size the RPC plan for that. The mirror stops being needed once DAppNode publishes directly.
+
+## 10. Handover (later)
+
+`mirror/handover.ts` only reads the chain and writes a Safe Transaction Builder batch (chainId 42161):
+
+```sh
+bun --env-file=.env mirror/handover.ts --dnp $PACKAGE_CONTROLLER_DNP --public $PACKAGE_CONTROLLER_PUBLIC \
+  --from <Safe> --admin <DAppNode admin> --publisher <DAppNode publisher> [--from-block <controllers' deployment block>] --out handover.safe.json
 ```
 
-It lists every role member that is not the new admin or publisher, every role that does not contain its new holder, and every contract without an admin, and exits non-zero until all three lists are empty. Finally hand `dappnode.blossomlabs.eth` itself to DAppNode through ENSv2.
+Import `handover.safe.json` into the Safe and execute: it adds the new namespace admin, moves publishers and package tokens, removes every other namespace admin (a leftover import key included) and the Safe last. Then audit:
+
+```sh
+bun --env-file=.env mirror/handover.ts --check --dnp $PACKAGE_CONTROLLER_DNP --public $PACKAGE_CONTROLLER_PUBLIC --admin <DAppNode admin> --publisher <DAppNode publisher>
+```
+
+It exits non-zero until DAppNode holds every role and nobody else does. Finally hand `dappnode.blossomlabs.eth` itself to DAppNode through ENSv2.
