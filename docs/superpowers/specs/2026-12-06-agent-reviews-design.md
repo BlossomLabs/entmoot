@@ -1,7 +1,7 @@
 # Agent reviews and bug bounties for DAppNode releases — design
 
 Status: draft, 2026-12-06. Built for an agentic-markets hackathon that requires ERC-8004 and x402.
-Related: `2026-12-05-dappnode-packages-design.md` (packages, version text records §15), the Mirrormere canvas.
+Related: `2026-12-05-dappnode-packages-design.md` (packages, version text records §15), the Entmoot canvas.
 
 ## 1. Intent
 
@@ -11,7 +11,7 @@ Why: today nobody vouches for a release except its publisher. This gives users a
 
 ## 2. Trust model (decided)
 
-- **Reviews are opinions, not proofs.** They never affect name resolution or release verification; Mirrormere's "no trusted server" promise stays about resolution. The page always says who vouched.
+- **Reviews are opinions, not proofs.** They never affect name resolution or release verification; Entmoot's "no trusted server" promise stays about resolution. The page always says who vouched.
 - **The bounty pool's owner decides claims and pays them.** That's a Safe held by Blossom Labs (and DAppNode after the handover), like a normal bug bounty programme: it works because the owner's reputation is on the line. No judge votes, no slashing, no reviewer bonds.
 - Reviewer agents are run by DAppNode or Blossom Labs at first. Anyone registered in ERC-8004 may attest, but **the pool covers only attestations by reviewers the pool owner has approved**.
 
@@ -22,7 +22,7 @@ Rejected approaches (discussed 2026-12-06): reviewer bonds slashed by a judge-ag
 Goals:
 - A reviewer agent that anyone can hire with x402 for a release, that attests on-chain and publishes a report.
 - A bounty pool that pays in-scope bugs in attested releases, with outcomes written to ERC-8004 Reputation.
-- Mirrormere shows reviews, coverage, claims and `security` warnings on version pages, and lets a wallet request a review (x402) and report a bug.
+- Entmoot shows reviews, coverage, claims and `security` warnings on version pages, and lets a wallet request a review (x402) and report a bug.
 - A clear, published definition of what counts as a bug (§5).
 
 Non-goals: trustless claim judging; reviewer bonds; reviewing anything other than DAppNode releases in v1 (other subjects fit the same contract later); automatic payouts.
@@ -37,7 +37,7 @@ All contracts on Arbitrum One, next to the package registries. USDC is Arbitrum 
 
 - Identity registry `0x8004A169FB4a3325136EB29fA0ceB6D2e539a432` and Reputation registry `0x8004BAa17C55a88189AE136b182e5fdA19dE9b63`, live on Arbitrum One and Ethereum. The Validation registry exists only on Ethereum and is not used.
 - A reviewer registers once (`register(agentURI)`). Its registration file (agentURI, on IPFS) lists the review endpoint, price, and what it reviews. Its ENS name may link back with ENSIP-25 (`agent-registration[<registry>][<agentId>]` = `1`).
-- Feedback: `giveFeedback(agentId, value, valueDecimals, tag1, tag2, endpoint, feedbackURI, feedbackHash)`; feedback is keyed by the caller, so the bounty pool contract is the single "client" whose feedback Mirrormere shows (`getSummary(agentId, [pool], "dappnode-review", "")`).
+- Feedback: `giveFeedback(agentId, value, valueDecimals, tag1, tag2, endpoint, feedbackURI, feedbackHash)`; feedback is keyed by the caller, so the bounty pool contract is the single "client" whose feedback Entmoot shows (`getSummary(agentId, [pool], "dappnode-review", "")`).
 
 ### 4.2 `ReviewRegistry` (new, no admin)
 
@@ -46,7 +46,7 @@ Records attestations. One per (release, reviewer).
 - `attest(bytes contenthash, uint256 agentId, Verdict verdict, string reportURI)`; `Verdict` is `Pass` or `Problems`.
   - Caller must be authorised for `agentId` in the Identity registry (`isAuthorizedOrOwner`).
   - `contenthash` is the raw ENSIP-7 bytes the version name resolves to, exactly as `PackageRepo` stores them (e.g. `0xe301…`), not a CID string. Versions are immutable (packages spec §7), so an attestation keeps matching its name forever; a tag such as `latest` resolves to a version and shows that version's attestations.
-  - The release is identified by `keccak256(contenthash)`, so an attestation can't be moved to other content. The contract does not check that the contenthash is a published version; Mirrormere shows only attestations for contenthashes it finds through the package names.
+  - The release is identified by `keccak256(contenthash)`, so an attestation can't be moved to other content. The contract does not check that the contenthash is a published version; Entmoot shows only attestations for contenthashes it finds through the package names.
   - Stores verdict, reportURI, agentId and `block.timestamp`. The timestamp is the bug-scope cutoff (§5).
   - A second call for the same (release, agentId) reverts. Attestations can't be edited or withdrawn.
 - Views: `attestation(releaseHash, agentId)`, `reviewersOf(releaseHash)` (array of agentIds), event `Attested`.
@@ -80,7 +80,7 @@ Holds USDC, covers attestations, decides claims.
 
 ### 4.5 Bug-hunter agent (demo)
 
-Watches `Attested` events, re-scans covered releases for vulnerabilities whose advisories were published **before** the attestation, and files a claim when it finds one. It shows the loop end to end; humans use Mirrormere's "Report a bug".
+Watches `Attested` events, re-scans covered releases for vulnerabilities whose advisories were published **before** the attestation, and files a claim when it finds one. It shows the loop end to end; humans use Entmoot's "Report a bug".
 
 ### 4.6 Copy bot
 
@@ -108,21 +108,21 @@ Doesn't pay:
 
 Severity: **critical** — funds or keys at risk, or malicious content; **high** — users exposed by default; **medium** — a mismatch with no direct harm. The owner picks the amount up to the cap. The advisory's publish date settles "already public".
 
-The same text is published on Mirrormere's bounty page and linked from every claim.
+The same text is published on Entmoot's bounty page and linked from every claim.
 
 ## 6. Disclosure
 
 Claims are filed on-chain but the details aren't: the claim carries only `evidenceHash`, the keccak256 of the full report, which the hunter sends privately to the pool owners through a contact listed on the bounty page (text record `security-contact` on `dappnode.blossomlabs.eth`). The hash proves later that the report existed when the claim was filed. No on-chain encryption in v1 (my call). After `accept`/`reject` the owner may publish the report.
 
-## 7. Mirrormere
+## 7. Entmoot
 
 New on the canvas (built in the web app plan):
 - **Version page, "Reviews" section:** each reviewer (ENS name or agent id, reputation from the pool's feedback), verdict, date, report link, and "covered until"; total bounty cap; open/accepted claims count; a banner for the `security` text record. Buttons: **Request a review** (pays the reviewer with x402 from the connected wallet) and **Report a bug** (files a claim; explains scope §5 first).
 - **Reviewers page:** approved reviewers, their price, reputation and recent attestations.
 - **Bounty page:** scope (§5), caps, pool balance, accepted claims.
-- **CLI:** `mirrormere pull` prints the reviews line ("2 reviews, covered until 2027-03-06") and the `security` record, without blocking the pull.
+- **CLI:** `entmoot pull` prints the reviews line ("2 reviews, covered until 2027-03-06") and the `security` record, without blocking the pull.
 
-The screens are built in the Mirrormere web app plan (React Router + Vite SPA on the octocash stack, Colibri for Ethereum reads), not in this one; this plan delivers the contracts, agents, CLI line and a typed read module the app will use.
+The screens are built in the Entmoot web app plan (React Router + Vite SPA on the octocash stack, Colibri for Ethereum reads), not in this one; this plan delivers the contracts, agents, CLI line and a typed read module the app will use.
 
 Where the data comes from: the `security` record and release data follow the existing proof path. Review data (attestations, claims, pool) is read from Arbitrum with a plain RPC call in v1 and labelled "not yet proven" (my call); exposing it through the package resolver with proofs is a later step.
 
@@ -138,7 +138,7 @@ ERC-8004 calls were checked against the registries' source (erc-8004/erc-8004-co
 
 Network (decided 2026-12-06): **Arbitrum One and Ethereum mainnet, with small real amounts** — reviews priced around 1 USDC, a demo pool of about 50 USDC, demo caps scaled down accordingly (e.g. 30 / 10 / 3 USDC). This requires the package contracts, the import, the package resolver and the ENS wiring to be live first (packages runbook). The user supplies Coinbase CDP API keys, gas ETH and the USDC; every broadcast is run by the user. Development and tests use Arbitrum and mainnet forks.
 
-Demo path, in order: register the reviewer in ERC-8004 → request a review from Mirrormere with x402 → attestation appears on the version page → bug-hunter agent files a claim on a seeded release → the Safe accepts → payout and reputation change shown. Real releases on Arbitrum One where possible; the seeded bad release can be a test package in `public`.
+Demo path, in order: register the reviewer in ERC-8004 → request a review from Entmoot with x402 → attestation appears on the version page → bug-hunter agent files a claim on a seeded release → the Safe accepts → payout and reputation change shown. Real releases on Arbitrum One where possible; the seeded bad release can be a test package in `public`.
 
 ## 10. Decided vs. left to the builder
 

@@ -4,7 +4,7 @@
 
 **Goal:** Reviewer agents registered in ERC-8004 and hired with x402 attest DAppNode releases on Arbitrum; a Safe-owned bounty pool pays in-scope bugs in attested releases and writes outcomes to ERC-8004 Reputation; version names gain text records (for `security` and `notes`).
 
-**Architecture:** Two new Arbitrum contracts, `ReviewRegistry` (no admin; attestations keyed by `keccak256(contenthash)`) and `BountyPool` (owned; USDC, approval intervals, claims, ERC-8004 feedback). A TypeScript read module (`reviews/`) used by agents and, later, Mirrormere. A reviewer agent (Hono + x402, runs in a container with SBOM tools), a bug-hunter agent, and an opt-in copy-bot hook. First, the package contracts gain version text records and the package resolver answers `text` for version and tag names.
+**Architecture:** Two new Arbitrum contracts, `ReviewRegistry` (no admin; attestations keyed by `keccak256(contenthash)`) and `BountyPool` (owned; USDC, approval intervals, claims, ERC-8004 feedback). A TypeScript read module (`reviews/`) used by agents and, later, Entmoot. A reviewer agent (Hono + x402, runs in a container with SBOM tools), a bug-hunter agent, and an opt-in copy-bot hook. First, the package contracts gain version text records and the package resolver answers `text` for version and tag names.
 
 **Tech Stack:** Solidity 0.8.28 / Foundry (existing `contracts/`), OpenZeppelin v5 (`Ownable2Step`, `SafeERC20`); TypeScript + viem, Vitest, prool/anvil (existing); Hono; an x402 server and client library (builder's choice); `@anthropic-ai/sdk` with model `claude-sonnet-5-5` for the written review; `syft` and `grype` CLIs; OSV.dev API for advisory publish dates.
 
