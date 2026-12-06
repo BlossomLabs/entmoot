@@ -68,6 +68,17 @@ contract DeployReviewsTest is Test {
         d.deploy(PLACEHOLDER, address(this));
     }
 
+    function test_runRefusesOtherChains() public {
+        vm.setEnv("REVIEWS_CONFIG", OK);
+        uint256[3] memory wrong = [uint256(1), 10, 421614];
+        for (uint256 i; i < wrong.length; i++) {
+            vm.chainId(wrong[i]);
+            DeployReviews d = new DeployReviews();
+            vm.expectRevert(bytes("DeployReviews: chain must be Arbitrum One (42161) or a local anvil (31337)"));
+            d.run();
+        }
+    }
+
     function test_shippedConfigIsPlaceholderUntilFilled() public {
         DeployReviews d = new DeployReviews();
         vm.expectRevert(bytes("DeployReviews: owner is a placeholder; fill in script/reviews.json"));

@@ -47,7 +47,8 @@ contract DeployL2NamesTest is Test {
             assertEq(uint8(d.root.getStatus(id)), uint8(IPermissionedRegistry.Status.RESERVED), labels[i]);
             assertEq(d.root.getExpiry(id), type(uint64).max, labels[i]);
             assertEq(
-                c.baseNode(), NameCoder.namehash(NameCoder.encode(string.concat(labels[i], ".dappnode.blossomlabs.eth")), 0)
+                c.baseNode(),
+                NameCoder.namehash(NameCoder.encode(string.concat(labels[i], ".dappnode.blossomlabs.eth")), 0)
             );
             assertEq(address(c.factory()), address(d.factory));
             assertTrue(c.isNamespaceAdmin(SAFE));
@@ -63,6 +64,14 @@ contract DeployL2NamesTest is Test {
         DeployL2Names s = new DeployL2Names();
         vm.expectRevert(bytes("DeployL2Names: namespace admin is a placeholder; fill in script/l2names.json"));
         s.deploy(PLACEHOLDER, address(s));
+    }
+
+    function test_deployL2Names_runRefusesOtherChains() public {
+        vm.setEnv("L2NAMES_CONFIG", OK);
+        vm.chainId(10);
+        DeployL2Names s = new DeployL2Names();
+        vm.expectRevert(bytes("DeployL2Names: chain must be Arbitrum One (42161) or a local anvil (31337)"));
+        s.run();
     }
 
     function test_deployL2Names_runWritesDryrunFile() public {
