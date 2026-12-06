@@ -12,7 +12,7 @@ import {
 } from 'viem';
 import { mainnet } from 'viem/chains';
 import { UnverifiedError } from './colibri.ts';
-import { InvalidNameError, ReleaseError, type VerifyStep, resolveRelease, versionName } from './packages.ts';
+import { InvalidNameError, ROOT_NAME, ReleaseError, type VerifyStep, readRootText, resolveRelease, versionName } from './packages.ts';
 
 const UR = '0x00000000000000000000000000000000000000aa' as Address;
 const RESOLVER = '0x00000000000000000000000000000000000000bb' as Address;
@@ -275,5 +275,31 @@ describe('resolveRelease', () => {
     await resolveRelease('dnp', 'prysm', '2024', { client: c, universalResolver: UR, kind: 'tag' }).catch(() => {});
     // DNS-encoded name starts with the label "2024"
     expect(names[0].startsWith('0x04' + Buffer.from('2024').toString('hex'))).toBe(true);
+  });
+});
+
+describe('readRootText', () => {
+  it('reads a text record of dappnode.blossomlabs.eth pinned to the verified head', async () => {
+    const seen = { heads: 0, blocks: [] as unknown[] };
+    const names: string[] = [];
+    const c = mock(async (params) => {
+      const { args } = decodeFunctionData({ abi: urAbi, data: params[0].data });
+      names.push(args[0] as string);
+      const inner = records('0x', { 'security-contact': 'mailto:security@blossom.example' })(args[1] as Hex);
+      return encodeFunctionResult({ abi: urAbi, functionName: 'resolveWithGateways', result: [inner, RESOLVER] });
+    }, seen);
+    await expect(readRootText('security-contact', { client: c as any, universalResolver: UR })).resolves.toBe('mailto:security@blossom.example');
+    expect(seen.heads).toBe(1);
+    expect(seen.blocks).toEqual([HEAD]);
+    expect(names[0]).toContain(Buffer.from('dappnode').toString('hex'));
+    expect(ROOT_NAME).toBe('dappnode.blossomlabs.eth');
+  });
+
+  it('answers null for an unset record and rejects when Colibri cannot verify', async () => {
+    await expect(readRootText('security-contact', { client: client(records('0x', {})) as any, universalResolver: UR })).resolves.toBeNull();
+    const bad = mock(() => {
+      throw new UnverifiedError('eth_call');
+    });
+    await expect(readRootText('security-contact', { client: bad as any, universalResolver: UR })).rejects.toThrow();
   });
 });

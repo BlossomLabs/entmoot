@@ -272,3 +272,17 @@ export async function resolveRelease(ns: Namespace, name: string, versionOrTag?:
   }
   return { contenthash, cid, texts, steps: snapshot() };
 }
+
+/**
+ * A text record of the root name `dappnode.blossomlabs.eth` (e.g. `security-contact`), read like a release's
+ * records: one verified head, then a strict `getEnsText` pinned to it on the Colibri client. `null` when the
+ * record is not set (proven absent). Rejects if Colibri cannot verify the call or the resolver errors.
+ */
+export async function readRootText(key: string, opts: Pick<ResolveOptions, 'client' | 'universalResolver' | 'signal'> = {}): Promise<string | null> {
+  opts.signal?.throwIfAborted();
+  const client = opts.client ?? l1Client();
+  const universalResolverAddress = opts.universalResolver ?? deployment().l1.universalResolver;
+  const blockNumber = await client.getBlockNumber({ cacheTime: 0 });
+  const value = await getEnsText(client, { name: ROOT_NAME, key, universalResolverAddress, strict: true, gatewayUrls: [LOCAL_BATCH_GATEWAY], blockNumber });
+  return value ? value : null;
+}
