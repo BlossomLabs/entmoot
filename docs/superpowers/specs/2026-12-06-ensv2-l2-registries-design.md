@@ -1,6 +1,6 @@
 # ENSv2 registries on L2 — design
 
-Status: draft for approval, 2026-12-06 (revised after builder check). Supersedes the L2 contract parts of `2026-12-05-dappnode-packages-design.md` (§7–§9, §15) and the L2-reading parts of `2026-12-05-unruggable-durin-design.md` (§7.1–§7.4). Nothing here is deployed yet, so nothing is migrated on-chain except existing third-party Durin registries (§8).
+Status: draft for approval, 2026-12-06 (revised after builder check). Supersedes the L2 contract parts of `2026-12-05-dappnode-packages-design.md` (§7–§9, §15) and the L2-reading parts of `2026-12-05-unruggable-durin-design.md` (§7.1–§7.4). Nothing here is deployed yet,; existing third-party Durin registries keep being read as they are (§8).
 
 ## 1. Intent
 
