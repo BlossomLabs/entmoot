@@ -11,6 +11,7 @@ import { arbitrum } from 'viem/chains';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Finding } from '../../agents/reviewer/checks/report.ts';
 import { type Release, loadRelease } from '../../agents/reviewer/release.ts';
+import { runHunter } from '../../agents/hunter/main.ts';
 import { type ScanDeps, scanOnce } from '../../agents/hunter/scan.ts';
 import { SEVERITY } from '../../reviews/abi.ts';
 import { releaseHash } from '../../reviews/read.ts';
@@ -78,7 +79,7 @@ function deps(o: Partial<ScanDeps> & { live?: boolean } = {}) {
   tmps.push(out);
   const d: ScanDeps = {
     client: chain,
-    addresses: { registry, pool, reputation: '0x0000000000000000000000000000000000000001', fromBlock: 0n },
+    addresses: { registry, pool, fromBlock: 0n },
     loadRelease: async () => release,
     checkVulns: async () => [],
     checkSecrets: async () => [],
@@ -227,5 +228,71 @@ describe('hunter', () => {
     const before = await claimCount();
     await scanOnce(deps({ live: true, checkVulns: async () => [info], checkSecrets: async () => [med] }).d, block);
     expect(await claimCount()).toBe(before);
+  });
+
+  it.each([
+    ['Archive too large to scan', 'medium'],
+    ['Unscannable archive', 'medium'],
+    ['File partially scanned', 'medium'],
+    ['Archive entry escapes extraction directory', 'high'],
+  ] as const)('treats incomplete finding "%s" as scan-failed, never a claim, even with a paying cap', async (title, severity) => {
+    const { contenthash, block } = await attested(APPROVED);
+    await send(pool, 'BountyPool', 'setCap', [SEVERITY.medium, 3_000_000n]);
+    try {
+      const f: Finding = { check: 'secrets', severity, title, detail: 'x', file: 'a.tar', incomplete: true };
+      const before = await claimCount();
+      const res = await scanOnce(deps({ live: true, checkSecrets: async () => [f] }).d, block);
+      expect(await claimCount()).toBe(before);
+      expect(res.find((r) => r.releaseHash === releaseHash(contenthash))?.action).toBe('scan-failed');
+    } finally {
+      await send(pool, 'BountyPool', 'setCap', [SEVERITY.medium, 0n]);
+    }
+  });
+
+  it('logs claim-reverted with the tx hash when the claim reverts, not claimed', async () => {
+    const { contenthash, at, block } = await attested(APPROVED);
+    // coverage ends between the scan's coverage read and the claim: jump past the 90-day window while checks run
+    const { d, logs } = deps({
+      live: true,
+      checkVulns: async (_r, atDate) => {
+        await chain.increaseTime({ seconds: 91 * 86400 });
+        await chain.mine({ blocks: 1 });
+        return [vuln(Math.floor(atDate.getTime() / 1000) - 86400)];
+      },
+    });
+    const before = await claimCount();
+    const res = await scanOnce(d, block);
+    const r = res.find((x) => x.releaseHash === releaseHash(contenthash))!;
+    expect(await claimCount()).toBe(before);
+    expect(r.action).toBe('claim-reverted');
+    expect(r.txHash).toMatch(/^0x[0-9a-f]{64}$/);
+    expect(logs.join('\n')).toContain(r.txHash!);
+    expect(at).toBeGreaterThan(0);
+  });
+
+  describe('main --once', () => {
+    const envFor = (from: bigint) => ({ RPC_URL_ARB: 'http://unused', REVIEW_REGISTRY: registry, BOUNTY_POOL: pool, REVIEW_FROM_BLOCK: String(from) });
+
+    it('one dry-run cycle sends nothing, prints the would-claim line and advances the cursor', async () => {
+      const { contenthash, at, block } = await attested(APPROVED);
+      const { d, logs, out } = deps();
+      const before = await claimCount();
+      const head = await chain.getBlockNumber();
+      const { from } = await runHunter(['--once'], envFor(block), { client: chain, outDir: out, log: (m) => logs.push(m), loadRelease: d.loadRelease, checkVulns: vulnsPublished(at - 86400), checkSecrets: async () => [] });
+      expect(await claimCount()).toBe(before);
+      expect(logs.join('\n')).toContain(`would claim ${releaseHash(contenthash)}`);
+      expect(from).toBe(head + 1n);
+    });
+
+    it('keeps the cursor when a scan fails so it is retried', async () => {
+      const { block } = await attested(APPROVED);
+      const { logs, out } = deps();
+      const { from } = await runHunter(['--once'], envFor(block), { client: chain, outDir: out, log: (m) => logs.push(m), loadRelease: async () => release, checkVulns: async () => { throw new Error('boom'); } });
+      expect(from).toBe(block);
+    });
+
+    it('refuses --live without --yes', async () => {
+      await expect(runHunter(['--live', '--once'], envFor(0n), { client: chain })).rejects.toThrow('--yes');
+    });
   });
 });

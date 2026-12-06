@@ -624,6 +624,7 @@ describe('checkSecrets', () => {
     const r = await loadRelease(d);
     const fs = await checkSecrets({ ...r, archives: r.archives.filter((a) => a.name.startsWith('evil')) });
     expect(fs.map((f) => [f.severity, f.title])).toEqual([['high', 'Archive entry escapes extraction directory']]);
+    expect(fs.every((x) => x.incomplete === true)).toBe(true);
   });
   it('caps total unpacked bytes', async () => {
     const d = copyFixture('clean');
@@ -633,6 +634,7 @@ describe('checkSecrets', () => {
     const r = await loadRelease(d);
     const fs = await checkSecrets({ ...r, archives: r.archives.filter((a) => a.name.startsWith('big')) }, { maxUnpackedBytes: 100_000 });
     expect(fs.map((f) => [f.severity, f.title])).toEqual([['medium', 'Archive too large to scan']]);
+    expect(fs.every((x) => x.incomplete === true)).toBe(true);
   });
 });
 
@@ -687,6 +689,7 @@ describe('hostile archives', () => {
     writeFileSync(join(d, 'big.log'), 'x'.repeat(10_000));
     const fs = await checkSecrets(await loadRelease(d), { maxScanFileBytes: 4096 });
     expect(fs.map((f) => [f.severity, f.title, f.file])).toEqual([['medium', 'File partially scanned', 'big.log']]);
+    expect(fs.every((x) => x.incomplete === true)).toBe(true);
   });
   it('budget overrun rejects cleanly with writes in flight', async () => {
     const w = scratch();
@@ -699,6 +702,7 @@ describe('hostile archives', () => {
     bad[148] = 0x39; // corrupt the checksum
     const fs = await checkSecrets(await releaseWith('bad_linux-amd64.tar', bad));
     expect(fs.map((f) => [f.severity, f.title])).toEqual([['medium', 'Unscannable archive']]);
+    expect(fs.every((x) => x.incomplete === true)).toBe(true);
   });
   it('conflicting entries make the archive unscannable (medium)', async () => {
     const fs = await checkSecrets(await releaseWith('c_linux-amd64.tar', rawTar([{ name: 'a', data: 'x' }, { name: 'a/b', data: 'y' }])));

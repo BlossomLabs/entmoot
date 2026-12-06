@@ -6,6 +6,8 @@ export type Finding = {
   title: string;
   detail: string;
   file?: string;
+  /** The check could not (fully) examine something; the finding says what was skipped, not that a bug exists. */
+  incomplete?: true;
 };
 
 /** The model-written part of a review: prose plus any findings it raised (forced to `check: 'model'`). */

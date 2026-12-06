@@ -176,14 +176,14 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
   } finally {
     await fh.close();
   }
-  if (st.size > limit) out.push({ check: 'secrets', severity: 'medium', title: 'File partially scanned', detail: `${label} is ${st.size} bytes; only the first ${limit} were scanned.`, file: label });
+  if (st.size > limit) out.push({ check: 'secrets', severity: 'medium', title: 'File partially scanned', detail: `${label} is ${st.size} bytes; only the first ${limit} were scanned.`, file: label, incomplete: true });
 }
 
 async function scanTree(dir: string, label: string, out: Finding[], seen: Set<string>, maxBytes: number, executables: Set<string>): Promise<void> {
   for (const f of await walkFiles(dir, MAX_UNPACKED_FILES)) await scanFile(join(dir, f), `${label}${f}`, out, seen, maxBytes, { path: f, exec: executables.has(f) });
 }
 /** Fail closed: an archive that could not be scanned is a problem, not a pass. */
-const unscannable = (a: ImageArchive, why: string, file = a.name): Finding => ({ check: 'secrets', severity: 'medium', title: 'Unscannable archive', detail: `${file} was not scanned for secrets: ${why}`, file });
+const unscannable = (a: ImageArchive, why: string, file = a.name): Finding => ({ check: 'secrets', severity: 'medium', title: 'Unscannable archive', detail: `${file} was not scanned for secrets: ${why}`, file, incomplete: true });
 
 /** Unpacks a docker-save archive (and its layer tars) into `work` and scans every file. */
 async function scanArchive(a: ImageArchive, work: string, o: Required<SecretOptions>, out: Finding[], seen: Set<string>): Promise<void> {
@@ -230,7 +230,7 @@ async function scanArchive(a: ImageArchive, work: string, o: Required<SecretOpti
 
 function reportUnpack(a: ImageArchive, label: string, r: UnpackResult, out: Finding[]): void {
   const show = (xs: string[]) => xs.slice(0, 5).map((e) => JSON.stringify(e.slice(0, 120))).join(', ');
-  if (r.escapes.length) out.push({ check: 'secrets', severity: 'high', title: 'Archive entry escapes extraction directory', detail: `${label} has ${r.escapes.length} entries with paths outside the archive root, e.g. ${show(r.escapes)}. They were not unpacked.`, file: label });
+  if (r.escapes.length) out.push({ check: 'secrets', severity: 'high', title: 'Archive entry escapes extraction directory', detail: `${label} has ${r.escapes.length} entries with paths outside the archive root, e.g. ${show(r.escapes)}. They were not unpacked.`, file: label, incomplete: true });
   if (r.conflicts.length) out.push(unscannable(a, `${r.conflicts.length} entries conflict with other entries (file against directory), e.g. ${show(r.conflicts)}. They were not unpacked.`, label));
 }
 
@@ -246,7 +246,7 @@ export async function checkSecrets(r: Release, opts: SecretOptions = {}): Promis
     try {
       await scanArchive(a, work, o, out, seen);
     } catch (e: any) {
-      out.push(e instanceof BudgetError ? { check: 'secrets', severity: 'medium', title: 'Archive too large to scan', detail: `${a.name}: ${e.message}. It was not fully scanned.`, file: a.name } : unscannable(a, String(e?.message ?? e).slice(0, 200)));
+      out.push(e instanceof BudgetError ? { check: 'secrets', severity: 'medium', title: 'Archive too large to scan', detail: `${a.name}: ${e.message}. It was not fully scanned.`, file: a.name, incomplete: true } : unscannable(a, String(e?.message ?? e).slice(0, 200)));
     } finally {
       await rm(work, { recursive: true, force: true });
     }
