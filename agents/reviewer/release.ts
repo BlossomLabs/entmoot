@@ -44,10 +44,11 @@ const MAX_FILES = 5000;
 const MAX_JSON_BYTES = 5 * 1024 * 1024;
 
 /** Walks `dir` without following symlinks; returns relative regular-file paths. */
-export async function walkFiles(dir: string, max = MAX_FILES, prefix = '', out: string[] = []): Promise<string[]> {
+export async function walkFiles(dir: string, max = MAX_FILES, prefix = '', out: string[] = [], signal?: AbortSignal): Promise<string[]> {
   for (const e of await readdir(join(dir, prefix), { withFileTypes: true })) {
+    signal?.throwIfAborted();
     const rel = prefix ? `${prefix}/${e.name}` : e.name;
-    if (e.isDirectory()) await walkFiles(dir, max, rel, out);
+    if (e.isDirectory()) await walkFiles(dir, max, rel, out, signal);
     else if (e.isFile()) out.push(rel);
     if (out.length > max) throw new Error(`more than ${max} files`);
   }

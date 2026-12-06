@@ -1,7 +1,8 @@
 // Reviewer service: x402 payment (stub facilitator), name resolution and attestation on a local anvil
 // (chain id 42161), IPFS fetch with CID verification from a stub gateway. Checks, model and pin are mocked.
 // With RPC_URL_ARB set, one extra case runs against an Arbitrum One fork and the real ERC-8004 identity registry.
-import { cpSync, mkdirSync as require_mkdir, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync as require_mkdir, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as netServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,7 +28,7 @@ import { assertFacilitatorSupportsNetwork, createApp } from '../../../agents/rev
 import { dryRunReview } from '../../../agents/reviewer/dryrun.ts';
 import { decodePaymentSignatureHeader } from '@x402/core/http';
 import { fetchRelease } from '../../../agents/reviewer/ipfs.ts';
-import { JobStore, envFileFindings } from '../../../agents/reviewer/jobs.ts';
+import { JobStore, defaultChecks, envFileFindings } from '../../../agents/reviewer/jobs.ts';
 import { MODEL, anthropicReviewer, buildPrompt } from '../../../agents/reviewer/model.ts';
 import { pinataPinner } from '../../../agents/reviewer/pin.ts';
 import { loadRelease } from '../../../agents/reviewer/release.ts';
@@ -880,6 +881,60 @@ describe('job failures never attest', () => {
       await new Promise((r) => setTimeout(r, 300));
       expect(m.pin).not.toHaveBeenCalled();
     });
+    it('with the real secrets scan on a large image, the slot and dirs are held until checkSecrets settles (R23)', async () => {
+      // a docker-save-like archive: an outer tar holding one ~64 MB layer tar of plain text files
+      const big = scratch();
+      const layer = join(big, 'layer');
+      require_mkdir(layer);
+      const text = Buffer.from('lorem ipsum dolor sit amet, consectetur adipiscing elit\n'.repeat(4096));
+      for (let i = 0; i < 280; i++) writeFileSync(join(layer, `f${i}.txt`), text);
+      execFileSync('tar', ['-cf', join(big, 'layer.tar'), '-C', layer, '.']);
+      execFileSync('tar', ['-cf', join(big, 'image.tar'), '-C', big, 'layer.tar']);
+      rmSync(layer, { recursive: true, force: true });
+      rmSync(join(big, 'layer.tar'));
+      const unpackDirs = () => readdirSync(tmpdir()).filter((d) => d.startsWith('review-unpack-'));
+      const before = new Set(unpackDirs());
+      const vuln = { run: async (cmd: string) => (cmd === 'syft' ? '{"artifacts":[]}' : '{"matches":[]}'), fetch };
+      const real = defaultChecks(vuln);
+      let releaseDir = '';
+      let scanSettled = 0;
+      let leftoverAtSecondStart: string[] | undefined;
+      let releaseDirAtSecondStart: boolean | undefined;
+      const m = mocks();
+      m.checks
+        .mockImplementationOnce(async (r: any, at: Date, signal: AbortSignal) => {
+          releaseDir = r.dir;
+          cpSync(join(big, 'image.tar'), join(r.dir, 'image.tar'));
+          try {
+            return await real({ ...r, archives: [{ name: 'image.tar', path: join(r.dir, 'image.tar') }] }, at, signal);
+          } finally {
+            scanSettled = Date.now();
+          }
+        })
+        .mockImplementation(async () => {
+          leftoverAtSecondStart = unpackDirs().filter((d) => !before.has(d));
+          releaseDirAtSecondStart = existsSync(releaseDir);
+          return [];
+        });
+      const { app } = await makeApp({ m, timeoutMs: 150, concurrency: 1 });
+      const ids: string[] = [];
+      for (const tag of ['bigA', 'bigB']) {
+        const dir = variant('clean', bumpDescription(tag));
+        const car = await carOf(dir, releaseFiles(dir));
+        host(car);
+        const res = await post(app, { contenthash: car.contenthash }, await pay(await post(app, { contenthash: car.contenthash })));
+        ids.push((await res.json()).jobId);
+      }
+      const first = await waitJob(app, ids[0], 60_000);
+      expect(first.status).toBe('failed');
+      expect(first.error).toMatch(/timed out/);
+      expect((await waitJob(app, ids[1], 60_000)).status).toBe('done');
+      expect(scanSettled).toBeGreaterThan(0);
+      // the second job started only after the first job's scan settled and its dirs were removed
+      expect(leftoverAtSecondStart).toEqual([]);
+      expect(releaseDirAtSecondStart).toBe(false);
+      expect(unpackDirs().filter((d) => !before.has(d))).toEqual([]);
+    }, 120_000);
     it('after a timeout the job slot is held until the timed-out pipeline settles', async () => {
       let release!: () => void;
       const stuck = new Promise<void>((r) => (release = r));

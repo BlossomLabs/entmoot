@@ -109,7 +109,8 @@ export type UnpackResult = {
  * emits them; every write stream has its handlers attached at creation, and all of them are closed before this
  * returns or throws, so the caller can safely delete `dest`.
  */
-export async function unpackTar(tarPath: string, dest: string, budget: Budget): Promise<UnpackResult> {
+export async function unpackTar(tarPath: string, dest: string, budget: Budget, signal?: AbortSignal): Promise<UnpackResult> {
+  signal?.throwIfAborted();
   const root = resolve(dest);
   mkdirSync(root, { recursive: true });
   const result: UnpackResult = { escapes: [], conflicts: [], executables: new Set() };
@@ -130,6 +131,9 @@ export async function unpackTar(tarPath: string, dest: string, budget: Budget): 
     stop();
   };
 
+  // an abort destroys the input and every write stream, like a failure; all streams are still closed before returning
+  const onAbort = () => fail(signal!.reason);
+  signal?.addEventListener('abort', onAbort, { once: true });
   parser.on('error', fail);
   parser.on('warn', (_code: string, message: string) => fail(new Error(`malformed tar: ${message}`)));
   parser.on('end', stop);
@@ -186,7 +190,11 @@ export async function unpackTar(tarPath: string, dest: string, budget: Budget): 
     }
   });
   input.pipe(parser as any);
-  await stopped;
+  try {
+    await stopped;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+  }
   input.destroy();
   await Promise.all(closed);
   if (failure) throw failure;

@@ -195,7 +195,7 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
       const bytes = buf.subarray(0, bytesRead);
       if (pos === 0) {
         binary = bytes.subarray(0, 8000).includes(0);
-        if (binary && (hint.exec || programPath(hint.path))) data = await dataSections(fh, st.size);
+        if (binary && (hint.exec || programPath(hint.path))) data = await dataSections(fh, st.size, signal);
       }
       // latin1 keeps string offsets equal to byte offsets (binary files are matched against section ranges).
       const text = bytes.toString(binary ? 'latin1' : 'utf8');
@@ -239,7 +239,7 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
 }
 
 async function scanTree(dir: string, label: string, out: Finding[], seen: Set<string>, maxBytes: number, executables: Set<string>, signal?: AbortSignal): Promise<void> {
-  for (const f of await walkFiles(dir, MAX_UNPACKED_FILES)) await scanFile(join(dir, f), `${label}${f}`, out, seen, maxBytes, { path: f, exec: executables.has(f) }, signal);
+  for (const f of await walkFiles(dir, MAX_UNPACKED_FILES, '', [], signal)) await scanFile(join(dir, f), `${label}${f}`, out, seen, maxBytes, { path: f, exec: executables.has(f) }, signal);
 }
 /** Fail closed: an archive that could not be scanned is a problem, not a pass. */
 const unscannable = (a: ImageArchive, why: string, file = a.name): Finding => ({ check: 'secrets', severity: 'medium', title: 'Unscannable archive', detail: `${file} was not scanned for secrets: ${why}`, file, incomplete: true });
@@ -250,10 +250,10 @@ async function scanArchive(a: ImageArchive, work: string, o: ScanOptions, out: F
   const budget = new Budget(o.maxUnpackedBytes);
   const outer = join(work, 'outer');
   const plain = await toPlainTar(a.path, join(work, 'plain.tar'), decompressBudget, o.decompressXz, o.signal);
-  const outerRes = await unpackTar(plain, outer, budget);
+  const outerRes = await unpackTar(plain, outer, budget, o.signal);
   reportUnpack(a, a.name, outerRes, out);
   let n = 0;
-  for (const f of await walkFiles(outer, MAX_UNPACKED_FILES)) {
+  for (const f of await walkFiles(outer, MAX_UNPACKED_FILES, '', [], o.signal)) {
     o.signal?.throwIfAborted();
     const p = join(outer, f);
     const label = `${a.name}!/${f}`;
@@ -283,7 +283,7 @@ async function scanArchive(a: ImageArchive, work: string, o: ScanOptions, out: F
     }
     const dest = join(work, `layer-${n++}`);
     o.signal?.throwIfAborted();
-    const layerRes = await unpackTar(layerTar, dest, budget);
+    const layerRes = await unpackTar(layerTar, dest, budget, o.signal);
     reportUnpack(a, label, layerRes, out);
     await scanTree(dest, `${label}!/`, out, seen, o.maxScanFileBytes, layerRes.executables, o.signal);
   }

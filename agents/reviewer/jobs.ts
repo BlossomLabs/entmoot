@@ -128,7 +128,9 @@ export function defaultChecks(vuln: VulnDeps, o: { secretsTimeoutMs?: number } =
     const d = deadline(ms, `secrets scan timed out after ${ms} ms (REVIEW_SECRETS_TIMEOUT_MS)`, signal);
     let secrets: Finding[];
     try {
-      secrets = await raceAbort(checkSecrets(r, { signal: d.signal }), d.signal);
+      // awaited, not raced: the scan stops at the abort and has removed its unpack directory when this returns, so
+      // the job slot and work directory are only released after it (R23)
+      secrets = await checkSecrets(r, { signal: d.signal });
     } finally {
       d.clear();
     }
