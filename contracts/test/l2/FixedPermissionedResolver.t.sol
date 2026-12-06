@@ -8,6 +8,7 @@ import {IProxyAuthorization} from "@ensdomains/verifiable-factory/IProxyAuthoriz
 import {NameCoder} from "@ens/contracts/utils/NameCoder.sol";
 import {IContentHashResolver} from "@ens/contracts/resolvers/profiles/IContentHashResolver.sol";
 import {IPermissionedResolver} from "@ensv2/resolver/interfaces/IPermissionedResolver.sol";
+import {PermissionedResolver} from "@ensv2/resolver/PermissionedResolver.sol";
 import {PermissionedResolverLib} from "@ensv2/resolver/libraries/PermissionedResolverLib.sol";
 import {EACBaseRolesLib} from "@ensv2/access-control/libraries/EACBaseRolesLib.sol";
 import {FixedPermissionedResolver} from "../../src/l2/FixedPermissionedResolver.sol";
@@ -82,6 +83,31 @@ contract FixedPermissionedResolverTest is Test {
         assertFalse(ok, "proxiableUUID must not exist");
         (ok,) = address(res).call(abi.encodeCall(IProxyAuthorization.canUpgradeFrom, (address(impl))));
         assertFalse(ok, "canUpgradeFrom must not exist");
+        assertFalse(_dispatches(address(impl), UUPSUpgradeable.upgradeToAndCall.selector), "upgradeToAndCall in dispatcher");
+        assertFalse(_dispatches(address(impl), UUPSUpgradeable.proxiableUUID.selector), "proxiableUUID in dispatcher");
+        assertFalse(_dispatches(address(impl), IProxyAuthorization.canUpgradeFrom.selector), "canUpgradeFrom in dispatcher");
+    }
+
+    /// @dev Whether the implementation's runtime code contains `PUSH4 selector`, as the dispatcher does
+    ///      for every external function. A fallback could otherwise make a call to a missing selector succeed.
+    function _dispatches(address target, bytes4 selector) internal view returns (bool) {
+        bytes memory code = target.code;
+        for (uint256 i; i + 4 < code.length; ++i) {
+            if (
+                code[i] == 0x63 && code[i + 1] == selector[0] && code[i + 2] == selector[1]
+                    && code[i + 3] == selector[2] && code[i + 4] == selector[3]
+            ) return true;
+        }
+        return false;
+    }
+
+    function test_dispatchScanFindsPresentSelectors() public {
+        PermissionedResolver upstream = new PermissionedResolver(makeAddr("namer"));
+        assertTrue(_dispatches(address(upstream), UUPSUpgradeable.upgradeToAndCall.selector));
+        assertTrue(_dispatches(address(upstream), IPermissionedResolver.setAlias.selector));
+        assertTrue(_dispatches(address(impl), FixedPermissionedResolver.setContenthash.selector));
+        assertTrue(_dispatches(address(impl), FixedPermissionedResolver.getAlias.selector));
+        assertTrue(_dispatches(address(impl), FixedPermissionedResolver.initialize.selector));
     }
 
     function test_noSetAlias() public {
@@ -91,6 +117,7 @@ contract FixedPermissionedResolverTest is Test {
         (bool ok,) = address(res).call(abi.encodeCall(IPermissionedResolver.setAlias, (from, to)));
         assertFalse(ok, "setAlias must not exist");
         assertEq(res.getAlias(from), "");
+        assertFalse(_dispatches(address(impl), IPermissionedResolver.setAlias.selector), "setAlias in dispatcher");
     }
 
     // ---------------------------------------------------------------- unchanged behaviour
