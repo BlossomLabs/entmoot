@@ -749,7 +749,8 @@ contract BountyPoolForkTest is Test {
         assertTrue(done);
         address[] memory clients = new address[](1);
         clients[0] = address(pool);
-        (uint64 count, int128 value,) = IReputationRegistry(REPUTATION).getSummary(agentId, clients, "dappnode-review", "");
+        (uint64 count, int128 value,) =
+            IReputationRegistry(REPUTATION).getSummary(agentId, clients, "dappnode-review", "");
         assertEq(count, 1);
         assertEq(value, -100);
     }
