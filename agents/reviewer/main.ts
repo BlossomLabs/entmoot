@@ -15,6 +15,7 @@ import { defaultRun } from './checks/vulns.ts';
 import { DEFAULT_GATEWAY, DEFAULT_MAX_BYTES } from './ipfs.ts';
 import { JobStore, defaultChecks } from './jobs.ts';
 import { anthropicReviewer } from './model.ts';
+import { checkBaseNodes } from './resolve.ts';
 import { pinnerFromEnv } from './pin.ts';
 
 declare const Bun: any;
@@ -69,6 +70,10 @@ async function main() {
     args: [account.address, agentId],
   });
   if (!authorized) throw new Error(`the agent wallet ${account.address} is not owner or operator of agent ${agentId}`);
+  // Fail fast when a configured PackageController does not serve <ns>.dappnode.blossomlabs.eth: the request
+  // path computes names' nodes locally from that suffix.
+  const packageControllers = { dnp: address('PACKAGE_CONTROLLER_DNP', true), public: address('PACKAGE_CONTROLLER_PUBLIC', true) };
+  await checkBaseNodes(client, packageControllers);
   const minGasBalanceWei = BigInt(env.MIN_GAS_WEI ?? DEFAULT_MIN_GAS_WEI);
   const balance = await client.getBalance({ address: account.address });
   if (balance < minGasBalanceWei) console.error(`warning: agent wallet balance ${balance} wei is below MIN_GAS_WEI; payments are refused until it is funded`);
@@ -84,7 +89,7 @@ async function main() {
     account,
     agentId,
     reviewRegistry,
-    packageControllers: { dnp: address('PACKAGE_CONTROLLER_DNP', true), public: address('PACKAGE_CONTROLLER_PUBLIC', true) },
+    packageControllers,
     priceUsdc: env.PRICE_USDC ?? '1',
     x402,
     store: new JobStore(join(dataDir, 'reviewer-jobs.json')),

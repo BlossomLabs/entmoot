@@ -5,7 +5,7 @@
 //   import --live --yes [--chunk N]   REFUSES unless MIRROR_KEY, MIRROR_ADMIN, PACKAGE_CONTROLLER_DNP,
 //                                PACKAGE_CONTROLLER_PUBLIC are set (MIRROR_ADMIN a valid address != the key's),
 //                                and, before writing, unless MIRROR_ADMIN is a namespace admin and the key can
-//                                create packages on both controllers and publishes every package it appends to.
+//                                create packages on both controllers (packages it doesn't publish are skipped).
 //                                One-time bulk import: the key may be a temporary namespace admin; remove it
 //                                right after with setNamespaceAdmin(key, false) (the Safe stays admin)
 //   sync --yes [--chunk N]       one mirror pass, as the hosted bot: same guard, but refuses to run if the key
@@ -66,13 +66,17 @@ async function cmdFork() {
 
 async function cmdLive() {
   assertLiveAllowed(env, flag('--yes'));
-  // the one-time bulk import may use a temporary namespace-admin key (ruling R18)
-  const r = await sync(env, log, { chunk: chunkArg, bulkImport: true });
-  log(KEY_REMOVAL_NOTE);
-  const arb = createPublicClient({ chain: arbitrum, transport: http(need(env, 'RPC_URL_ARB')) });
-  const mismatches = await verify(r.packages, arb, controllersFromEnv(env), r.skips);
-  writeReport({ mode: 'import-live', chunk: r.chunk, ...summarize(r.packages, r.actions, r.skips), mismatches: { count: mismatches.length, items: mismatches.slice(0, 100) }, gas: gasSummary(r.stats) });
-  if (mismatches.length) process.exitCode = 1;
+  // the one-time bulk import may use a temporary namespace-admin key (ruling R18); the reminder to remove it
+  // is printed whether the import succeeds or fails
+  try {
+    const r = await sync(env, log, { chunk: chunkArg, bulkImport: true });
+    const arb = createPublicClient({ chain: arbitrum, transport: http(need(env, 'RPC_URL_ARB')) });
+    const mismatches = await verify(r.packages, arb, controllersFromEnv(env), r.skips);
+    writeReport({ mode: 'import-live', chunk: r.chunk, ...summarize(r.packages, r.actions, r.skips), mismatches: { count: mismatches.length, items: mismatches.slice(0, 100) }, gas: gasSummary(r.stats) });
+    if (mismatches.length) process.exitCode = 1;
+  } finally {
+    log(KEY_REMOVAL_NOTE);
+  }
 }
 
 async function main() {

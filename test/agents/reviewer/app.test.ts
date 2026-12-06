@@ -30,7 +30,7 @@ import { JobStore, envFileFindings } from '../../../agents/reviewer/jobs.ts';
 import { MODEL, anthropicReviewer, buildPrompt } from '../../../agents/reviewer/model.ts';
 import { pinataPinner } from '../../../agents/reviewer/pin.ts';
 import { loadRelease } from '../../../agents/reviewer/release.ts';
-import { parseName } from '../../../agents/reviewer/resolve.ts';
+import { checkBaseNodes, parseName } from '../../../agents/reviewer/resolve.ts';
 import { REGISTRY_ABI } from '../../../reviews/abi.ts';
 import { deployPackageStack } from '../../../mirror/fork.ts';
 
@@ -359,6 +359,17 @@ describe('name parsing', () => {
     for (const bad of ['prysm.dnp.dappnode.blossomlabs.eth', 'v1.prysm.other.dappnode.blossomlabs.eth', 'v1.prysm.dnp.dappnode.eth', 'a.b.v1.prysm.dnp.dappnode.blossomlabs.eth', 'v1.pr_ysm.dnp.dappnode.blossomlabs.eth']) {
       expect(parseName(bad)).toBeUndefined();
     }
+  });
+});
+
+describe('startup check of the package controllers', () => {
+  it('accepts controllers whose base node is <ns>.dappnode.blossomlabs.eth, refuses any other', async () => {
+    await expect(checkBaseNodes(chain, { dnp: dnpController })).resolves.toBeUndefined();
+    const other = (await deployPackageStack(chain, { baseName: 'other.eth', namespaceAdmins: [deployer], account: deployer })).controllers;
+    await expect(checkBaseNodes(chain, { dnp: dnpController, public: other.public })).rejects.toThrow(
+      /PACKAGE_CONTROLLER_PUBLIC .* is not public\.dappnode\.blossomlabs\.eth/,
+    );
+    await expect(checkBaseNodes(chain, { dnp: other.public })).rejects.toThrow(/PACKAGE_CONTROLLER_DNP/);
   });
 });
 

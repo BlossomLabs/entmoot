@@ -77,4 +77,15 @@ contract DeployL2NamesTest is Test {
         assertNotEq(j.readAddress(".dnp"), j.readAddress(".public"));
         vm.removeFile(path);
     }
+
+    /// The namespaces are fixed in the script (`dnp`, `public`); the config carries no unused key for them.
+    function test_deployL2Names_configHasOnlyReadKeys() public view {
+        string[2] memory files = [OK, PLACEHOLDER];
+        for (uint256 i; i < 2; ++i) {
+            string memory j = vm.readFile(string.concat(vm.projectRoot(), files[i]));
+            assertFalse(j.keyExists(".arb.namespaces"), files[i]);
+            assertTrue(j.keyExists(".arb.baseName"), files[i]);
+            assertTrue(j.keyExists(".arb.namespaceAdmins"), files[i]);
+        }
+    }
 }

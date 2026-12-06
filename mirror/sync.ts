@@ -113,11 +113,20 @@ export function deferCreates(actions: Action[], canCreate: CanCreate, log: (m: s
   return { actions: actions.filter((a) => !waiting.has(`${a.ns}/${a.name}`)), skips };
 }
 
+export const KEY_NOT_PUBLISHER = 'skipped: MIRROR_KEY is not a publisher of this package (KEY_NOT_PUBLISHER)';
+
 /**
- * Pre-flight per package, after planning: every append/tag action targets a package the key publishes
- * (packages created in this pass get the key as publisher). Throws listing every package it can't write.
+ * Per package, after planning: append/tag actions on an existing package the key doesn't publish are
+ * skipped and logged (the package admin re-adds the key with addPublisher); every other package keeps
+ * syncing. Packages created in this pass get the key as publisher.
  */
-export async function checkPublishers(client: Client, controllers: Controllers, actions: Action[], publisher: Address): Promise<void> {
+export async function skipUnpublished(
+  client: Client,
+  controllers: Controllers,
+  actions: Action[],
+  publisher: Address,
+  log: (m: string) => void,
+): Promise<{ actions: Action[]; skips: Skip[] }> {
   const created = new Set(actions.filter((a) => a.kind === 'create').map((a) => `${a.ns}/${a.name}`));
   const keys = [...new Set(actions.filter((a) => a.kind !== 'create').map((a) => `${a.ns}/${a.name}`))].filter((k) => !created.has(k));
   const ok = await multicall_(
@@ -127,8 +136,14 @@ export async function checkPublishers(client: Client, controllers: Controllers, 
       return { address: controllers[ns], abi: CONTROLLER_ABI, functionName: 'isPublisher', args: [name, publisher] } as const;
     }),
   );
-  const missing = keys.filter((_, i) => !ok[i]);
-  if (missing.length) throw new Error(`refused to broadcast: MIRROR_KEY ${publisher} is not a publisher of ${missing.join(', ')}`);
+  const blocked = new Set(keys.filter((_, i) => !ok[i]));
+  const skips: Skip[] = [];
+  for (const k of blocked) {
+    const [ns, name] = k.split('/') as [keyof Controllers, string];
+    skips.push({ ns, name, reason: KEY_NOT_PUBLISHER });
+    log(`sync: ${k} ${KEY_NOT_PUBLISHER}`);
+  }
+  return { actions: actions.filter((a) => !blocked.has(`${a.ns}/${a.name}`)), skips };
 }
 
 export const mainnetClient = (env: Env) => createPublicClient({ chain: mainnet, transport: http(need(env, 'RPC_URL_MAINNET')) });
@@ -180,14 +195,17 @@ export async function syncPass(opts: {
   /** Where the key may create packages (from `preflight`); default: everywhere (bulk import, fork). */
   canCreate?: CanCreate;
   log?: (m: string) => void;
+  /** APM source; default readApm(mainnet) (tests pass fixtures). */
+  apm?: () => Promise<{ packages: ApmPackage[]; skips: Skip[] }>;
 }) {
-  const { packages, skips: apmSkips } = await readApm(opts.mainnet as any, { only: opts.only });
+  const { packages, skips: apmSkips } = await (opts.apm ?? (() => readApm(opts.mainnet as any, { only: opts.only })))();
   const arbState = await readArbState(opts.arb, opts.controllers, packages);
   const planned = planSync(packages, arbState, opts.chunk, apmSkips);
-  const deferred = deferCreates(planned.actions, opts.canCreate ?? { dnp: true, public: true }, opts.log ?? (() => {}));
-  const actions = deferred.actions;
-  const skips = [...planned.skips, ...deferred.skips];
-  await checkPublishers(opts.arb, opts.controllers, actions, opts.publisher);
+  const log = opts.log ?? (() => {});
+  const deferred = deferCreates(planned.actions, opts.canCreate ?? { dnp: true, public: true }, log);
+  const allowed = await skipUnpublished(opts.arb, opts.controllers, deferred.actions, opts.publisher, log);
+  const actions = allowed.actions;
+  const skips = [...planned.skips, ...deferred.skips, ...allowed.skips];
   const { txs, stats } = await execute(opts.wallet, opts.controllers, actions, { admin: opts.admin, publisher: opts.publisher });
   return { packages, actions, skips, txs, stats };
 }

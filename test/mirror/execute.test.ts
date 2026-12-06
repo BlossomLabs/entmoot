@@ -10,7 +10,7 @@ import { CONTROLLER_ABI, readArbState } from '../../mirror/arb';
 import { execute, verify } from '../../mirror/execute';
 import { deployPackageStack } from '../../mirror/fork';
 import { planSync } from '../../mirror/plan';
-import { checkPublishers } from '../../mirror/sync';
+import { KEY_NOT_PUBLISHER, preflight, skipUnpublished, syncPass } from '../../mirror/sync';
 import type { Action, ApmPackage, Controllers } from '../../mirror/types';
 
 const ch = (i: number) => `0xe301${i.toString(16).padStart(8, '0')}` as Hex;
@@ -110,14 +110,49 @@ describe('execute / readArbState / verify', () => {
     expect(await verify([p], client, controllers)).toEqual([]);
   }, 120_000);
 
-  test('publisher pre-flight: refuses actions on a package the bot no longer publishes', async () => {
-    const p = mk('dnp', 'small', 4);
-    const { actions } = planSync([p], await readArbState(client, controllers, [p]), 64);
-    expect(actions.map((a) => a.kind)).toEqual(['append', 'tag']);
-    await expect(checkPublishers(client, controllers, actions, bot)).resolves.toBeUndefined();
+  test('a package the key does not publish is skipped and logged; other packages keep syncing', async () => {
+    const small = mk('dnp', 'small', 4);
+    const later = mk('dnp', 'later', 102, '1.0.101');
+    const { actions } = planSync([small, later], await readArbState(client, controllers, [small, later]), 64);
+    expect(actions.map((a) => `${a.kind} ${a.name}`)).toEqual(['append small', 'tag small', 'append later', 'tag later']);
+    const kept = await skipUnpublished(client, controllers, actions, bot, () => {});
+    expect(kept.actions).toEqual(actions);
+    expect(kept.skips).toEqual([]);
     const abi = parseAbi(['function removePublisher(string pkg, address publisher)']);
     const hash = await client.writeContract({ address: controllers.dnp, abi, functionName: 'removePublisher', args: ['small', bot], account: SAFE });
     expect((await client.waitForTransactionReceipt({ hash })).status).toBe('success');
-    await expect(checkPublishers(client, controllers, actions, bot)).rejects.toThrow(/refused to broadcast: .*not a publisher of dnp\/small/);
-  });
+    const logs: string[] = [];
+    const r = await skipUnpublished(client, controllers, actions, bot, (m) => logs.push(m));
+    expect(r.actions.map((a) => `${a.kind} ${a.name}`)).toEqual(['append later', 'tag later']);
+    expect(r.skips).toEqual([{ ns: 'dnp', name: 'small', reason: KEY_NOT_PUBLISHER }]);
+    expect(logs).toEqual([`sync: dnp/small ${KEY_NOT_PUBLISHER}`]);
+    // the pass goes on for the other package
+    await execute(wallet, controllers, r.actions, { admin: SAFE, publisher: bot });
+    expect(await verify([later], client, controllers)).toEqual([]);
+  }, 120_000);
+
+  test('R18 steady state: publisher-only bot, the Safe creates a package with [key], the next pass appends and tags', async () => {
+    // a fresh tree where only the Safe is namespace admin
+    const { controllers: ctls } = await deployPackageStack(wallet, { baseName: 'dappnode.blossomlabs.eth', namespaceAdmins: [SAFE] });
+    const p = mk('dnp', 'fresh', 3);
+    const apm = async () => ({ packages: [p], skips: [] });
+    const { canCreate } = await preflight(client, ctls, SAFE, bot);
+    expect(canCreate).toEqual({ dnp: false, public: false });
+    // before the Safe creates it: awaiting creation, nothing written
+    const logs: string[] = [];
+    const first = await syncPass({ mainnet: client, arb: client, wallet, controllers: ctls, admin: SAFE, publisher: bot, chunk: 64, canCreate, log: (m) => logs.push(m), apm });
+    expect(first.txs).toEqual([]);
+    expect(first.skips).toEqual([{ ns: 'dnp', name: 'fresh', reason: 'awaiting creation by the namespace admin' }]);
+    // the Safe creates it with the key as publisher
+    const hash = await client.writeContract({ address: ctls.dnp, abi: CONTROLLER_ABI, functionName: 'createPackage', args: ['fresh', SAFE, [bot]], account: SAFE });
+    expect((await client.waitForTransactionReceipt({ hash })).status).toBe('success');
+    await expect(preflight(client, ctls, SAFE, bot)).resolves.toEqual({ canCreate: { dnp: false, public: false } });
+    const second = await syncPass({ mainnet: client, arb: client, wallet, controllers: ctls, admin: SAFE, publisher: bot, chunk: 64, canCreate, apm });
+    expect(second.actions.map((a) => a.kind)).toEqual(['append', 'tag']);
+    expect(second.skips).toEqual([]);
+    expect(await verify([p], client, ctls)).toEqual([]);
+    const [, , admin] = await client.readContract({ address: ctls.dnp, abi: CONTROLLER_ABI, functionName: 'packageOf', args: ['fresh'] });
+    expect(getAddress(admin)).toBe(getAddress(SAFE));
+    expect(await client.readContract({ address: ctls.dnp, abi: CONTROLLER_ABI, functionName: 'isNamespaceAdmin', args: [bot] })).toBe(false);
+  }, 120_000);
 });

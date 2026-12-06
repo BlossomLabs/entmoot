@@ -107,7 +107,7 @@ a truncated reply or invalid JSON fails the job. No fallback model is used, beca
 | `AGENT_ID` | ERC-8004 agent id on Arbitrum One. The wallet must be its owner or operator, and this is checked at startup. |
 | `AGENT_KEY_FILE` | **Path** to a file holding the agent wallet's private key (`0x…`, mode 600). The key is never put in the environment. |
 | `REVIEW_REGISTRY` | `ReviewRegistry` address |
-| `PACKAGE_CONTROLLER_DNP`, `PACKAGE_CONTROLLER_PUBLIC` | `PackageController` addresses on Arbitrum (`dnp`, `public` in `deployments/arbitrum.l2names.json`). A namespace whose variable is unset answers `404`. |
+| `PACKAGE_CONTROLLER_DNP`, `PACKAGE_CONTROLLER_PUBLIC` | `PackageController` addresses on Arbitrum (`dnp`, `public` in `deployments/arbitrum.l2names.json`). A namespace whose variable is unset answers `404`. At startup the service refuses to start unless each set controller serves `<ns>.dappnode.blossomlabs.eth` (`baseNode()`). |
 | `PRICE_USDC` | price per review, default `1` |
 | `X402_FACILITATOR_URL` | optional override of Coinbase's facilitator URL |
 | `CDP_API_KEY_ID`, `CDP_API_KEY_SECRET` | CDP keys for the facilitator |

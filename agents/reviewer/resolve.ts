@@ -27,6 +27,7 @@ export type Subject = {
 export class NotFound extends Error {}
 
 const CONTROLLER_ABI = parseAbi([
+  'function baseNode() view returns (bytes32)',
   'function packageOf(string pkg) view returns (address versions, address resolver, address admin, bool recoverable)',
   'function versionCount(string pkg) view returns (uint256)',
   'function versionAt(string pkg, uint256 index) view returns (string version, bytes contenthash)',
@@ -62,6 +63,23 @@ const revertAs =
     if (e instanceof BaseError && e.walk((x) => x instanceof ContractFunctionRevertedError)) return v;
     throw e;
   };
+
+/**
+ * Startup check (once, never on the request path): every configured controller's `baseNode()` is
+ * namehash(`<ns>.dappnode.blossomlabs.eth`), the suffix resolveName computes nodes from. Throws naming the
+ * mismatching env variable.
+ */
+export async function checkBaseNodes(c: Client, controllers: PackageControllers): Promise<void> {
+  for (const ns of NAMESPACES) {
+    const controller = controllers[ns];
+    if (!controller) continue;
+    const expected = `${ns}${NAME_SUFFIX}`;
+    const got = await readContract(c, { address: controller, abi: CONTROLLER_ABI, functionName: 'baseNode' });
+    if (got.toLowerCase() !== namehash(expected)) {
+      throw new Error(`PACKAGE_CONTROLLER_${ns.toUpperCase()} ${controller} is not ${expected} (baseNode ${got})`);
+    }
+  }
+}
 
 /**
  * Resolves a version name (`v3-0-29.`) or a tag (`latest.`) in two reads: the namespace's PackageController

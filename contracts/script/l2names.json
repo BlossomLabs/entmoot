@@ -1,7 +1,8 @@
 {
   "arb": {
     "baseName": "dappnode.blossomlabs.eth",
-    "namespaces": ["dnp", "public"],
-    "namespaceAdmins": ["0x0000000000000000000000000000000000000000"]
+    "namespaceAdmins": [
+      "0x0000000000000000000000000000000000000000"
+    ]
   }
 }

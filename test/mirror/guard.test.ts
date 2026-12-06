@@ -55,6 +55,20 @@ describe('live guard', () => {
   }
 });
 
+describe('bulk import key reminder', () => {
+  test('a failed import --live still reminds the user to remove the temporary namespace-admin key', () => {
+    const r = run(['import', '--live', '--yes'], full); // unroutable RPC: fails at the pre-flight
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).toContain('setNamespaceAdmin(<key>, false)');
+    expect(r.stdout + r.stderr).not.toContain('127.0.0.1:1');
+  });
+  test('the hosted sync does not print it', () => {
+    const r = run(['sync', '--yes'], full);
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).not.toContain('setNamespaceAdmin(<key>, false)');
+  });
+});
+
 describe('pre-flight', () => {
   const ABI = parseAbi(['function isNamespaceAdmin(address) view returns (bool)', 'function openAdding() view returns (bool)']);
   const ctls = { dnp: '0x00000000000000000000000000000000000d0001', public: '0x00000000000000000000000000000000000d0002' } as const;
