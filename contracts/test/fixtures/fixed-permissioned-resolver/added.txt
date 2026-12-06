@@ -1,0 +1,58 @@
+//
+// Non-upgradeable copy of ENSv2 `PermissionedResolver`.
+// Upstream: https://github.com/ensdomains/contracts-v2 @ 48b3e2d39513b9dd32ef1850877a29009bc807b9,
+//           contracts/src/resolver/PermissionedResolver.sol
+// Removed: UUPS upgradeability (`UUPSUpgradeable`, `IProxyAuthorization`) and `setAlias()`.
+// `IPermissionedResolver` declares `setAlias()`, so it is replaced by its parents and its errors.
+// Storage layout and every other function are unchanged; test/l2/FixedPermissionedResolver.t.sol
+// checks this file against the vendored upstream source.
+%%
+import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
+%%
+import {EnhancedAccessControl} from "@ensv2/access-control/EnhancedAccessControl.sol";
+import {IEnhancedAccessControl} from "@ensv2/access-control/interfaces/IEnhancedAccessControl.sol";
+import {IContractNamer} from "@ensv2/reverse-registrar/interfaces/IContractNamer.sol";
+
+import {PermissionedResolverLib} from "@ensv2/resolver/libraries/PermissionedResolverLib.sol";
+import {ResolverProfileRewriterLib} from "@ensv2/resolver/libraries/ResolverProfileRewriterLib.sol";
+%%
+/// @notice A non-upgradeable resolver that supports many profiles, multiple names, and fine-grained permissions.
+%%
+/// Aliasing:
+///
+/// * Aliases cannot be set, so `getAlias()` always returns empty and every name resolves as itself.
+///
+%%
+contract FixedPermissionedResolver is
+    IExtendedResolver,
+    IEnhancedAccessControl,
+    Initializable,
+%%
+    ////////////////////////////////////////////////////////////////////////
+    // Errors
+    ////////////////////////////////////////////////////////////////////////
+
+    /// @notice The resolver profile cannot be answered.
+    /// @dev Error selector: `0x7b1c461b`
+    error UnsupportedResolverProfile(bytes4 selector);
+
+    /// @notice The address could not be converted to `address`.
+    /// @dev Error selector: `0x8d666f60`
+    error InvalidEVMAddress(bytes addressBytes);
+
+    /// @notice The coin type is not a power of 2.
+    /// @dev Error selector: `0x5742bb26`
+    error InvalidContentType(uint256 contentType);
+
+%%
+    /// @notice Initialize the contract.
+    /// @param admin The resolver owner.
+    /// @param roleBitmap The roles granted to `admin`.
+    /// @param setters The setter calldata that avoids permission checks.
+    function initialize(address admin, uint256 roleBitmap, bytes[] calldata setters)
+%%
+    /// @notice Determine which name is queried when `fromName` is resolved.
+    /// @param fromName The source DNS-encoded name.
+    /// @return toName The destination DNS-encoded name or empty if not aliased.
+    function getAlias(bytes memory fromName) public view returns (bytes memory toName) {
+%%

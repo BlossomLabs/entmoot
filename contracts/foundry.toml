@@ -12,6 +12,8 @@ skip = ["HCAProxyInitCode.yul", "HCAProxyNoInitCode.yul"]
 fs_permissions = [
   { access = "read", path = "./script" },
   { access = "read", path = "./test/fixtures" },
+  { access = "read", path = "./src/l2" },
+  { access = "read", path = "./lib/contracts-v2/contracts/src/resolver" },
   { access = "read-write", path = "./deployments" },
 ]
 
