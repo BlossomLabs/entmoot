@@ -1,0 +1,20 @@
+{
+  "version": "2",
+  "fields": [
+    {
+      "id": "FEE_RECIPIENT_ADDRESS",
+      "target": {
+        "type": "environment",
+        "name": "FEE_RECIPIENT_ADDRESS",
+        "service": [
+          "beacon-chain",
+          "validator"
+        ]
+      },
+      "title": "Fee recipient",
+      "description": "Address that receives block rewards",
+      "pattern": "^0x[0-9a-fA-F]{40}$",
+      "required": true
+    }
+  ]
+}

@@ -9,6 +9,7 @@
     "gateway": "bun --env-file=.env gateway/main.ts",
     "test:mirror": "vitest run --config vitest.mirror.config.ts",
     "test:reviews": "forge build --root contracts && vitest run --config vitest.reviews.config.ts",
+    "test:agents": "vitest run --config vitest.agents.config.ts",
     "test:gateway": "vitest run --config vitest.gateway.config.ts",
     "mirror:import": "bun --env-file=.env mirror/cli.ts"
   },
@@ -20,8 +21,10 @@
     "hono": "^4.13.23",
     "multiformats": "^14.0.8",
     "prool": "^0.3.0",
+    "tar": "^7.5.0",
     "viem": "^2.58.10",
-    "vitest": "^5.1.2"
+    "vitest": "^5.1.2",
+    "yaml": "^2.9.1"
   },
   "license": "MIT"
 }
