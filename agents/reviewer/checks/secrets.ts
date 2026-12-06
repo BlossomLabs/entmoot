@@ -119,21 +119,23 @@ export const headerLiteralPath = (path: string): boolean => SOURCE_EXT.test(path
 
 /** Joins adjacent string literals: closing quote, an optional concatenation operator or comma, opening quote. */
 const LITERAL_JOIN = /["'`]\s*(?:(?:\+|\.\.?|&|\|\||,|\\)\s*)?[bru]{0,2}["'`]/gi;
-/** Header literals examined for a body per file; past this many the file is treated as having one (medium). */
-const MAX_BODY_CHECKS = 32;
 /** A run long enough to be (part of) a key body; pure hex (hashes) does not count. */
 const BASE64_RUN = /[A-Za-z0-9+/=]{64,}/g;
 /**
- * Whether the text after a BEGIN line (up to PEM_MAX_SPAN) holds a key body once source syntax is removed: `\n` and
- * `\r` escapes, adjacent-literal joins and concatenation operators, and the remaining quotes. A header literal with
- * no such body is only downgraded in library code (ruling R22); with one, it stays medium wherever it is.
+ * Whether `text` holds anything that could be a key body once source syntax is removed (ruling R23): `\n`/`\r`/`\t`
+ * escapes, `/* … *\/` comments (up to 400 characters), `#` and `//` line comments, `${…}` interpolations, adjacent-
+ * literal joins and concatenation operators, quotes and line breaks. Then any base64 run of 64+ characters that is
+ * not pure hex counts. Every step is a bounded or single-pass regex: linear in the text.
  */
-export function keyBodyAfter(text: string, from: number): boolean {
+export function hasKeyBody(text: string): boolean {
   const flat = text
-    .slice(from, from + PEM_MAX_SPAN)
-    .replace(/\\[nr]/g, '')
+    .replace(/\\[nrt]/g, '')
+    .replace(/\/\*[^]{0,400}?\*\//g, '')
+    .replace(/(?:^|[ \t])(?:#|\/\/)[^\n]*/gm, '')
+    .replace(/\$\{[^}\n]{0,64}\}/g, '')
     .replace(LITERAL_JOIN, '')
-    .replace(/["'`]/g, '');
+    .replace(/["'`]/g, '')
+    .replace(/[ \t]*\r?\n[ \t]*/g, '');
   for (const m of flat.matchAll(BASE64_RUN)) if (/[^0-9a-fA-F]/.test(m[0])) return true;
   return false;
 }
@@ -172,8 +174,8 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
   const fh = await open(path, 'r');
   let completeKey = false;
   let incompleteAt: number | undefined;
-  let incompleteBody = false;
-  let bodyChecks = 0;
+  /** Whether any part of the file (a text file at a library path) could be a key body: then no header is downgraded. */
+  let fileHasBody = false;
   const add = (title: string, severity: Finding['severity'], detail: string) => {
     const key = `${label}\0${title}`;
     if (seen.has(key)) return;
@@ -200,11 +202,13 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
       const last = pos + WINDOW >= limit;
       // Keys span lines, so PEM blocks are found on the whole window. Hits starting in the overlap are left to the next window, where they are whole.
       const lineAt = lineCounter(text, line);
+      // The whole file, window by window (the overlap carries runs across window edges), not only after the header:
+      // a body declared before the header, or joined in any of the recognised ways, keeps the header medium (R23).
+      if (!binary && !fileHasBody && headerLiteralPath(hint.path)) fileHasBody = hasKeyBody(text);
       for (const hit of pemHits(text)) {
         if (!last && hit.start >= WINDOW) break;
         if (!hit.complete) {
           incompleteAt ??= lineAt(hit.start);
-          if (!binary && !incompleteBody) incompleteBody = ++bodyChecks > MAX_BODY_CHECKS || keyBodyAfter(text, hit.end);
           continue;
         }
         const at = lineAt(hit.start);
@@ -222,10 +226,10 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
       line += bytes.subarray(0, Math.min(WINDOW, bytesRead)).reduce((n, c) => n + (c === 10 ? 1 : 0), 0);
     }
     // A BEGIN line with no complete key in a text file: maybe a key in a form not recognised. Never for binaries.
-    // With no key body after it, in library source or under a library install root, it is a parser or test
-    // constant: listed as info (ruling R22). A body after it (even split across literals) keeps it medium.
+    // In library source or under a library install root, in a file with nothing that could be a key body anywhere,
+    // it is a parser or test constant: listed as info (rulings R22, R23). Otherwise it stays medium.
     if (!binary && !completeKey && incompleteAt !== undefined) {
-      if (!incompleteBody && headerLiteralPath(hint.path)) add('Private key header (no key body)', 'info', `A private key BEGIN line at line ${incompleteAt} with no key body after it, in library source; usually a parser or test constant (value not shown).`);
+      if (!fileHasBody && headerLiteralPath(hint.path)) add('Private key header (no key body)', 'info', `A private key BEGIN line at line ${incompleteAt} with no key body after it, in library source; usually a parser or test constant (value not shown).`);
       else add('Possible private key (incomplete)', 'medium', `A private key BEGIN line at line ${incompleteAt} has no complete key after it (value not shown).`);
     }
   } finally {
