@@ -856,6 +856,21 @@ describe('loadRelease env files', () => {
     writeFileSync(join(d, 'deep', 'other.env'), 'Y=1\n');
     const r = await loadRelease(d);
     expect(r.envFiles).toEqual(['.env', 'deep/other.env']);
-    expect(r.envFileEscapes).toEqual(['../outside.env']);
+    expect(r.envFileUnchecked).toEqual([{ ref: '../outside.env', reason: 'outside' }]);
+  });
+
+  it('every env_file that is not a shipped relative path is unchecked: variables, ~, missing files', async () => {
+    const d = copyFixture('clean');
+    const p = join(d, 'docker-compose.yml');
+    writeFileSync(p, readFileSync(p, 'utf8').replace('  validator:\n', '  validator:\n    env_file: ["${CONF_DIR}/x.env", "$HOME/y.env", ~/z.env, not-shipped.cfg, ok.cfg]\n'));
+    writeFileSync(join(d, 'ok.cfg'), 'A=1\n');
+    const r = await loadRelease(d);
+    expect(r.envFiles).toEqual(['ok.cfg']);
+    expect(r.envFileUnchecked).toEqual([
+      { ref: '${CONF_DIR}/x.env', reason: 'variable' },
+      { ref: '$HOME/y.env', reason: 'variable' },
+      { ref: '~/z.env', reason: 'home' },
+      { ref: 'not-shipped.cfg', reason: 'missing' },
+    ]);
   });
 });

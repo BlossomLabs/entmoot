@@ -34,6 +34,9 @@ export type AppConfig = {
   /** Values that must never appear in a response (RPC URLs, API keys). */
   secrets: string[];
   maxConcurrentJobs?: number;
+  /** Attest receipt wait before a job is left `running` and watched (default 5 minutes), and the watch interval. */
+  receiptTimeoutMs?: number;
+  watchIntervalMs?: number;
   /** Below this agent-wallet balance (wei) no payment is taken (503): a paid job could not attest. */
   minGasBalanceWei?: bigint;
   log?: (msg: string) => void;
@@ -52,7 +55,7 @@ export function createApp(cfg: AppConfig) {
   const { client, account, agentId, reviewRegistry, x402, store, secrets } = cfg;
   if (!/^\d+(\.\d{1,6})?$/.test(cfg.priceUsdc) || Number(cfg.priceUsdc) <= 0) throw new Error('PRICE_USDC must be a positive USDC amount');
   const log = cfg.log ?? (() => {});
-  const chain = { client, account, agentId, reviewRegistry, secrets, serialTx: serial() };
+  const chain = { client, account, agentId, reviewRegistry, secrets, serialTx: serial(), receiptTimeoutMs: cfg.receiptTimeoutMs, watchIntervalMs: cfg.watchIntervalMs };
   const runner = new JobRunner(store, (id) => runJob(store, id, cfg.job, chain), cfg.maxConcurrentJobs ?? 1);
   runner.resume();
   /** Paid requests being verified and settled, per release: a second one waits instead of paying twice. */

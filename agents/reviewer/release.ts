@@ -26,8 +26,12 @@ export type Release = {
    * so these are reported separately.
    */
   envFiles: string[];
-  /** `env_file` references that resolve outside the release directory (absolute or climbing out with `..`). */
-  envFileEscapes: string[];
+  /**
+   * `env_file` references that are not exactly a shipped, normalised relative path, so what they load was not
+   * checked: built from a variable (`$X`, `${X}`), in a home directory (`~`), outside the release (absolute or `..`),
+   * or naming a file the release does not ship.
+   */
+  envFileUnchecked: { ref: string; reason: 'variable' | 'home' | 'outside' | 'missing' }[];
 };
 
 export const MANIFEST_FILE = 'dappnode_package.json';
@@ -95,11 +99,18 @@ export async function loadRelease(dir: string): Promise<Release> {
       return { name, path: join(dir, name), platform: m ? (`linux/${m[1].toLowerCase()}` as Platform) : undefined };
     });
   const shipped = new Set(files);
-  const refs = envFileRefs(services).map((p) => posix.normalize(p.replace(/\\/g, '/')));
-  const outside = (n: string) => posix.isAbsolute(n) || n === '..' || n.startsWith('../');
-  const envFileEscapes = [...new Set(refs.filter(outside))];
+  const envFileUnchecked: Release['envFileUnchecked'] = [];
+  const referenced: string[] = [];
+  for (const ref of new Set(envFileRefs(services))) {
+    const n = posix.normalize(ref.replace(/\\/g, '/'));
+    if (ref.includes('$')) envFileUnchecked.push({ ref, reason: 'variable' });
+    else if (ref.startsWith('~')) envFileUnchecked.push({ ref, reason: 'home' });
+    else if (posix.isAbsolute(n) || n === '..' || n.startsWith('../')) envFileUnchecked.push({ ref: n, reason: 'outside' });
+    else if (!shipped.has(n)) envFileUnchecked.push({ ref: n, reason: 'missing' });
+    else referenced.push(n);
+  }
   const named = files.filter((f) => /(^|\/)[^/]*\.env$/.test(f));
-  const envFiles = [...new Set([...named, ...refs.filter((n) => !outside(n) && shipped.has(n))])].sort();
+  const envFiles = [...new Set([...named, ...referenced])].sort();
   const disclosure = leaves(manifest.warnings).flatMap(sentences).map((x) => x.toLowerCase());
   return {
     dir,
@@ -110,6 +121,6 @@ export async function loadRelease(dir: string): Promise<Release> {
     archives,
     disclosure,
     envFiles,
-    envFileEscapes,
+    envFileUnchecked,
   };
 }

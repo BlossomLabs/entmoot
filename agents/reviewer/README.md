@@ -67,8 +67,9 @@ The facilitator is Coinbase's hosted one, with CDP API keys. Tests use a local s
 3. `loadRelease` reads the release and records env files. Every shipped file named `.env` or `*.env` (any
    directory), and every shipped file a service names in `env_file` (paths normalised, so `a/../.env` is `.env`), is a
    **medium** finding: deploy-time compose can load it and change interpolation, but the checks interpolate as if
-   variables were unset. An `env_file` that resolves outside the release (absolute or climbing out with `..`) is a
-   medium finding too. For a name, the version history is read now, after payment.
+   variables were unset. Every `env_file` reference that is not exactly a shipped, normalised relative path is a
+   medium finding too: one built from a variable (`$X`, `${X}`), in a home directory (`~`), outside the release
+   (absolute or climbing out with `..`), or naming a file the release does not ship. For a name, the version history is read now, after payment.
 4. The deterministic checks run: manifest, compose, secrets and vulns (syft and grype, with OSV publication dates).
    If any of them throws, the job fails.
 5. The model review sees compose, wizard, manifest, file list, the automated findings, and line diffs against the
@@ -79,7 +80,11 @@ The facilitator is Coinbase's hosted one, with CDP API keys. Tests use a local s
 6. `buildReport` builds the report. The pinned JSON is the report plus its Markdown, the subject (contenthash,
    releaseHash, name), the reviewer (agentId, model) and `reviewedAt`.
 7. `ReviewRegistry.attest(contenthash, agentId, verdict, reportURI)` is sent and its receipt awaited. Agent-wallet
-   transactions are sent one at a time, so concurrent jobs never race for a nonce.
+   transactions are sent one at a time, so concurrent jobs never race for a nonce. If the receipt does not arrive
+   within 5 minutes, the job stays `running` with its transaction and the attestation is polled (every 15 s, up to a
+   day). It becomes `done` once the attestation is on chain. A job is marked `failed` after an attest transaction was
+   sent only if that transaction reverted and no attestation exists. The same check runs before a job is given up
+   after two attempts, so the refund ledger never lists an attested review.
 
 Any failure in steps 2–7 marks the job `failed`, and nothing is attested. A `Pass` is written only when the full
 report exists and is pinned.

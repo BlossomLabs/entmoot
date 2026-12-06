@@ -247,13 +247,13 @@ function mocks(): Mocks {
 }
 
 async function makeApp(
-  o: { m?: Mocks; rpcUrl?: string; storeFile?: string; maxBytes?: number; reg?: Address; agentId?: bigint; client?: any; account?: any; minGasWei?: bigint; concurrency?: number; onRpc?: () => void } = {},
+  o: { m?: Mocks; rpcUrl?: string; storeFile?: string; maxBytes?: number; reg?: Address; agentId?: bigint; client?: any; account?: any; minGasWei?: bigint; concurrency?: number; onRpc?: () => void; receiptTimeoutMs?: number } = {},
 ) {
   const m = o.m ?? mocks();
   const x402 = new x402ResourceServer(new HTTPFacilitatorClient({ url: facilitatorUrl })).register('eip155:42161', new ExactEvmScheme());
   await x402.initialize();
   const url = o.rpcUrl ?? rpc;
-  const client = o.client ?? createTestClient({ mode: 'anvil', chain: arbitrum, transport: http(url, { onFetchRequest: () => void o.onRpc?.() }) }).extend(publicActions).extend(walletActions);
+  const client = o.client ?? createTestClient({ mode: 'anvil', chain: arbitrum, transport: http(url, { onFetchRequest: () => void o.onRpc?.() }), pollingInterval: 50 }).extend(publicActions).extend(walletActions);
   const { app, runner, store } = createApp({
     client,
     account: o.account ?? agent,
@@ -271,6 +271,8 @@ async function makeApp(
     },
     secrets: [url],
     minGasBalanceWei: o.minGasWei ?? 0n,
+    receiptTimeoutMs: o.receiptTimeoutMs,
+    watchIntervalMs: 50,
     maxConcurrentJobs: o.concurrency ?? 1,
   });
   return { app, runner, store, m };
@@ -730,6 +732,52 @@ describe('job failures never attest', () => {
   });
 });
 
+describe('attestations are never lost to a crash or a slow receipt', () => {
+  const ATTEST = parseAbi(['function attest(bytes contenthash, uint256 agentId, uint8 verdict, string reportURI) returns (bytes32)']);
+
+  it('a crash after the attest tx on the last attempt: the restart marks the job done, not failed', async () => {
+    const dir = variant('clean', bumpDescription('crashafterattest'));
+    const car = await carOf(dir, releaseFiles(dir));
+    host(car);
+    const hash = await chain.writeContract({ address: registry, abi: ATTEST, functionName: 'attest', args: [car.contenthash, AGENT_ID, 0, 'ipfs://bafkreicrash'], account: agent });
+    await chain.waitForTransactionReceipt({ hash });
+    const file = join(scratch(), 'jobs.json');
+    const now = Date.now();
+    writeFileSync(
+      file,
+      JSON.stringify({ jobs: { c1: { id: 'c1', releaseHash: keccak256(car.contenthash), subject: { contenthash: car.contenthash }, status: 'running', createdAt: now, updatedAt: now, attempts: 2, attestationTx: hash, reportURI: 'ipfs://bafkreicrash', verdict: 'pass' } }, payments: {} }),
+    );
+    const m = mocks();
+    const { app } = await makeApp({ m, storeFile: file });
+    const job = await waitJob(app, 'c1');
+    expect(job).toMatchObject({ status: 'done', verdict: 'pass', reportURI: 'ipfs://bafkreicrash', attestationTx: hash });
+    expect(m.checks).not.toHaveBeenCalled();
+  });
+
+  it('a receipt timeout keeps the job running with its tx, and it is done once the tx is mined', async () => {
+    const m = mocks();
+    const { app, store } = await makeApp({ m, receiptTimeoutMs: 300 });
+    const dir = variant('clean', bumpDescription('slowreceipt'));
+    const car = await carOf(dir, releaseFiles(dir));
+    host(car);
+    const payment = await pay(await post(app, { contenthash: car.contenthash }));
+    await chain.setAutomine(false);
+    try {
+      const { jobId } = await (await post(app, { contenthash: car.contenthash }, payment)).json();
+      const end = Date.now() + 20_000;
+      while (!store.get(jobId)?.attestationTx && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+      expect(store.get(jobId)?.attestationTx).toBeTruthy();
+      await new Promise((r) => setTimeout(r, 1000)); // well past the receipt timeout
+      expect((await (await app.request(`http://reviewer.test/review/${jobId}`)).json()).status).toBe('running');
+      await chain.mine({ blocks: 1 });
+      const job = await waitJob(app, jobId);
+      expect(job).toMatchObject({ status: 'done', verdict: 'pass', attestationTx: store.get(jobId)!.attestationTx });
+    } finally {
+      await chain.setAutomine(true);
+    }
+  });
+});
+
 describe('release-shipped env files', () => {
   it('a shipped .env is a medium finding (Problems)', async () => {
     const m = mocks();
@@ -768,10 +816,20 @@ describe('release-shipped env files', () => {
     });
     const r = await loadRelease(dir);
     expect(r.envFiles).toEqual(['conf/prod.env', 'y.cfg']);
-    expect(r.envFileEscapes).toEqual(['../../etc/host.env', '/etc/abs.env']);
+    expect(r.envFileUnchecked).toEqual([
+      { ref: '../../etc/host.env', reason: 'outside' },
+      { ref: '/etc/abs.env', reason: 'outside' },
+    ]);
     const f = envFileFindings(r);
     expect(f.filter((x) => x.title === 'Release ships an env file').map((x) => x.file)).toEqual(['conf/prod.env', 'y.cfg']);
-    expect(f.filter((x) => x.title === 'env_file outside the release')).toHaveLength(2);
+    expect(f.filter((x) => x.title === 'env_file not checked')).toHaveLength(2);
+    // every kind of unchecked reference becomes a medium finding
+    const g = envFileFindings({ ...r, envFiles: [], envFileUnchecked: [{ ref: '${X}/a.env', reason: 'variable' }, { ref: '~/b.env', reason: 'home' }, { ref: 'c.env', reason: 'missing' }] } as any);
+    expect(g.map((x) => [x.severity, x.title])).toEqual([
+      ['medium', 'env_file not checked'],
+      ['medium', 'env_file not checked'],
+      ['medium', 'env_file not checked'],
+    ]);
     expect(f.every((x) => x.severity === 'medium' && x.check === 'compose')).toBe(true);
   });
 });

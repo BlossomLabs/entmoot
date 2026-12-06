@@ -5,8 +5,8 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { type Account, type Address, type Client, type Hex, keccak256, parseAbi } from 'viem';
-import { readContract, waitForTransactionReceipt, writeContract } from 'viem/actions';
+import { type Account, type Address, type Client, type Hex, WaitForTransactionReceiptTimeoutError, keccak256, parseAbi } from 'viem';
+import { getTransactionReceipt, readContract, waitForTransactionReceipt, writeContract } from 'viem/actions';
 import { redact } from '../../gateway/app.ts';
 import { REGISTRY_ABI } from '../../reviews/abi.ts';
 import { checkCompose } from './checks/compose.ts';
@@ -51,7 +51,16 @@ export type ChainDeps = {
   secrets: string[];
   /** Runs agent-wallet transactions one at a time, so concurrent jobs never race for a nonce. */
   serialTx?: Serial;
+  /** How long to wait for the attest receipt before leaving the job `running` and watching for the attestation. */
+  receiptTimeoutMs?: number;
+  /** Poll interval of that watch. */
+  watchIntervalMs?: number;
 };
+
+const DEFAULT_RECEIPT_TIMEOUT_MS = 5 * 60 * 1000;
+const DEFAULT_WATCH_INTERVAL_MS = 15_000;
+/** A watched job is left `running` after this; the next restart's resume looks at it again. */
+const MAX_WATCH_MS = 24 * 60 * 60 * 1000;
 
 export type Serial = <T>(f: () => Promise<T>) => Promise<T>;
 /** A queue that runs one function at a time, in call order. */
@@ -74,10 +83,17 @@ export function defaultChecks(vuln: VulnDeps): Checks {
   return async (r, at) => [...checkManifest(r), ...checkCompose(r), ...(await checkSecrets(r)), ...(await checkVulns(r, at, vuln))];
 }
 
+const UNCHECKED: Record<Release['envFileUnchecked'][number]['reason'], string> = {
+  variable: 'depends on a variable resolved at deploy time',
+  home: 'is in a home directory on the host',
+  outside: 'resolves outside the release directory',
+  missing: 'the release does not ship',
+};
+
 /**
  * Deploy-time compose loads a shipped `.env` (and `env_file`s) and may interpolate differently from what the checks
- * assumed (unset variables), so each shipped env file is a medium finding of its own; so is every `env_file` that
- * points outside the release (it reads a file from the host).
+ * assumed (unset variables), so each shipped env file is a medium finding of its own; so is every `env_file`
+ * reference that is not a shipped relative path (variable, `~`, outside the release, or missing).
  */
 export function envFileFindings(r: Release): Finding[] {
   return [
@@ -90,12 +106,12 @@ export function envFileFindings(r: Release): Finding[] {
         file,
       }),
     ),
-    ...r.envFileEscapes.map(
-      (ref): Finding => ({
+    ...r.envFileUnchecked.map(
+      ({ ref, reason }): Finding => ({
         check: 'compose',
         severity: 'medium',
-        title: 'env_file outside the release',
-        detail: `A service loads env_file ${JSON.stringify(ref.slice(0, 200))}, which resolves outside the release directory, so its contents could not be checked.`,
+        title: 'env_file not checked',
+        detail: `A service loads env_file ${JSON.stringify(ref.slice(0, 200))}, which ${UNCHECKED[reason]}, so what it sets could not be checked.`,
         file: COMPOSE_FILE,
       }),
     ),
@@ -230,13 +246,71 @@ async function previousFiles(prev: NonNullable<Subject['previous']>, o: IpfsOpti
   }
 }
 
+function markDone(store: JobStore, id: string, att: Attestation) {
+  store.update(id, { status: 'done', verdict: att.verdict, reportURI: att.reportURI, error: undefined });
+}
+
+/**
+ * Resolves a sent attest transaction: `done` once this agent's attestation is on chain, `pending` when the receipt
+ * did not come in time (the transaction may still be mined). Throws only when it reverted and no attestation exists.
+ */
+async function confirmAttest(chain: ChainDeps, releaseHash: Hex, hash: Hex): Promise<Attestation | 'pending'> {
+  const { client, reviewRegistry, agentId } = chain;
+  try {
+    await waitForTransactionReceipt(client, { hash, timeout: chain.receiptTimeoutMs ?? DEFAULT_RECEIPT_TIMEOUT_MS });
+  } catch (e) {
+    if (!(e instanceof WaitForTransactionReceiptTimeoutError)) throw e;
+  }
+  const att = await attestationOf(client, reviewRegistry, releaseHash, agentId);
+  if (att) return att;
+  const receipt = await getTransactionReceipt(client, { hash }).catch(() => undefined);
+  if (receipt?.status === 'reverted') throw new Error('attest transaction reverted');
+  return 'pending';
+}
+
+/** Keeps a job `running` and polls for its attestation; marks it done when it appears. Never marks it failed. */
+function watchAttestation(store: JobStore, id: string, chain: ChainDeps) {
+  const job = store.get(id)!;
+  const until = Date.now() + MAX_WATCH_MS;
+  const tick = async () => {
+    const att = await attestationOf(chain.client, chain.reviewRegistry, job.releaseHash, chain.agentId).catch(() => undefined);
+    if (att) return markDone(store, id, att);
+    if (Date.now() < until) setTimeout(tick, chain.watchIntervalMs ?? DEFAULT_WATCH_INTERVAL_MS).unref?.();
+  };
+  setTimeout(tick, chain.watchIntervalMs ?? DEFAULT_WATCH_INTERVAL_MS).unref?.();
+}
+
+/**
+ * The attestation-or-tx state of a job that is about to be given up: the refund ledger must never list a review
+ * that was attested. `undecided` when the chain cannot be read (the job stays as it is).
+ */
+async function settledOnChain(store: JobStore, id: string, chain: ChainDeps): Promise<'done' | 'pending' | 'none' | 'undecided'> {
+  const job = store.get(id)!;
+  try {
+    const att = await attestationOf(chain.client, chain.reviewRegistry, job.releaseHash, chain.agentId);
+    if (att) return markDone(store, id, att), 'done';
+    if (!job.attestationTx) return 'none';
+    const r = await confirmAttest(chain, job.releaseHash, job.attestationTx);
+    if (r === 'pending') return 'pending';
+    return markDone(store, id, r), 'done';
+  } catch (e: any) {
+    if (/reverted/.test(String(e?.message))) return 'none';
+    return 'undecided';
+  }
+}
+
 /** Runs one job to `done` (attested) or `failed` (not attested). Never throws. */
 export async function runJob(store: JobStore, id: string, deps: JobDeps, chain: ChainDeps): Promise<void> {
   const { client, account, agentId, reviewRegistry, secrets } = chain;
   const serialTx = chain.serialTx ?? ((f) => f());
   const attempts = store.get(id)?.attempts ?? 0;
   if (attempts >= MAX_ATTEMPTS) {
-    store.update(id, { status: 'failed', error: `gave up after ${attempts} attempts that did not finish` });
+    const state = await settledOnChain(store, id, chain);
+    if (state === 'pending') {
+      store.update(id, { status: 'running' });
+      watchAttestation(store, id, chain);
+    } else if (state === 'none') store.update(id, { status: 'failed', error: `gave up after ${attempts} attempts that did not finish` });
+    else if (state === 'undecided') store.update(id, { status: 'running', error: 'chain unreadable; the job is looked at again on restart' });
     return;
   }
   // counted before the run: a job that crashes the process cannot be resumed forever
@@ -245,10 +319,7 @@ export async function runJob(store: JobStore, id: string, deps: JobDeps, chain: 
   const work = mkdtempSync(join(tmpdir(), 'review-job-'));
   try {
     const existing = await stage('attestation lookup', secrets, () => attestationOf(client, reviewRegistry, job.releaseHash, agentId));
-    if (existing) {
-      store.update(id, { status: 'done', verdict: existing.verdict, reportURI: existing.reportURI });
-      return;
-    }
+    if (existing) return markDone(store, id, existing);
     const at = new Date();
     const dir = join(work, 'release');
     await stage('fetch', secrets, () => fetchRelease(subject.contenthash, dir, deps.ipfs));
@@ -281,7 +352,7 @@ export async function runJob(store: JobStore, id: string, deps: JobDeps, chain: 
       }),
     );
     store.update(id, { reportURI, verdict: report.verdict });
-    await stage('attest', secrets, () =>
+    const outcome = await stage('attest', secrets, () =>
       serialTx(async () => {
         const hash = await writeContract(client, {
           address: reviewRegistry,
@@ -292,12 +363,22 @@ export async function runJob(store: JobStore, id: string, deps: JobDeps, chain: 
           chain: client.chain,
         });
         store.update(id, { attestationTx: hash });
-        const r = await waitForTransactionReceipt(client, { hash });
-        if (r.status !== 'success') throw new Error('attest transaction reverted');
+        return confirmAttest(chain, job.releaseHash, hash);
       }),
     );
-    store.update(id, { status: 'done' });
+    if (outcome === 'pending') {
+      // sent but not seen mined in time: not failed (that would list an attested review for a refund)
+      watchAttestation(store, id, chain);
+      return;
+    }
+    markDone(store, id, outcome);
   } catch (e: any) {
+    // an attest tx was sent: decide from the chain, never fail a review that is attested
+    if (store.get(id)?.attestationTx) {
+      const state = await settledOnChain(store, id, chain);
+      if (state === 'done') return;
+      if (state === 'pending') return void watchAttestation(store, id, chain);
+    }
     store.update(id, { status: 'failed', error: String(e?.message ?? e).slice(0, MAX_ERROR * 2) });
   } finally {
     rmSync(work, { recursive: true, force: true });
