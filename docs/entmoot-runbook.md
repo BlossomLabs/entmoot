@@ -47,6 +47,7 @@ This covers packages-runbook step 2 and reviews-runbook steps 2 and 3.1 (caps). 
 The verifier's gateway URL is frozen, so the app **must** be served at `https://entmoot.blossom.deno.net`, and the gateway answers at exactly `/arb`. Until it does, no `*.dappnode.blossomlabs.eth` name resolves on Ethereum.
 
 - Build: `deno task build`. It fetches a fresh finalized beacon checkpoint (Colibri's trust anchor), then builds the site into `build/client`. **Rebuild and redeploy within 14 days before the demo**: the app warns once the baked checkpoint is older than 14 days (`CHECKPOINT_MAX_AGE_DAYS`), so a build from earlier would show that warning on stage. The smoke checklist below runs on that fresh build. Entrypoint: `server.ts`. KV and cron are enabled in `deno.json` (`unstable: kv, cron`).
+- The build task sets `CHOKIDAR_USEPOLLING=1` for the React Router build. Its prerender step starts internal file watchers; polling avoids the Deno Deploy native-watcher teardown crash (`Cannot add property watcherUnusable, object is not extensible`). This setting is scoped to the build command.
 - Start with the copy bot off: leave `MIRROR_KEY` unset. The `apm-mirror` cron then logs `apm-mirror: disabled (MIRROR_KEY is not set)` and does nothing.
 
 **Build-time variables** (they end up in the public bundle, so only public values belong here):
