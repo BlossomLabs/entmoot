@@ -72,12 +72,17 @@ contract BountyPool is Ownable2Step {
     error AlreadyClosed(bytes32 releaseHash, uint256 agentId);
     error ZeroAmount();
     error ZeroAddress();
+    error RenounceDisabled();
 
     event ReviewerApproval(uint256 indexed agentId, bool approved);
     event ClaimFiled(uint256 indexed claimId, bytes32 indexed releaseHash, address claimant, bytes32 evidenceHash);
     event ClaimAccepted(uint256 indexed claimId, Severity severity, uint256 amount, uint256[] agentIds);
     event ClaimRejected(uint256 indexed claimId, string reasonURI);
     event Closed(bytes32 indexed releaseHash, uint256 indexed agentId);
+    /// The Reputation registry rejected the -100 feedback for an accepted claim (e.g. self-feedback rule).
+    event FeedbackFailed(uint256 indexed claimId, uint256 indexed agentId);
+    /// The Reputation registry rejected the +100 "clean" feedback of a close.
+    event CloseFeedbackFailed(bytes32 indexed releaseHash, uint256 indexed agentId);
 
     constructor(address owner_, IERC20 usdc_, ReviewRegistry reviews_, IReputationRegistry reputation_)
         Ownable(owner_)
@@ -85,6 +90,11 @@ contract BountyPool is Ownable2Step {
         usdc = usdc_;
         reviews = reviews_;
         reputation = reputation_;
+    }
+
+    /// The pool holds USDC and pending claims; renouncing would lock them forever.
+    function renounceOwnership() public view override onlyOwner {
+        revert RenounceDisabled();
     }
 
     // ---- reviewers ----
@@ -192,9 +202,14 @@ contract BountyPool is Ownable2Step {
         usdc.safeTransfer(c.claimant, amount);
         string memory tag2 = _severityName(severity);
         for (uint256 i; i < agentIds.length; i++) {
-            reputation.giveFeedback(
+            // An agent can make feedback revert by authorising the pool on the Identity registry
+            // (ERC-8004 rejects self-feedback); the payout and missed flag must stand regardless.
+            try reputation.giveFeedback(
                 agentIds[i], -100, 0, TAG, tag2, "", _reportURI(releaseHash, agentIds[i]), c.evidenceHash
-            );
+            ) {}
+            catch {
+                emit FeedbackFailed(claimId, agentIds[i]);
+            }
         }
         emit ClaimAccepted(claimId, severity, amount, agentIds);
     }
@@ -216,7 +231,10 @@ contract BountyPool is Ownable2Step {
         if (missed[releaseHash][agentId]) revert AgentMissed(releaseHash, agentId);
         if (closed[releaseHash][agentId]) revert AlreadyClosed(releaseHash, agentId);
         closed[releaseHash][agentId] = true;
-        reputation.giveFeedback(agentId, 100, 0, TAG, "clean", "", a.reportURI, bytes32(0));
+        try reputation.giveFeedback(agentId, 100, 0, TAG, "clean", "", a.reportURI, bytes32(0)) {}
+        catch {
+            emit CloseFeedbackFailed(releaseHash, agentId);
+        }
         emit Closed(releaseHash, agentId);
     }
 

@@ -39,6 +39,8 @@ contract BountyPoolTest is Test {
     event ClaimAccepted(uint256 indexed claimId, BountyPool.Severity severity, uint256 amount, uint256[] agentIds);
     event ClaimRejected(uint256 indexed claimId, string reasonURI);
     event Closed(bytes32 indexed releaseHash, uint256 indexed agentId);
+    event FeedbackFailed(uint256 indexed claimId, uint256 indexed agentId);
+    event CloseFeedbackFailed(bytes32 indexed releaseHash, uint256 indexed agentId);
 
     function setUp() public {
         vm.warp(T0);
@@ -446,6 +448,60 @@ contract BountyPoolTest is Test {
         assertEq(rep.callCount(), 0);
     }
 
+    // ---- feedback rejected by the registry ----
+
+    /// An agent that makes its own -100 feedback revert can't block the payout or escape `missed`.
+    function test_accept_feedbackFails_stillPaysAndMarksMissed() public {
+        _approve(1, true);
+        _approve(2, true);
+        _attest(ch, 1, ReviewRegistry.Verdict.Pass);
+        _attest(ch, 2, ReviewRegistry.Verdict.Pass);
+        uint256 t = block.timestamp;
+        uint256 cid = _claim(rh);
+        rep.setFailFor(1, true);
+
+        vm.expectEmit(true, true, false, true, address(pool));
+        emit FeedbackFailed(cid, 1);
+        vm.expectEmit(true, false, false, true, address(pool));
+        emit ClaimAccepted(cid, BountyPool.Severity.High, 10 * USDC, _ids(1, 2));
+        vm.prank(safe);
+        pool.accept(cid, BountyPool.Severity.High, 10 * USDC, _ids(1, 2));
+
+        assertEq(usdc.balanceOf(hunter), 10 * USDC);
+        assertEq(uint8(pool.claims(cid).status), uint8(BountyPool.ClaimStatus.Accepted));
+        assertEq(pool.pendingClaims(rh), 0);
+        assertTrue(pool.missed(rh, 1));
+        assertTrue(pool.missed(rh, 2));
+        // only agent 2's feedback landed
+        assertEq(rep.callCount(), 1);
+        assertEq(rep.calls(0).agentId, 2);
+
+        // after the window, the agent (now accepting feedback again) still can't get "clean"
+        rep.setFailFor(1, false);
+        vm.warp(t + 90 days + 1);
+        vm.expectRevert(abi.encodeWithSelector(BountyPool.AgentMissed.selector, rh, 1));
+        pool.close(rh, 1);
+    }
+
+    function test_close_feedbackFails_stillMarksClosed() public {
+        _approve(1, true);
+        _attest(ch, 1, ReviewRegistry.Verdict.Pass);
+        vm.warp(block.timestamp + 90 days + 1);
+        rep.setFailFor(1, true);
+
+        vm.expectEmit(true, true, false, true, address(pool));
+        emit CloseFeedbackFailed(rh, 1);
+        vm.expectEmit(true, true, false, true, address(pool));
+        emit Closed(rh, 1);
+        pool.close(rh, 1);
+        assertTrue(pool.closed(rh, 1));
+        assertEq(rep.callCount(), 0);
+
+        rep.setFailFor(1, false);
+        vm.expectRevert(abi.encodeWithSelector(BountyPool.AlreadyClosed.selector, rh, 1));
+        pool.close(rh, 1);
+    }
+
     // ---- funds ----
 
     function test_fund_withdraw() public {
@@ -481,6 +537,16 @@ contract BountyPoolTest is Test {
         vm.prank(hunter);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, hunter));
         pool.setCap(BountyPool.Severity.Medium, 1);
+    }
+
+    function test_renounceOwnership_disabled() public {
+        vm.prank(safe);
+        vm.expectRevert(BountyPool.RenounceDisabled.selector);
+        pool.renounceOwnership();
+        assertEq(pool.owner(), safe);
+        vm.prank(hunter);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, hunter));
+        pool.renounceOwnership();
     }
 
     function test_ownable2Step() public {
@@ -557,5 +623,59 @@ contract BountyPoolForkTest is Test {
         (count, value,) = IReputationRegistry(REPUTATION).getSummary(agentId, clients, "dappnode-review", "clean");
         assertEq(count, 1);
         assertEq(value, 100);
+    }
+
+    /// The agent owner ERC-721-approves the pool so the real registry rejects feedback as self-feedback;
+    /// accept still pays and marks the agent missed, and close stays blocked for it.
+    function test_fork_selfFeedbackVeto() public {
+        string memory rpc = vm.envOr("RPC_URL_ARB", string(""));
+        if (bytes(rpc).length == 0) {
+            console.log("RPC_URL_ARB not set: skipping Arbitrum fork test");
+            vm.skip(true);
+        }
+        vm.createSelectFork(rpc);
+
+        address safe = makeAddr("safe");
+        address agent = makeAddr("freshAgent");
+        address hunter = makeAddr("hunter");
+        MockUSDC usdc = new MockUSDC();
+        ReviewRegistry reg = new ReviewRegistry(IIdentityRegistry(IDENTITY));
+        BountyPool pool = new BountyPool(safe, IERC20(address(usdc)), reg, IReputationRegistry(REPUTATION));
+        usdc.mint(address(pool), 50e6);
+
+        vm.prank(agent);
+        uint256 agentId = IIdentityRegistry(IDENTITY).register("ipfs://agent");
+        vm.startPrank(safe);
+        pool.setCap(BountyPool.Severity.High, 10e6);
+        pool.approveReviewer(agentId, true);
+        vm.stopPrank();
+        bytes memory ch = hex"e301017012201234";
+        vm.prank(agent);
+        reg.attest(ch, agentId, ReviewRegistry.Verdict.Pass, "ipfs://r1");
+        vm.prank(hunter);
+        uint256 cid = pool.claim(keccak256(ch), keccak256("evidence"));
+
+        vm.prank(agent);
+        (bool ok,) = IDENTITY.call(abi.encodeWithSignature("approve(address,uint256)", address(pool), agentId));
+        require(ok, "approve failed");
+        assertTrue(IIdentityRegistry(IDENTITY).isAuthorizedOrOwner(address(pool), agentId));
+
+        uint256[] memory ids = new uint256[](1);
+        ids[0] = agentId;
+        vm.expectEmit(true, true, false, true, address(pool));
+        emit BountyPool.FeedbackFailed(cid, agentId);
+        vm.prank(safe);
+        pool.accept(cid, BountyPool.Severity.High, 10e6, ids);
+        assertEq(usdc.balanceOf(hunter), 10e6);
+        assertTrue(pool.missed(keccak256(ch), agentId));
+
+        address[] memory clients = new address[](1);
+        clients[0] = address(pool);
+        (uint64 count,,) = IReputationRegistry(REPUTATION).getSummary(agentId, clients, "dappnode-review", "");
+        assertEq(count, 0);
+
+        vm.warp(block.timestamp + 90 days + 1);
+        vm.expectRevert(abi.encodeWithSelector(BountyPool.AgentMissed.selector, keccak256(ch), agentId));
+        pool.close(keccak256(ch), agentId);
     }
 }
