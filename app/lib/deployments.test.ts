@@ -1,5 +1,8 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
+import { getAddress } from 'viem';
+import arbitrum from '../../contracts/deployments/arbitrum.json';
+import mainnetApp from '../../contracts/deployments/mainnet.app.json';
 import { loadDeployment } from './deployments';
 
 const a = (n: number) => `0x${n.toString(16).padStart(40, '0')}`;
@@ -36,11 +39,27 @@ describe('loadDeployment', () => {
     });
   });
 
-  it('builds the mainnet profile from mainnet.json (L1) and arbitrum.json (L2)', () => {
+  it('builds the mainnet profile from mainnet.app.json (L1) and arbitrum.json (L2)', () => {
     const { universalResolver, ensResolver, ...l2 } = local;
-    const d = loadDeployment('mainnet', { mainnet: { universalResolver, ensResolver }, arbitrum: l2 });
+    const d = loadDeployment('mainnet', { 'mainnet.app': { chainId: 1, universalResolver, ensResolver }, arbitrum: l2 });
     expect(d.l1.ensResolver).toBe(a(2));
     expect(d.l2.usdc).toBe(a(9));
+  });
+
+  it('builds the mainnet profile from the recorded deployment files', () => {
+    const d = loadDeployment('mainnet', { 'mainnet.app': mainnetApp, arbitrum });
+    expect(d.l1).toEqual({ universalResolver: getAddress(mainnetApp.universalResolver), ensResolver: getAddress(mainnetApp.ensResolver) });
+    expect(d.l2.bountyPool).toBe(getAddress(arbitrum.bountyPool));
+    expect(d.l2.fromBlock).toBe(BigInt(arbitrum.fromBlock));
+    expect(mainnetApp.gatewayUrl).toBe('https://entmoot.blossom.deno.net/arb');
+    expect(mainnetApp.name).toBe('dappnode.blossomlabs.eth');
+  });
+
+  it('refuses an L1 file recorded for another chain', () => {
+    const { universalResolver, ensResolver, ...l2 } = local;
+    expect(() => loadDeployment('mainnet', { 'mainnet.app': { chainId: 11155111, universalResolver, ensResolver }, arbitrum: l2 })).toThrow(
+      /mainnet\.app\.json.*chainId 11155111.*expected 1/,
+    );
   });
 
   it('has no default Universal Resolver: a missing one is an error naming the profile', () => {
@@ -50,7 +69,7 @@ describe('loadDeployment', () => {
 
   it('names the profile and the missing file when a deployment does not exist yet', () => {
     const { universalResolver, ensResolver } = local;
-    expect(() => loadDeployment('mainnet', { mainnet: { universalResolver, ensResolver } })).toThrow(
+    expect(() => loadDeployment('mainnet', { 'mainnet.app': { universalResolver, ensResolver } })).toThrow(
       /"mainnet".*contracts\/deployments\/arbitrum\.json/,
     );
     expect(() => loadDeployment('local', {})).toThrow(/"local".*contracts\/deployments\/local\.json/);

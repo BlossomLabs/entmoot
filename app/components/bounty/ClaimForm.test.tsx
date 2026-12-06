@@ -64,7 +64,7 @@ vi.mock('../../lib/wallet', async (orig) => ({
   }),
 }));
 
-const { default: ClaimForm, claimRevertReason, contactLink, MAX_REPORT_BYTES } = await import('./ClaimForm');
+const { default: ClaimForm, claimRevertReason, contactLink, MAX_REPORT_BYTES, RECEIPT_URL_TTL_MS } = await import('./ClaimForm');
 
 const release: Release = {
   contenthash: CH,
@@ -114,6 +114,19 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+/** Stubs the receipt download: object URLs, and the link click (jsdom can't navigate to a blob: URL). */
+function stubDownload(create: (b: Blob) => string = () => 'blob:receipt', revoke: (url: string) => void = () => {}) {
+  const saved = { create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+  URL.createObjectURL = create;
+  URL.revokeObjectURL = revoke;
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  onTestFinished(() => {
+    vi.useRealTimers();
+    click.mockRestore();
+    Object.assign(URL, { createObjectURL: saved.create, revokeObjectURL: saved.revoke });
+  });
+}
+
 async function writeReport(text = REPORT) {
   fireEvent.change(await screen.findByLabelText('Your report'), { target: { value: text } });
 }
@@ -133,9 +146,40 @@ describe('ClaimForm', () => {
     expect(resolveRelease).toHaveBeenCalledWith('dnp', 'prysm', '3.0.29', expect.anything());
     expect(await screen.findByRole('link', { name: /arbiscan/i })).toHaveAttribute('href', `https://arbiscan.io/tx/${TX}`);
     expect(screen.getByRole('button', { name: 'File claim on Arbitrum' })).toBeDisabled();
+    // the receipt was not downloaded: "File another claim" warns first and keeps everything
     fireEvent.click(screen.getByRole('button', { name: 'File another claim' }));
+    expect(screen.getByRole('alert')).toHaveTextContent(/haven't downloaded the claim receipt/);
+    expect(screen.getByText(keccak256(toBytes(REPORT)))).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Discard the receipt and file another claim' }));
     expect(screen.getByLabelText('Your report')).toHaveValue('');
     expect(screen.queryByText(keccak256(toBytes(REPORT)))).toBeNull();
+  });
+
+  it('after the receipt was downloaded, "File another claim" starts over without a warning', async () => {
+    stubDownload();
+    open();
+    await writeReport();
+    fireEvent.click(await filed());
+    fireEvent.click(await screen.findByRole('button', { name: 'Download claim receipt' }));
+    fireEvent.click(screen.getByRole('button', { name: 'File another claim' }));
+    expect(screen.queryByText(/haven't downloaded the claim receipt/)).toBeNull();
+    expect(screen.getByLabelText('Your report')).toHaveValue('');
+  });
+
+  it('revokes the receipt download URL only after a delay, not while the download starts', async () => {
+    const revoke = vi.fn();
+    stubDownload(undefined, revoke);
+    open();
+    await writeReport();
+    fireEvent.click(await filed());
+    const download = await screen.findByRole('button', { name: 'Download claim receipt' });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    fireEvent.click(download);
+    expect(revoke).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(RECEIPT_URL_TTL_MS - 1);
+    expect(revoke).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(revoke).toHaveBeenCalledWith('blob:receipt');
   });
 
   it('hashes a report file from its bytes', async () => {
@@ -160,14 +204,9 @@ describe('ClaimForm', () => {
     expect(screen.getByLabelText('Your report')).toBeEnabled();
   });
 
-  it('offers a claim receipt (claimant, salt, hashes) as a local download after sending', async () => {
+  it('offers a claim receipt (claimant, salt, hashes, tx) as a local download after sending', async () => {
     const blobs: Blob[] = [];
-    const saved = { create: URL.createObjectURL, revoke: URL.revokeObjectURL };
-    URL.createObjectURL = (b: Blob) => (blobs.push(b), 'blob:receipt');
-    URL.revokeObjectURL = () => {};
-    onTestFinished(() => {
-      Object.assign(URL, { createObjectURL: saved.create, revokeObjectURL: saved.revoke });
-    });
+    stubDownload((b) => (blobs.push(b), 'blob:receipt'));
     open();
     await writeReport();
     fireEvent.click(await filed());
@@ -181,6 +220,7 @@ describe('ClaimForm', () => {
       evidenceHash: commit(ADDRESS, toBytes(REPORT)),
       chainId: 42161,
       pool: POOL,
+      txHash: TX,
     });
   });
 

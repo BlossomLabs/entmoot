@@ -31,8 +31,8 @@ export function createWalletConfig(projectId?: string): Config {
               metadata: {
                 name: 'Entmoot',
                 description: 'Verified DAppNode packages, reviews and bounties',
-                url: globalThis.location?.origin ?? 'https://unruggable-durin.blossom.deno.net',
-                icons: [`${globalThis.location?.origin ?? 'https://unruggable-durin.blossom.deno.net'}/entmoot-logo.svg`],
+                url: globalThis.location?.origin ?? 'https://entmoot.blossom.deno.net',
+                icons: [`${globalThis.location?.origin ?? 'https://entmoot.blossom.deno.net'}/entmoot-logo.svg`],
               },
             }),
           ]

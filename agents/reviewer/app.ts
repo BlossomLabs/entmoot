@@ -29,7 +29,7 @@ export function assertFacilitatorSupportsNetwork(x402: x402ResourceServer): void
   }
 }
 /** The hosted Entmoot web app: the one browser origin allowed to call the service (ENTMOOT_ORIGIN overrides it). */
-export const DEFAULT_ENTMOOT_ORIGIN = 'https://unruggable-durin.blossom.deno.net';
+export const DEFAULT_ENTMOOT_ORIGIN = 'https://entmoot.blossom.deno.net';
 
 /**
  * The CORS origin from ENTMOOT_ORIGIN (default DEFAULT_ENTMOOT_ORIGIN). It must be exactly an http(s) origin (scheme,

@@ -2,8 +2,10 @@
 //
 // Profiles (VITE_DEPLOYMENT):
 // - local:   contracts/deployments/local.json holds every field (a fork).
-// - mainnet: contracts/deployments/mainnet.json holds the L1 fields, contracts/deployments/arbitrum.json the L2 fields.
-// Each file is a flat JSON object. A file that does not exist yet (no live deployment) does not break the
+// - mainnet: contracts/deployments/mainnet.app.json holds the L1 fields, contracts/deployments/arbitrum.json the L2
+//   fields. mainnet.app.json is the app's tracked subset of the Ethereum deploy record (mainnet.json, written by the
+//   deploy script and kept by the operator): chainId, name, ensResolver, universalResolver, gatewayUrl.
+// Each file is a flat JSON object; an optional chainId must match the profile's chain. A file that does not exist yet (no live deployment) does not break the
 // build; asking for its profile throws an error that names the profile and the file.
 import { getAddress, isAddress, type Address } from 'viem';
 
@@ -24,12 +26,12 @@ export type Deployment = {
   names: { dnp: 'dnp.dappnode.blossomlabs.eth'; public: 'public.dappnode.blossomlabs.eth' };
 };
 
-/** Parsed deployment files keyed by base name (`local`, `mainnet`, `arbitrum`). */
+/** Parsed deployment files keyed by base name (`local`, `mainnet.app`, `arbitrum`). */
 export type DeploymentFiles = Partial<Record<string, unknown>>;
 
-const PROFILES: Record<Profile, { l1: string; l2: string }> = {
+const PROFILES: Record<Profile, { l1: string; l2: string; l1ChainId?: number }> = {
   local: { l1: 'local', l2: 'local' },
-  mainnet: { l1: 'mainnet', l2: 'arbitrum' },
+  mainnet: { l1: 'mainnet.app', l2: 'arbitrum', l1ChainId: 1 },
 };
 
 const L2_ADDRESSES = [
@@ -64,6 +66,9 @@ export function loadDeployment(profile: Profile, files: DeploymentFiles): Deploy
 
   const l1f = sources.l1;
   const l2f = sources.l2;
+  const chainId = file(l1f).chainId;
+  if (sources.l1ChainId !== undefined && chainId !== undefined && chainId !== sources.l1ChainId)
+    throw new Error(`contracts/deployments/${l1f}.json: recorded for chainId ${String(chainId)}, expected ${sources.l1ChainId} (profile "${profile}")`);
   const fromBlock = file(l2f).fromBlock;
   if (!(typeof fromBlock === 'number' && Number.isSafeInteger(fromBlock) && fromBlock >= 0) && !(typeof fromBlock === 'string' && /^\d+$/.test(fromBlock)))
     throw new Error(`contracts/deployments/${l2f}.json: "fromBlock" is missing or not a block number (profile "${profile}")`);
@@ -83,11 +88,11 @@ export function loadDeployment(profile: Profile, files: DeploymentFiles): Deploy
 
 /** The deployment selected by `VITE_DEPLOYMENT` (default `mainnet`). */
 export function deployment(): Deployment {
-  // Globbed so files that do not exist yet do not break the build. Only these three files: the folder also
+  // Globbed so files that do not exist yet do not break the build. Only these files: the folder also
   // holds dry runs and per-script outputs that do not belong in the bundle. Inside the function so this
   // module still loads outside Vite (callers there use loadDeployment).
   const globbed = import.meta.glob<unknown>(
-    ['../../contracts/deployments/local.json', '../../contracts/deployments/mainnet.json', '../../contracts/deployments/arbitrum.json'],
+    ['../../contracts/deployments/local.json', '../../contracts/deployments/mainnet.app.json', '../../contracts/deployments/arbitrum.json'],
     { eager: true, import: 'default' },
   );
   const files: DeploymentFiles = Object.fromEntries(

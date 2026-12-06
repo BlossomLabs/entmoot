@@ -1,8 +1,8 @@
 // Bug-hunter scan: for every covered Pass attestation, look for a vulnerability or secret the reviewer should have
 // caught, write the full report to a local file and file a claim carrying only a commitment to it (ruling R17):
 // evidenceHash = keccak256(abi.encode(claimer, salt, keccak256(report))) (reviews/evidence.ts). The random salt is
-// saved next to the report in `<releaseHash>.claim.json` (the claim receipt) and never logged; the operator files
-// first, then sends the report and the receipt privately to the security contact.
+// saved next to the report in `<releaseHash>.<evidenceHash>.claim.json` (the claim receipt, never overwritten) and
+// never logged; the operator files first, then sends the report and the receipt privately to the security contact.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { type Account, type Client, type Hex, keccak256, parseAbi, zeroAddress } from 'viem';
@@ -20,6 +20,9 @@ const PASS = 0;
 const DEFAULT_CHUNK = 50_000n;
 
 const FINAL_REVERTS = new Set(['NotCovered', 'EmptyEvidence']);
+
+/** The claim receipt's file name: keyed by release and commitment, so every salt drawn keeps its own file. */
+export const receiptFile = (releaseHash: Hex, evidenceHash: Hex) => `${releaseHash}.${evidenceHash}.claim.json`;
 
 /** Transient failures a release may have before the hunter gives up on it. */
 export const MAX_ATTEMPTS = 5;
@@ -193,7 +196,9 @@ async function scanRelease(d: ScanDeps, rh: Hex, contenthash: Hex, agents: bigin
     chainId: client.chain?.id ?? (await getChainId(client)),
     pool: a.pool,
   };
-  writeFileSync(join(d.outDir, `${rh}.claim.json`), `${JSON.stringify(claimReceipt, null, 2)}\n`, { mode: 0o600 });
+  // One receipt per commitment, never overwritten ('wx' fails if the file exists): a later run (a dry run, a retry)
+  // draws a new salt and must not destroy the salt of a claim already filed. Written before anything is sent.
+  writeFileSync(join(d.outDir, receiptFile(rh, evidenceHash)), `${JSON.stringify(claimReceipt, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
 
   const summary = `${rh} evidence ${evidenceHash} (${findingsNote})`;
   if (!d.live) {

@@ -35,7 +35,7 @@ const list = (v: string | null) => (v ?? '').toLowerCase().split(',').map((x) =>
 
 describe('reviewer CORS', () => {
   it('defaults to the hosted Entmoot origin', () => {
-    expect(DEFAULT_ENTMOOT_ORIGIN).toBe('https://unruggable-durin.blossom.deno.net');
+    expect(DEFAULT_ENTMOOT_ORIGIN).toBe('https://entmoot.blossom.deno.net');
   });
 
   it('a preflight from the Entmoot origin gets the allow headers', async () => {

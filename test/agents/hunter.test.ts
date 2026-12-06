@@ -1,6 +1,6 @@
 // Bug-hunter: a local anvil (chain id 42161) with the real ReviewRegistry and BountyPool artifacts.
 // Release loading, checkVulns and checkSecrets are injected fixtures; no network, no real scanners.
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as netServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -131,7 +131,8 @@ describe('hunter', () => {
     expect(c.releaseHash).toBe(rh);
     expect(c.claimant.toLowerCase()).toBe(hunter.address.toLowerCase());
     // R17: the commitment binds the claimant and a salt saved next to the report, never logged
-    const receipt = JSON.parse(readFileSync(join(out, `${rh}.claim.json`), 'utf8'));
+    const evidence = res.find((r) => r.releaseHash === rh)!.evidenceHash!;
+    const receipt = JSON.parse(readFileSync(join(out, `${rh}.${evidence}.claim.json`), 'utf8'));
     expect(receipt).toMatchObject({ releaseHash: rh, claimant: hunter.address, reportHash: keccak256(bytes), pool, chainId: 42161 });
     expect(receipt.salt).toMatch(/^0x[0-9a-f]{64}$/);
     const commitment = evidenceCommitment(hunter.address, receipt.salt, bytes);
@@ -141,6 +142,21 @@ describe('hunter', () => {
     expect(bytes.toString()).toContain('CVE-2020-0001');
     expect(logs.join('\n')).not.toContain('CVE-2020-0001 in libfoo'); // the report is never printed
     expect(logs.join('\n')).not.toContain(receipt.salt.slice(2));
+  });
+
+  it('never overwrites a claim receipt: each run keeps its own, keyed by release and commitment', async () => {
+    const { contenthash, at, block } = await attested(APPROVED);
+    const rh = releaseHash(contenthash);
+    const { d, out } = deps({ live: false, checkVulns: vulnsPublished(at - 86400) });
+    const first = (await scanOnce(d, block)).find((r) => r.releaseHash === rh)!;
+    const firstFile = join(out, `${rh}.${first.evidenceHash}.claim.json`);
+    const firstBytes = readFileSync(firstFile, 'utf8');
+    const second = (await scanOnce(d, block)).find((r) => r.releaseHash === rh)!;
+    expect(second.evidenceHash).not.toBe(first.evidenceHash); // a fresh salt per run
+    expect(readFileSync(firstFile, 'utf8')).toBe(firstBytes);
+    const receipts = readdirSync(out).filter((f) => f.endsWith('.claim.json'));
+    expect(receipts.sort()).toEqual([`${rh}.${first.evidenceHash}.claim.json`, `${rh}.${second.evidenceHash}.claim.json`].sort());
+    expect(JSON.parse(firstBytes).evidenceHash).toBe(first.evidenceHash);
   });
 
   it('does not claim twice for the same release', async () => {

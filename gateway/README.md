@@ -54,10 +54,12 @@ curl localhost:8000/                  # served chains
 ```
 
 Tests: `bun run test:gateway` (HTTP layer, offline) and `bun run test:mainnet` (mainnet fork + live
-Arbitrum One through this app, real proofs). `TEST_GATEWAY_URL=https://unruggable-durin.blossom.deno.net bun run test:mainnet`
+Arbitrum One through this app, real proofs). `TEST_GATEWAY_URL=https://entmoot.blossom.deno.net bun run test:mainnet`
 runs the same test against the hosted gateway.
 
-Hosted: https://unruggable-durin.blossom.deno.net (`/arb`).
+Hosted: https://entmoot.blossom.deno.net (`/arb`), served by the Entmoot app (`server.ts`); it is the
+`gatewayUrl` of the mainnet verifier in `contracts/deployments/mainnet.app.json`. The earlier standalone
+gateway at https://unruggable-durin.blossom.deno.net (`/arb`) served the Durin deployment.
 
 ## Pointing a verifier at your gateway
 

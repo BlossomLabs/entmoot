@@ -1,0 +1,7 @@
+{
+  "chainId": 1,
+  "name": "dappnode.blossomlabs.eth",
+  "ensResolver": "0xaC0b19f09288A726A9eA391bFF765B41f6c417f8",
+  "universalResolver": "0x06fdd07f007adac667177b46ab2eb9a75132cfd5",
+  "gatewayUrl": "https://entmoot.blossom.deno.net/arb"
+}

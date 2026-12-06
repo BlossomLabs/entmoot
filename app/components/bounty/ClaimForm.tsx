@@ -27,6 +27,8 @@ import { reviewersQuery, reviewsQuery } from '../reviews/ReviewList';
 
 /** Largest report file hashed in the browser. */
 export const MAX_REPORT_BYTES = 10 * 1024 * 1024;
+/** How long the receipt's download URL stays valid: revoking it at once can cancel the download in some browsers. */
+export const RECEIPT_URL_TTL_MS = 60_000;
 
 const btn =
   'inline-flex min-h-11 cursor-pointer items-center justify-center rounded-lg border-0 bg-primary px-5 text-[15px] font-semibold text-white hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50';
@@ -88,7 +90,7 @@ type Selected = { ns: Ns; name: string; version: string; kind?: ReleaseKind };
 /** The report as hashed here: keccak256 of its bytes and the salt drawn for it (the bytes are not kept). */
 type Report = { source: 'text' | 'file'; name?: string; hash?: Hex; salt?: Hex; error?: string; reading?: boolean };
 /** What the hunter keeps and sends with the report: enough for the pool owner to check the commitment. */
-export type ClaimReceipt = { releaseHash: Hex; claimant: Address; salt: Hex; reportHash: Hex; evidenceHash: Hex; chainId: number; pool: Address };
+export type ClaimReceipt = { releaseHash: Hex; claimant: Address; salt: Hex; reportHash: Hex; evidenceHash: Hex; chainId: number; pool: Address; txHash: Hex };
 type Phase = { k: 'idle' } | { k: 'simulating' } | { k: 'wallet' } | { k: 'sent'; tx: Hex; receipt: ClaimReceipt } | { k: 'error'; message: string };
 
 const sameAddress = (a?: string, b?: string) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
@@ -100,7 +102,7 @@ function downloadReceipt(r: ClaimReceipt) {
   a.href = url;
   a.download = `entmoot-claim-${r.releaseHash.slice(2, 10)}.json`;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), RECEIPT_URL_TTL_MS);
 }
 
 function fromSearch(search: URLSearchParams): Selected | undefined {
@@ -323,6 +325,9 @@ function ClaimPanel({ contenthash, stale }: { contenthash: Hex; stale: boolean }
   const [text, setText] = useState('');
   const [report, setReport] = useState<Report>({ source: 'text' });
   const [phase, setPhase] = useState<Phase>({ k: 'idle' });
+  /** The receipt of the sent claim was downloaded; until then "File another claim" asks first. */
+  const [downloaded, setDownloaded] = useState(false);
+  const [discarding, setDiscarding] = useState(false);
   const busy = useRef(false);
   const reading = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -372,6 +377,13 @@ function ClaimPanel({ contenthash, stale }: { contenthash: Hex; stale: boolean }
     }
   }
 
+  function startOver() {
+    onText('');
+    removeFile();
+    setDiscarding(false);
+    setPhase({ k: 'idle' });
+  }
+
   async function file() {
     if (busy.current || !canFile || !pool || !report.hash || !report.salt) return;
     const { salt, hash: reportHash } = report;
@@ -391,7 +403,9 @@ function ClaimPanel({ contenthash, stale }: { contenthash: Hex; stale: boolean }
         if (!sameAddress(now.address, claimant) || now.chainId !== ARBITRUM_ONE) continue;
         setPhase({ k: 'wallet' });
         const tx = await w.claim.send(args);
-        return setPhase({ k: 'sent', tx, receipt: { releaseHash, claimant, salt, reportHash, evidenceHash: args.evidenceHash, chainId: ARBITRUM_ONE, pool } });
+        setDownloaded(false);
+        setDiscarding(false);
+        return setPhase({ k: 'sent', tx, receipt: { releaseHash, claimant, salt, reportHash, evidenceHash: args.evidenceHash, chainId: ARBITRUM_ONE, pool, txHash: tx } });
       }
       setPhase({ k: 'error', message: 'Your wallet account kept changing, so nothing was sent. Try again.' });
     } catch (e) {
@@ -519,25 +533,36 @@ function ClaimPanel({ contenthash, stale }: { contenthash: Hex; stale: boolean }
             View the transaction on Arbiscan
           </a>
           <span>
-            Now download your claim receipt (release, your address, the salt and both hashes) and send it with the report privately to the security
+            Now download your claim receipt (release, your address, the salt, both hashes and the transaction) and send it with the report privately to the security
             contact. Without the salt the pool owner can't match your report to the claim. Entmoot's index lists the claim after its next refresh.
           </span>
           <span className="flex flex-wrap gap-3">
-            <button type="button" className={btn2} onClick={() => downloadReceipt(phase.receipt)}>
-              Download claim receipt
-            </button>
             <button
               type="button"
               className={btn2}
               onClick={() => {
-                onText('');
-                removeFile();
-                setPhase({ k: 'idle' });
+                downloadReceipt(phase.receipt);
+                setDownloaded(true);
+                setDiscarding(false);
               }}
             >
+              Download claim receipt
+            </button>
+            <button type="button" className={btn2} onClick={() => (downloaded ? startOver() : setDiscarding(true))}>
               File another claim
             </button>
           </span>
+          {discarding && (
+            <span className="flex flex-col gap-2">
+              <span role="alert" className="font-semibold">
+                You haven't downloaded the claim receipt. Its salt exists only on this page: without it the pool owner can't match your report to
+                this claim. Download it first, or discard it.
+              </span>
+              <button type="button" className={`${btn2} self-start`} onClick={startOver}>
+                Discard the receipt and file another claim
+              </button>
+            </span>
+          )}
         </div>
       )}
     </div>
