@@ -1,5 +1,9 @@
 {
   "nodeModulesDir": "auto",
+  "unstable": [
+    "kv",
+    "cron"
+  ],
   "tasks": {
     "gateway": "deno run --env-file=.env --allow-net --allow-env --allow-read gateway/main.ts",
     "check:gateway": "deno check gateway/main.ts",

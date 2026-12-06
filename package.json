@@ -11,7 +11,7 @@
     "test:reviews": "forge build --root contracts && vitest run --config vitest.reviews.config.ts",
     "test:agents": "forge build --root contracts && vitest run --config vitest.agents.config.ts",
     "test:gateway": "vitest run --config vitest.gateway.config.ts",
-    "test:api": "vitest run --config vitest.api.config.ts",
+    "test:api": "forge build --root contracts && vitest run --config vitest.api.config.ts",
     "test:app": "vitest run --config vitest.app.config.ts",
     "test:scripts": "vitest run --config vitest.scripts.config.ts",
     "reviewer": "bun --env-file=.env agents/reviewer/main.ts",
