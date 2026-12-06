@@ -1,3 +1,4 @@
+import { posix } from 'node:path';
 import type { Release } from '../release.ts';
 import { COMPOSE_FILE, WIZARD_FILE } from '../release.ts';
 import type { Finding } from './report.ts';
@@ -10,35 +11,78 @@ const ADDRESS = /^0x[0-9a-f]{40}$/i;
 /** Capabilities that give a container control over the host or the network. */
 const DANGEROUS_CAPS = new Set(['ALL', 'SYS_ADMIN', 'NET_ADMIN', 'SYS_PTRACE', 'SYS_MODULE', 'SYS_RAWIO', 'SYS_BOOT', 'DAC_READ_SEARCH', 'DAC_OVERRIDE', 'BPF', 'PERFMON']);
 /** Host paths whose exposure can never be disclosed away: too broad to be a specific, accepted risk. */
-const NEVER_DISCLOSABLE = new Set(['/', '.', '..', '~', '/root', '/home', '/etc', '/var', '/var/run', '/run', '/var/run/docker.sock', '/run/docker.sock', '/var/lib/docker', '/proc', '/sys', '/dev', '/boot', '/usr', '/bin', '/lib']);
+const NEVER_DISCLOSABLE = new Set(['/', '.', '~', '/root', '/home', '/etc', '/var', '/var/run', '/run', '/var/lib/docker', '/boot', '/usr', '/bin', '/lib']);
+/** Specific sensitive paths; a mount of any of their ancestors exposes them too. */
+const NEVER_ANCESTORS = ['/var/run/docker.sock', '/run/docker.sock', '/var/run/containerd/containerd.sock', '/run/containerd/containerd.sock', '/var/lib/docker', ...['/root', '/home', '/etc', '/boot', '/usr', '/bin', '/lib', '/proc', '/sys', '/dev']];
+const NEVER_PREFIXES = ['/proc', '/sys', '/dev'];
+const NEVER_BASENAMES = new Set(['docker.sock', 'containerd.sock', 'podman.sock']);
+
+/** Canonical spelling of a path: `.`/`..`/`//` resolved, no trailing slash, lower case. `~` paths are left as written. */
+function canon(p: string): string {
+  const t = p.trim().toLowerCase();
+  if (t.startsWith('~')) return t.replace(/\/+$/, '') || '~';
+  const n = posix.normalize(t).replace(/^\/+/, '/').replace(/(.)\/+$/, '$1');
+  return n === '' ? '.' : n;
+}
+/** A host path (mount source or driver device) that may not be disclosed away. */
+function neverMount(p: string): boolean {
+  const c = canon(p);
+  return (
+    !c ||
+    NEVER_DISCLOSABLE.has(c) ||
+    c.startsWith('~') ||
+    c === '..' ||
+    c.startsWith('../') ||
+    NEVER_PREFIXES.some((x) => c === x || c.startsWith(`${x}/`)) ||
+    c === '/' ||
+    NEVER_ANCESTORS.some((x) => x.startsWith(`${c}/`)) ||
+    NEVER_BASENAMES.has(posix.basename(c))
+  );
+}
 
 /** What a warning must contain to disclose one risk: exact tokens (paths, ports, keys) and/or phrases (flags). */
-type Disclosure = { tokens?: string[]; phrases?: string[]; never?: boolean };
+type Disclosure = {
+  /** Any one of these tokens. */
+  tokens?: string[];
+  /** Every one of these tokens (a port range: all admin ports in it). */
+  allTokens?: string[];
+  phrases?: string[];
+  never?: boolean;
+};
 
-/** Warning text split on whitespace; surrounding quotes/brackets and trailing sentence punctuation are removed, `/ : .` inside a token are kept. */
+/** Entry text split on whitespace; surrounding quotes/brackets and trailing `.`/`:` removed, `/ : .` kept inside tokens. Path-like tokens also get a canonical form. */
 function tokenize(text: string): Set<string> {
   const out = new Set<string>();
   for (const raw of text.split(/\s+/)) {
     const t = raw.replace(/^[("'`[{<]+/, '').replace(/[)"'`\]}>,;!?]+$/, '').replace(/[.:]+$/, '');
-    if (t) out.add(t);
+    if (!t) continue;
+    out.add(t);
+    if (/[/~]|^\./.test(t)) out.add(canon(t));
   }
   return out;
 }
 
-const normPath = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') || '/' : p).toLowerCase();
+const subjectForms = (t: string): string[] => [t.toLowerCase().trim(), /[/~]|^\./.test(t) ? canon(t) : ''].filter((x) => x.length >= 2);
 
 /**
- * A risk the compose file takes: `high`, or `info` when the manifest `warnings` contain a distinctive token for this
- * exact risk (and the service name, unless the release has one service). Broad host paths are never disclosable.
+ * A risk the compose file takes: `high`, or `info` when ONE entry of the manifest `warnings` contains a distinctive
+ * token for this exact risk and, unless the release has a single service, the service name. Broad host paths are
+ * never disclosable.
  */
 function risk(r: Release, service: string | undefined, d: Disclosure, title: string, detail: string, file = COMPOSE_FILE): Finding {
-  const text = r.disclosure;
-  const tokens = tokenize(text);
-  const minLen = 2;
-  const tokenOk = (d.tokens ?? []).map((t) => t.toLowerCase().trim()).filter((t) => t.length >= minLen).some((t) => tokens.has(t) || tokens.has(`${t}/tcp`));
-  const phraseOk = (d.phrases ?? []).map((p) => p.toLowerCase().trim()).filter(Boolean).some((p) => new RegExp(`(?<![\\w-])${p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`).test(text));
-  const serviceOk = service === undefined || !service.trim() || Object.keys(r.compose.services).length === 1 || tokens.has(service.toLowerCase());
-  const disclosed = !d.never && serviceOk && (tokenOk || phraseOk);
+  const single = Object.keys(r.compose.services).length === 1;
+  const anyTok = (d.tokens ?? []).flatMap(subjectForms);
+  const allTok = (d.allTokens ?? []).map(subjectForms);
+  const phrases = (d.phrases ?? []).map((p) => p.toLowerCase().trim()).filter(Boolean);
+  const entryDiscloses = (entry: string): boolean => {
+    const tokens = tokenize(entry);
+    const has = (t: string) => tokens.has(t) || tokens.has(`${t}/tcp`);
+    if (!single && service?.trim() && !tokens.has(service.toLowerCase())) return false;
+    if (allTok.length) return allTok.every((forms) => forms.some(has));
+    const phraseOk = phrases.some((p) => new RegExp(`(?<![\\w-])${p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`).test(entry));
+    return anyTok.some(has) || phraseOk;
+  };
+  const disclosed = !d.never && r.disclosure.some(entryDiscloses);
   return {
     check: 'compose',
     severity: disclosed ? 'info' : 'high',
@@ -51,42 +95,52 @@ function risk(r: Release, service: string | undefined, d: Disclosure, title: str
 const malformed = (what: string, file = COMPOSE_FILE): Finding => ({ check: 'compose', severity: 'medium', title: 'Malformed compose field', detail: `${what} is not in the expected form, so it could not be checked.`, file });
 const unresolvable = (what: string, file = COMPOSE_FILE): Finding => ({ check: 'compose', severity: 'high', title: 'Unresolvable value', detail: `${what} depends on a variable that has no default, so what it grants cannot be checked.`, file });
 
+const MAX_VALUE_LENGTH = 4096;
+const MAX_NESTING = 10;
+
+type Frame = { out: string; unknown: boolean; head: string; hasOp: boolean; discard: boolean };
+const frame = (hasOp: boolean): Frame => ({ out: '', unknown: false, head: '', hasOp, discard: false });
+
 /**
  * Resolves compose variable references the way compose does when the variable is unset: `${V:-d}` / `${V-d}` / `${V:=d}`
  * give `d` (itself interpolated, so nested defaults work). A bare `$V` / `${V}` and the `+` / `?` forms depend on the
- * environment, so the result is marked unknown.
+ * environment, so the result is marked unknown. One pass with an explicit stack: nesting deeper than 10 and values
+ * longer than 4096 characters are unknown too, so a hostile value cannot cost more than linear time or stack.
  */
 function interpolate(s: string): { value: string; unknown: boolean } {
-  let value = '';
-  let unknown = false;
+  if (s.length > MAX_VALUE_LENGTH) return { value: '', unknown: true };
+  const stack: Frame[] = [frame(true)];
+  const top = () => stack[stack.length - 1];
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
-    if (c !== '$') {
-      value += c;
-      continue;
-    }
-    if (s[i + 1] === '$') {
-      value += '$';
+    const f = top();
+    const collecting = f.hasOp && !f.discard;
+    if (c === '$' && s[i + 1] === '$') {
+      if (collecting) f.out += '$';
       i++;
-    } else if (s[i + 1] === '{') {
-      let depth = 1;
-      let j = i + 2;
-      for (; j < s.length && depth; j++) depth += s[j] === '{' ? 1 : s[j] === '}' ? -1 : 0;
-      if (depth) return { value, unknown: true }; // unterminated
-      const inner = s.slice(i + 2, j - 1);
-      const m = /^[A-Za-z_]\w*(?::?([-=]))?/.exec(inner);
-      if (m?.[1]) {
-        const d = interpolate(inner.slice(m[0].length));
-        value += d.value;
-        unknown ||= d.unknown;
-      } else unknown = true;
-      i = j - 1;
-    } else if (/[A-Za-z_]/.test(s[i + 1] ?? '')) {
-      unknown = true;
-      i += /^[A-Za-z_]\w*/.exec(s.slice(i + 1))![0].length;
-    } else value += c;
+    } else if (c === '$' && s[i + 1] === '{') {
+      if (stack.length > MAX_NESTING) return { value: '', unknown: true };
+      stack.push(frame(false));
+      i++;
+    } else if (c === '$' && /[A-Za-z_]/.test(s[i + 1] ?? '')) {
+      f.unknown = true;
+      i++;
+      while (/\w/.test(s[i + 1] ?? '')) i++;
+    } else if (c === '}' && stack.length > 1) {
+      stack.pop();
+      const parent = top();
+      if (f.hasOp && !f.discard) {
+        if (parent.hasOp && !parent.discard) parent.out += f.out;
+        parent.unknown ||= f.unknown;
+      } else parent.unknown = true;
+    } else if (!f.hasOp && !f.discard) {
+      f.head += c;
+      if (/^[A-Za-z_]\w*:?[-=]$/.test(f.head)) f.hasOp = true;
+      else if (!/^[A-Za-z_]\w*:?$/.test(f.head)) f.discard = true;
+    } else if (collecting) f.out += c;
   }
-  return { value, unknown };
+  if (stack.length > 1) return { value: '', unknown: true }; // unterminated
+  return { value: stack[0].out, unknown: stack[0].unknown };
 }
 
 type Ctx = { out: Finding[]; service: string };
@@ -143,10 +197,10 @@ function parsePort(p: unknown, c: Ctx): Port | undefined {
   return { all: !ip || ip === '0.0.0.0' || ip === '::', ranges, udp: proto === 'udp' };
 }
 
-const adminPortIn = (ranges: [number, number][]): number | undefined => {
-  for (const [lo, hi] of ranges) for (const a of ADMIN_PORTS) if (a >= lo && a <= hi) return a;
-  return undefined;
-};
+/** Every admin port contained in any of the ranges. */
+const adminPortsIn = (ranges: [number, number][]): number[] => [...ADMIN_PORTS].filter((a) => ranges.some(([lo, hi]) => a >= lo && a <= hi)).sort((a, b) => a - b);
+/** A range that exposes more admin ports than this cannot be disclosed port by port. */
+const MAX_DISCLOSABLE_PORTS = 8;
 
 function hostMount(v: unknown, c: Ctx): string | undefined {
   if (typeof v === 'string') {
@@ -180,7 +234,7 @@ export function checkCompose(r: Release): Finding[] {
     }
     const c: Ctx = { out, service: name };
     const priv = known(svc.privileged, 'privileged', c);
-    if (priv?.toLowerCase() === 'true') out.push(risk(r, name, { phrases: ['privileged'] }, 'Privileged container', `Service ${name} runs privileged, giving it root-level access to the host.`));
+    if (['true', 'yes', 'y', 'on', '1'].includes(priv?.trim().toLowerCase() ?? '')) out.push(risk(r, name, { phrases: ['privileged'] }, 'Privileged container', `Service ${name} runs privileged, giving it root-level access to the host.`));
     if (known(svc.network_mode, 'network_mode', c) === 'host') out.push(risk(r, name, { phrases: ['host network', 'network_mode: host', 'network mode host'] }, 'Host network', `Service ${name} uses the host network namespace.`));
     for (const key of ['pid', 'ipc', 'userns_mode'] as const) {
       if (known(svc[key], key, c) === 'host') out.push(risk(r, name, { phrases: [`host ${key}`, `${key}: host`, `${key}=host`, `${key} host`] }, `Host ${key} namespace`, `Service ${name} shares the host ${key} namespace.`));
@@ -204,21 +258,24 @@ export function checkCompose(r: Release): Finding[] {
     if (!sec) out.push(malformed(`security_opt of service ${name}`));
     for (const o of sec ?? []) {
       const opt = known(o, 'security_opt', c);
-      if (opt?.includes('unconfined')) out.push(risk(r, name, { tokens: [opt] }, 'Confinement disabled', `Service ${name} sets security_opt ${opt}.`));
+      if (opt && (opt.includes('unconfined') || /^label[:=]disable$/i.test(opt.trim()))) out.push(risk(r, name, { tokens: [opt] }, 'Confinement disabled', `Service ${name} sets security_opt ${opt}.`));
     }
     const volumes = list(svc.volumes);
     if (!volumes) out.push(malformed(`volumes of service ${name}`));
     for (const v of volumes ?? []) {
       const src = hostMount(v, c);
-      if (src) out.push(risk(r, name, { tokens: [src], never: NEVER_DISCLOSABLE.has(normPath(src)) }, 'Host mount', `Service ${name} mounts the host path ${src}.`));
+      if (src) out.push(risk(r, name, { tokens: [src], never: neverMount(src) }, 'Host mount', `Service ${name} mounts the host path ${src}.`));
     }
     const ports = list(svc.ports);
     if (!ports) out.push(malformed(`ports of service ${name}`));
     for (const raw of ports ?? []) {
       const p = parsePort(raw, c);
       if (!p || !p.all || p.udp) continue;
-      const port = adminPortIn(p.ranges);
-      if (port !== undefined) out.push(risk(r, name, { tokens: [String(port)] }, 'RPC/admin port on all interfaces', `Service ${name} publishes port ${port} on 0.0.0.0.`));
+      const exposed = adminPortsIn(p.ranges);
+      if (exposed.length) {
+        const never = exposed.length > MAX_DISCLOSABLE_PORTS;
+        out.push(risk(r, name, { allTokens: exposed.map(String), never }, 'RPC/admin port on all interfaces', `Service ${name} publishes ${exposed.length === 1 ? 'port' : 'ports'} ${exposed.join(', ')} on 0.0.0.0.`));
+      }
     }
     for (const [k, v] of envEntries(svc.environment)) {
       if (ADDRESS.test(v) && !ZERO_ADDRESS.test(v)) out.push(risk(r, name, { tokens: k.length >= 4 ? [k] : [] }, 'Address default in environment', `Service ${name} defaults ${k} to ${v}.`));
@@ -234,8 +291,8 @@ export function checkCompose(r: Release): Finding[] {
       const device = known(o.device, 'driver_opts device', c);
       const opts = known(o.o, 'driver_opts o', c);
       if (device === undefined || opts === undefined) continue;
-      if (/\bbind\b/.test(opts) || device.startsWith('/')) {
-        out.push(risk(r, undefined, { tokens: [device], never: !device || NEVER_DISCLOSABLE.has(normPath(device)) }, 'Host mount', `Volume ${vol} is bound to the host path ${device || '(unknown)'} through driver_opts.`));
+      if (opts.split(',').some((x) => /^\s*r?bind\s*$/.test(x)) || device.startsWith('/')) {
+        out.push(risk(r, undefined, { tokens: [device], never: !device || neverMount(device) }, 'Host mount', `Volume ${vol} is bound to the host path ${device || '(unknown)'} through driver_opts.`));
       }
     }
   }

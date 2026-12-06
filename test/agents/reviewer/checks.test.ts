@@ -269,6 +269,46 @@ describe('checkCompose', () => {
       const root = c.replace('/srv/x', '/');
       expect(sev(await composeWith(root, warn('Volume data lives at / on the host.')))).toEqual(['high']);
     });
+    it('non-canonical spellings of never-disclosable paths stay high even when named verbatim', async () => {
+      const spellings = ['/./', '/.//', '/../', '/etc/../', '//etc', '/etc/./', '/./etc', '/var/run//docker.sock', '/var/run/./docker.sock', '/run/../var/run/docker.sock', '/srv/containerd.sock', '/srv/podman.sock', '/proc/1/root', '/sys/fs', '/dev/mem', '../up', './../up', '~root', '~/x', '/var/lib', '/run', '/var/run/']
+      ;
+      for (const p of spellings) {
+        const fs = await composeWith(svc(`    volumes:\n      - "${p}:/x"`), warn(`This package mounts ${p} on the host.`));
+        expect(fs.map((f) => f.severity), p).toEqual(['high']);
+      }
+      const bound = (dev: string) => svc('    volumes:\n      - data:/data') + `volumes:\n  data:\n    driver_opts:\n      o: bind\n      device: "${dev}"\n`;
+      for (const d of ['/./', '//', '/etc/../', '/var/run/./docker.sock']) expect(sev(await composeWith(bound(d), warn(`Binds ${d}.`))), d).toEqual(['high']);
+    });
+    it('an ordinary path is disclosable in any spelling that canonicalises to the named one', async () => {
+      expect(sev(await composeWith(svc('    volumes:\n      - /srv//data/./x:/c'), warn('Mounts /srv/data/x from the host.')))).toEqual(['info']);
+    });
+    it('a port range needs every admin port in it named; huge ranges are never disclosable', async () => {
+      const wide = svc('    ports:\n      - "1-65535:1-65535"');
+      expect(sev(await composeWith(wide, warn('Exposes port 22.')))).toEqual(['high']);
+      expect(sev(await composeWith(wide, warn('Exposes ports 22 2375 2376 3500 4000 5051 5052 7500 8545 8546 8547 8551.')))).toEqual(['high']);
+      const some = svc('    ports:\n      - "8540-8560:8540-8560"');
+      expect(sev(await composeWith(some, warn('Exposes port 8545.')))).toEqual(['high']);
+      expect(sev(await composeWith(some, warn('Exposes ports 8545, 8546, 8547 and 8551.')))).toEqual(['info']);
+    });
+    it('rbind, comma-separated bind options and relative devices are host mounts', async () => {
+      for (const o of ['rbind', 'ro,bind', 'bind,ro']) {
+        const c = svc('    volumes:\n      - data:/data') + `volumes:\n  data:\n    driver_opts:\n      o: ${o}\n      device: ./x\n`;
+        expect((await composeWith(c)).map((f) => f.title), o).toEqual(['Host mount']);
+      }
+    });
+    it('the service name must be in the same warning entry as the risk', async () => {
+      const c = svc('    privileged: true\n').replace('services:', 'services:\n  other:\n    image: o:1').replace('\n  a:', '\n  node:');
+      expect(sev(await composeWith(c, (m) => (m.warnings = { onInstall: ['node is a service.', 'Runs a privileged container.'] })))).toEqual(['high']);
+      expect(sev(await composeWith(c, (m) => (m.warnings = { onInstall: ['Service node runs a privileged container.'] })))).toEqual(['info']);
+    });
+    it('label:disable is flagged and disclosable by its exact value', async () => {
+      const c = svc('    security_opt: ["label:disable"]');
+      expect(sev(await composeWith(c))).toEqual(['high']);
+      expect(sev(await composeWith(c, warn('Sets label:disable.')))).toEqual(['info']);
+    });
+    it.each(['yes', 'YES', 'on', 'y', '1', 'True'])('privileged: %s counts as privileged', async (v) => {
+      expect(sev(await composeWith(svc(`    privileged: "${v}"`)))).toEqual(['high']);
+    });
     it('short env keys cannot disclose an address default', async () => {
       const c = svc('    environment:\n      A: "0x1111111111111111111111111111111111111111"');
       expect(sev(await composeWith(c, warn('A default address is used, a.')))).toEqual(['high']);
@@ -290,6 +330,19 @@ describe('checkCompose', () => {
       }
       expect((await composeWith(svc('    ports:\n      - "${P}:8545"'))).map((f) => f.title)).toEqual(['Unresolvable value']);
       expect((await composeWith(svc('    devices:\n      - "${D}:/dev/x"'))).map((f) => f.title)).toEqual(['Unresolvable value']);
+    });
+    it('hostile nesting is bounded: 10k levels finish quickly and are unresolvable', async () => {
+      const t0 = Date.now();
+      const nested = '${A:-'.repeat(10_000) + '/' + '}'.repeat(10_000);
+      for (const v of [nested, '{'.repeat(50_000), '${'.repeat(50_000), 'x'.repeat(5000)]) {
+        const fs = await composeWith(svc(`    volumes:\n      - "${v}:/x"`));
+        expect(fs.map((f) => f.title)).toEqual(['Unresolvable value']);
+      }
+      expect(Date.now() - t0).toBeLessThan(2000);
+    });
+    it('nesting up to the limit still resolves', async () => {
+      const v = '${A:-'.repeat(8) + '/' + '}'.repeat(8);
+      expect((await composeWith(svc(`    volumes:\n      - "${v}:/x"`))).map((f) => f.title)).toEqual(['Host mount']);
     });
     it('unresolvable values cannot be disclosed away', async () => {
       const fs = await composeWith(svc('    volumes:\n      - "${HOSTDIR}:/data"'), (m) => (m.warnings = { w: '${HOSTDIR} /data' }));
@@ -324,6 +377,12 @@ describe('checkSecrets', () => {
     expect(fs.map((f) => f.title).sort()).toEqual(['API token', 'Mnemonic phrase', 'Private key (hex)']);
     expect(fs.find((f) => f.title === 'API token')!.severity).toBe('high');
     expect(JSON.stringify(fs)).not.toContain(hex);
+  });
+  it('binary files are still scanned for PEM and hex keys (and only those)', async () => {
+    const d = copyFixture('clean');
+    writeFileSync(join(d, 'tool.bin'), Buffer.concat([Buffer.from([0, 1, 2, 0]), Buffer.from('junk-----BEGIN EC PRIVATE KEY-----\x00PRIVATE_KEY=0x' + 'ab'.repeat(32) + '\x00ghp_' + 'a1'.repeat(18))]));
+    const fs = await checkSecrets(await loadRelease(d));
+    expect(fs.map((f) => f.title).sort()).toEqual(['Private key (PEM)', 'Private key (hex)']);
   });
   it('an unrelated 64-hex value is not a key', async () => {
     const d = copyFixture('clean');

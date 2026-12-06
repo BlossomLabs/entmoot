@@ -32,11 +32,12 @@ const WINDOW = 4 * 1024 * 1024;
 const OVERLAP = 8 * 1024;
 const DEFAULT_MAX_SCAN_FILE_BYTES = 512 * 1024 * 1024;
 
-type Rule = { title: string; severity: Finding['severity']; re: RegExp };
+/** `binary`: also applied to binary files (decoded as latin1), where keys can be embedded. */
+type Rule = { title: string; severity: Finding['severity']; re: RegExp; binary?: boolean };
 const KEY_NAME = String.raw`(?:priv(?:ate)?[_\-. ]?key|secret[_\-. ]?key|signing[_\-. ]?key|keystore|secret|seed)[\w.\-]{0,40}`;
 const RULES: Rule[] = [
-  { title: 'Private key (PEM)', severity: 'critical', re: /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----/ },
-  { title: 'Private key (hex)', severity: 'critical', re: new RegExp(String.raw`${KEY_NAME}["']?\s*[:=]\s*["']?(?:0x)?[0-9a-fA-F]{64}(?![0-9a-fA-F])`, 'i') },
+  { title: 'Private key (PEM)', severity: 'critical', binary: true, re: /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----/ },
+  { title: 'Private key (hex)', severity: 'critical', binary: true, re: new RegExp(String.raw`${KEY_NAME}["']?\s*[:=]\s*["']?(?:0x)?[0-9a-fA-F]{64}(?![0-9a-fA-F])`, 'i') },
   { title: 'Mnemonic phrase', severity: 'critical', re: /(?:mnemonic|seed[_ -]?phrase)["']?\s*[:=]\s*["']?(?:[a-z]{3,8}\s+){11,23}[a-z]{3,8}/i },
   {
     title: 'API token',
@@ -56,18 +57,20 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
   const limit = Math.min(st.size, maxBytes);
   const fh = await open(path, 'r');
   try {
+    let binary = false;
     let line = 1; // number of the first line of the current window
     for (let pos = 0; pos < limit; pos += WINDOW) {
       const len = Math.min(WINDOW + OVERLAP, limit - pos);
       const buf = Buffer.alloc(len);
       const { bytesRead } = await fh.read(buf, 0, len, pos);
       const data = buf.subarray(0, bytesRead);
-      if (pos === 0 && data.subarray(0, 8000).includes(0)) return; // binary
+      if (pos === 0) binary = data.subarray(0, 8000).includes(0);
       data
-        .toString('utf8')
+        .toString(binary ? 'latin1' : 'utf8')
         .split('\n')
         .forEach((l, i) => {
           for (const rule of RULES) {
+            if (binary && !rule.binary) continue;
             const key = `${label}\0${rule.title}`;
             if (seen.has(key) || !rule.re.test(l)) continue;
             seen.add(key);

@@ -15,8 +15,11 @@ export type Release = {
   /** Relative paths (forward slashes) of every regular file in the release directory. */
   files: string[];
   archives: ImageArchive[];
-  /** Lower-cased text of the manifest `warnings` only: the one place a release may disclose risks. */
-  disclosure: string;
+  /**
+   * Lower-cased entries of the manifest `warnings` (each array item, or each sentence of a string), the one place a
+   * release may disclose risks. A disclosure must be self-contained within one entry.
+   */
+  disclosure: string[];
 };
 
 export const MANIFEST_FILE = 'dappnode_package.json';
@@ -50,8 +53,9 @@ async function readText(path: string, required: boolean): Promise<string | undef
   }
 }
 
-const textOf = (v: unknown): string =>
-  typeof v === 'string' ? v : v && typeof v === 'object' ? Object.values(v).map(textOf).join('\n') : '';
+const leaves = (v: unknown, depth = 0): string[] =>
+  typeof v === 'string' ? [v] : v && typeof v === 'object' && depth < 10 ? Object.values(v).flatMap((x) => leaves(x, depth + 1)) : [];
+const sentences = (s: string): string[] => s.split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter(Boolean);
 
 /** Parses a release directory. Never executes or follows anything inside it. */
 export async function loadRelease(dir: string): Promise<Release> {
@@ -69,7 +73,7 @@ export async function loadRelease(dir: string): Promise<Release> {
       const m = PLATFORM.exec(name);
       return { name, path: join(dir, name), platform: m ? (`linux/${m[1].toLowerCase()}` as Platform) : undefined };
     });
-  const disclosure = textOf(manifest.warnings).toLowerCase();
+  const disclosure = leaves(manifest.warnings).flatMap(sentences).map((x) => x.toLowerCase());
   return {
     dir,
     manifest,
