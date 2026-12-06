@@ -30,9 +30,9 @@ export const reviewsQuery = (contenthash: Hex) => ({
   queryFn: ({ signal }: { signal: AbortSignal }) => fetchReviews(contenthash, signal),
   staleTime: STALE,
 });
-/** Review counts for a page of versions, in one request. */
+/** Review counts for a page of versions (fetchReviewsBatch splits long lists into ~4 KB requests). */
 export const reviewsBatchQuery = (contenthashes: readonly Hex[]) => {
-  const chs = [...new Set(contenthashes.map((c) => c.toLowerCase()))].slice(0, 100);
+  const chs = [...new Set(contenthashes.map((c) => c.toLowerCase()))];
   return {
     queryKey: ['index', 'reviews-batch', ...chs] as const,
     queryFn: ({ signal }: { signal: AbortSignal }) => fetchReviewsBatch(chs, signal),

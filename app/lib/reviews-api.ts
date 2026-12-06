@@ -69,12 +69,36 @@ export async function fetchReviews(contenthash: Hex, signal?: AbortSignal): Prom
   return b as ReviewListJson;
 }
 
-/** Review counts of several releases in one request (the API takes at most 100). */
+/** Most contenthashes per batch request (api/reviews/routes.ts MAX_BATCH) and the longest batch URL asked for. */
+export const BATCH_MAX = 50;
+export const BATCH_URL_MAX = 4096;
+const BATCH_PATH = '/api/reviews?';
+
+/** Review counts of several releases: as few requests as fit 50 contenthashes and a ~4 KB URL each, merged. */
 export async function fetchReviewsBatch(contenthashes: readonly string[], signal?: AbortSignal): Promise<Record<string, ReviewSummaryJson>> {
-  const q = contenthashes.map((ch) => `ch=${encodeURIComponent(ch.toLowerCase())}`).join('&');
-  const b = await getJson(`/api/reviews?${q}`, signal);
-  if (!obj(b) || !Object.values(b).every((x) => obj(x) && typeof x.reviews === 'number')) throw bad('a review summary');
-  return b as Record<string, ReviewSummaryJson>;
+  const chunks: string[][] = [];
+  let chunk: string[] = [];
+  let length = BATCH_PATH.length;
+  for (const ch of contenthashes) {
+    const param = `ch=${encodeURIComponent(ch.toLowerCase())}`;
+    const added = param.length + (chunk.length ? 1 : 0);
+    if (chunk.length && (chunk.length >= BATCH_MAX || length + added > BATCH_URL_MAX)) {
+      chunks.push(chunk);
+      chunk = [];
+      length = BATCH_PATH.length;
+    }
+    length += param.length + (chunk.length ? 1 : 0);
+    chunk.push(param);
+  }
+  if (chunk.length) chunks.push(chunk);
+  const answers = await Promise.all(
+    chunks.map(async (c) => {
+      const b = await getJson(`${BATCH_PATH}${c.join('&')}`, signal);
+      if (!obj(b) || !Object.values(b).every((x) => obj(x) && typeof x.reviews === 'number')) throw bad('a review summary');
+      return b as Record<string, ReviewSummaryJson>;
+    }),
+  );
+  return Object.assign({}, ...answers);
 }
 
 export async function fetchClaims(contenthash: Hex, signal?: AbortSignal): Promise<ClaimJson[]> {

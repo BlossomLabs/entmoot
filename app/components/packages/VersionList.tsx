@@ -58,8 +58,8 @@ export default function VersionList({
   const headingId = useId();
   const sorted = [...versions].sort((a, b) => b.index - a.index);
   const shown = all ? sorted : sorted.slice(0, FIRST_VERSIONS);
-  // one index request for the review counts of the rows shown (the API takes up to 100 per request)
-  const chs = shown.slice(0, 100).map((v) => v.contenthash);
+  // the review counts of the rows shown, in as few index requests as fit (50 per request, ~4 KB URLs)
+  const chs = shown.map((v) => v.contenthash);
   const reviews = useQuery({ ...reviewsBatchQuery(chs), enabled: chs.length > 0 });
   return (
     <section className="min-w-0 flex-[999_1_600px] rounded-2xl border border-border bg-surface">

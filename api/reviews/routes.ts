@@ -21,8 +21,8 @@ export type ReviewRoutesOptions = { kv?: KvLike };
 
 /** Raw ENSIP-7 contenthash bytes as hex; bounded (real ones are under 100 bytes). */
 const CONTENTHASH = /^0x(?:[0-9a-fA-F]{2}){1,256}$/;
-/** Most contenthashes in one batch request (a page of versions). */
-export const MAX_BATCH = 100;
+/** Most contenthashes in one batch request: with real contenthashes (~82 URL bytes each) the URL stays near 4 KB. */
+export const MAX_BATCH = 50;
 
 /** Per release in a batch: the counts a version list shows. */
 export type ReviewSummaryJson = { reviews: number; covered: boolean; openClaims: number; pending?: boolean };

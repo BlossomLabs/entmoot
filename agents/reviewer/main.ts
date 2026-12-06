@@ -106,6 +106,7 @@ async function main() {
     secrets,
     maxConcurrentJobs: positiveInt('MAX_CONCURRENT_JOBS', 1),
     minGasBalanceWei,
+    ...(env.ENTMOOT_ORIGIN ? { entmootOrigin: env.ENTMOOT_ORIGIN } : {}),
     log: (m) => console.error(redact(m, secrets)),
   });
   const port = positiveInt('PORT', 8080);

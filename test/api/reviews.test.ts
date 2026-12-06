@@ -274,7 +274,10 @@ describe('review index', () => {
     });
     expect((await getJson('/api/reviews')).status).toBe(400);
     expect((await getJson(`/api/reviews?ch=0xzz`)).status).toBe(400);
-    const many = Array.from({ length: 101 }, () => `ch=${ch1}`).join('&');
+    // at most 50 per request, so a batch URL stays near 4 KB (the client chunks longer lists)
+    const fifty = Array.from({ length: 50 }, () => `ch=${ch1}`).join('&');
+    expect((await getJson(`/api/reviews?${fifty}`)).status).toBe(200);
+    const many = Array.from({ length: 51 }, () => `ch=${ch1}`).join('&');
     expect((await getJson(`/api/reviews?${many}`)).status).toBe(400);
   });
 
