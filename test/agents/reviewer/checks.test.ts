@@ -229,6 +229,73 @@ describe('checkCompose', () => {
     expect(fs.map((f) => f.title)).toEqual(Array(5).fill('Malformed compose field'));
     expect(sev(fs)).toEqual(Array(5).fill('medium'));
   });
+  describe('disclosure needs a distinctive token', () => {
+    const warn = (text: string) => (m: any) => (m.warnings = { onInstall: text });
+    const rootMount = svc('    volumes:\n      - /:/host');
+    it('a URL in a warning does not disclose a root mount', async () => {
+      expect(sev(await composeWith(rootMount, warn('See https://example.com/docs/ for details.')))).toEqual(['high']);
+    });
+    it('trailing punctuation does not disclose a relative mount', async () => {
+      expect(sev(await composeWith(svc('    volumes:\n      - .:/x'), warn('Read the docs (see the wiki).')))).toEqual(['high']);
+    });
+    it('broad host paths are never disclosable, even when named', async () => {
+      for (const p of ['/', '.', '/etc', '/var/run/docker.sock', '/home', '~']) {
+        expect(sev(await composeWith(svc(`    volumes:\n      - ${p}:/x`), warn(`This package mounts ${p} on the host.`)))).toEqual(['high']);
+      }
+    });
+    it('a specific host path named in full is disclosable', async () => {
+      expect(sev(await composeWith(svc('    volumes:\n      - ./conf:/c'), warn('Mounts ./conf from the host.')))).toEqual(['info']);
+    });
+    it('devices need the full device path, not the word device', async () => {
+      const c = svc('    devices:\n      - /dev/ttyUSB0:/dev/ttyUSB0');
+      expect(sev(await composeWith(c, warn('Needs a device.')))).toEqual(['high']);
+      expect(sev(await composeWith(c, warn('Uses /dev/ttyUSB0 for the radio.')))).toEqual(['info']);
+    });
+    it('security_opt needs the full value', async () => {
+      const c = svc('    security_opt: ["seccomp=unconfined"]');
+      expect(sev(await composeWith(c, warn('Runs unconfined.')))).toEqual(['high']);
+      expect(sev(await composeWith(c, warn('Sets seccomp=unconfined.')))).toEqual(['info']);
+    });
+    it('a capability needs its name; ALL needs "cap_add: all"', async () => {
+      expect(sev(await composeWith(svc('    cap_add: [SYS_ADMIN]'), warn('Extra capabilities.')))).toEqual(['high']);
+      expect(sev(await composeWith(svc('    cap_add: [SYS_ADMIN]'), warn('Adds CAP_SYS_ADMIN.')))).toEqual(['info']);
+      expect(sev(await composeWith(svc('    cap_add: [ALL]'), warn('all of them')))).toEqual(['high']);
+      expect(sev(await composeWith(svc('    cap_add: [ALL]'), warn('Uses cap_add: ALL.')))).toEqual(['info']);
+    });
+    it('a volume name never discloses a driver_opts bind; the host path does', async () => {
+      const c = svc('    volumes:\n      - data:/data') + 'volumes:\n  data:\n    driver_opts:\n      o: bind\n      device: /srv/x\n';
+      expect(sev(await composeWith(c, warn('Back up your data.')))).toEqual(['high']);
+      expect(sev(await composeWith(c, warn('Volume data lives at /srv/x on the host.')))).toEqual(['info']);
+      const root = c.replace('/srv/x', '/');
+      expect(sev(await composeWith(root, warn('Volume data lives at / on the host.')))).toEqual(['high']);
+    });
+    it('short env keys cannot disclose an address default', async () => {
+      const c = svc('    environment:\n      A: "0x1111111111111111111111111111111111111111"');
+      expect(sev(await composeWith(c, warn('A default address is used, a.')))).toEqual(['high']);
+    });
+  });
+  describe('variables', () => {
+    it('nested defaults are resolved', async () => {
+      const fs = await composeWith(svc('    volumes:\n      - ${A:-${B:-/}}:/host'));
+      expect(fs.map((f) => [f.severity, f.title])).toEqual([['high', 'Host mount']]);
+    });
+    it('long-syntax fields are interpolated', async () => {
+      const fs = await composeWith(svc('    volumes:\n      - type: ${T:-bind}\n        source: ${S:-/etc}\n        target: /x'));
+      expect(fs.map((f) => [f.severity, f.title])).toEqual([['high', 'Host mount']]);
+    });
+    it('a value with no default is unresolvable (high), never ignored', async () => {
+      for (const v of ['${HOSTDIR}:/data', '${H:+/etc}:/data', '${H:?need}:/data', '$H:/data']) {
+        const fs = await composeWith(svc(`    volumes:\n      - "${v}"`));
+        expect(fs.map((f) => [f.severity, f.title])).toEqual([['high', 'Unresolvable value']]);
+      }
+      expect((await composeWith(svc('    ports:\n      - "${P}:8545"'))).map((f) => f.title)).toEqual(['Unresolvable value']);
+      expect((await composeWith(svc('    devices:\n      - "${D}:/dev/x"'))).map((f) => f.title)).toEqual(['Unresolvable value']);
+    });
+    it('unresolvable values cannot be disclosed away', async () => {
+      const fs = await composeWith(svc('    volumes:\n      - "${HOSTDIR}:/data"'), (m) => (m.warnings = { w: '${HOSTDIR} /data' }));
+      expect(sev(fs)).toEqual(['high']);
+    });
+  });
   it('wizard default that is an address -> high', async () => {
     const d = copyFixture('clean');
     editJson(join(d, 'setup-wizard.json'), (w) => (w.fields[0].default = '0x3333333333333333333333333333333333333333'));
@@ -330,6 +397,25 @@ describe('hostile archives', () => {
     expect(lstatSync(join(dest, 'sym')).isSymbolicLink()).toBe(false);
     expect(existsSync(join(target, 'pwned'))).toBe(false);
     expect(res.conflicts).toEqual([]);
+  });
+  it('a duplicate file name inside one tar is a conflict', async () => {
+    const { dest, res } = await unpack([{ name: 'a', data: 'first' }, { name: 'a', data: 'second' }]);
+    expect(res.conflicts).toEqual(['a']);
+    expect(readFileSync(join(dest, 'a'), 'utf8')).toBe('first');
+  });
+  it('big files and very long lines are scanned, not skipped', async () => {
+    const d = copyFixture('clean');
+    const key = '-----BEGIN PRIVATE KEY-----\n';
+    writeFileSync(join(d, 'big.log'), 'x'.repeat(5 * 1024 * 1024) + '\n' + 'y'.repeat(9000) + 'PRIVATE_KEY=0x' + 'ab'.repeat(32) + '\n' + key);
+    const fs = await checkSecrets(await loadRelease(d));
+    expect(fs.map((f) => f.title).sort()).toEqual(['Private key (PEM)', 'Private key (hex)']);
+    expect(fs.find((f) => f.title === 'Private key (PEM)')!.detail).toContain('line 3');
+  });
+  it('a file longer than the scan limit is reported as partially scanned', async () => {
+    const d = copyFixture('clean');
+    writeFileSync(join(d, 'big.log'), 'x'.repeat(10_000));
+    const fs = await checkSecrets(await loadRelease(d), { maxScanFileBytes: 4096 });
+    expect(fs.map((f) => [f.severity, f.title, f.file])).toEqual([['medium', 'File partially scanned', 'big.log']]);
   });
   it('budget overrun rejects cleanly with writes in flight', async () => {
     const w = scratch();

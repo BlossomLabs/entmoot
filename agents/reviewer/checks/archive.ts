@@ -112,6 +112,7 @@ export async function unpackTar(tarPath: string, dest: string, budget: Budget): 
   const result: UnpackResult = { escapes: [], conflicts: [] };
   const open = new Set<WriteStream>();
   const closed: Promise<void>[] = [];
+  const written = new Set<string>();
   let failure: Error | undefined;
   let entries = 0;
   let stop: () => void = () => {};
@@ -145,6 +146,10 @@ export async function unpackTar(tarPath: string, dest: string, budget: Budget): 
         result.conflicts.push(entry.path);
         return void entry.resume();
       }
+      if (written.has(target)) {
+        result.conflicts.push(entry.path);
+        return void entry.resume();
+      }
       budget.take(entry.size);
       let fd: number;
       try {
@@ -156,6 +161,7 @@ export async function unpackTar(tarPath: string, dest: string, budget: Budget): 
         result.conflicts.push(entry.path);
         return void entry.resume();
       }
+      written.add(target);
       // Create the file now (not when the stream opens) so a later entry sees it and conflicts instead of racing.
       const ws = createWriteStream(target, { fd });
       open.add(ws);

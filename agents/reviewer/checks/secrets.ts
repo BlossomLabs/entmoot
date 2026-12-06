@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, open, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ImageArchive, Release } from '../release.ts';
@@ -23,10 +23,14 @@ export type SecretOptions = {
   maxUnpackedBytes?: number;
   /** Decompresses `.tar.xz`; defaults to the `xz` binary. */
   decompressXz?: Decompress;
+  /** Files longer than this are only scanned up to it, with a medium finding. Default 512 MiB. */
+  maxScanFileBytes?: number;
 };
 
-const MAX_SCAN_FILE = 2 * 1024 * 1024;
-const MAX_LINE = 4000;
+const WINDOW = 4 * 1024 * 1024;
+/** Overlap between windows: any secret pattern fits well inside it. */
+const OVERLAP = 8 * 1024;
+const DEFAULT_MAX_SCAN_FILE_BYTES = 512 * 1024 * 1024;
 
 type Rule = { title: string; severity: Finding['severity']; re: RegExp };
 const KEY_NAME = String.raw`(?:priv(?:ate)?[_\-. ]?key|secret[_\-. ]?key|signing[_\-. ]?key|keystore|secret|seed)[\w.\-]{0,40}`;
@@ -41,26 +45,45 @@ const RULES: Rule[] = [
   },
 ];
 
-/** Scans text for secrets. Findings name the file and line only: the secret itself is never echoed. */
-async function scanFile(path: string, label: string, out: Finding[], seen: Set<string>): Promise<void> {
+/**
+ * Scans text for secrets in overlapping windows, so big files and long lines are covered. Findings name the file
+ * and line only: the secret itself is never echoed. A file longer than `maxBytes` is scanned up to that limit and
+ * reported as partially scanned.
+ */
+async function scanFile(path: string, label: string, out: Finding[], seen: Set<string>, maxBytes: number): Promise<void> {
   const st = await stat(path);
-  if (!st.isFile() || st.size > MAX_SCAN_FILE) return;
-  const buf = await readFile(path);
-  if (buf.subarray(0, 8000).includes(0)) return; // binary
-  const lines = buf.toString('utf8').split('\n');
-  lines.forEach((line, i) => {
-    const l = line.slice(0, MAX_LINE);
-    for (const rule of RULES) {
-      const key = `${label}\0${rule.title}`;
-      if (seen.has(key) || !rule.re.test(l)) continue;
-      seen.add(key);
-      out.push({ check: 'secrets', severity: rule.severity, title: rule.title, detail: `Found at line ${i + 1} (value not shown).`, file: label });
+  if (!st.isFile()) return;
+  const limit = Math.min(st.size, maxBytes);
+  const fh = await open(path, 'r');
+  try {
+    let line = 1; // number of the first line of the current window
+    for (let pos = 0; pos < limit; pos += WINDOW) {
+      const len = Math.min(WINDOW + OVERLAP, limit - pos);
+      const buf = Buffer.alloc(len);
+      const { bytesRead } = await fh.read(buf, 0, len, pos);
+      const data = buf.subarray(0, bytesRead);
+      if (pos === 0 && data.subarray(0, 8000).includes(0)) return; // binary
+      data
+        .toString('utf8')
+        .split('\n')
+        .forEach((l, i) => {
+          for (const rule of RULES) {
+            const key = `${label}\0${rule.title}`;
+            if (seen.has(key) || !rule.re.test(l)) continue;
+            seen.add(key);
+            out.push({ check: 'secrets', severity: rule.severity, title: rule.title, detail: `Found at line ${line + i} (value not shown).`, file: label });
+          }
+        });
+      line += data.subarray(0, Math.min(WINDOW, bytesRead)).reduce((n, c) => n + (c === 10 ? 1 : 0), 0);
     }
-  });
+  } finally {
+    await fh.close();
+  }
+  if (st.size > limit) out.push({ check: 'secrets', severity: 'medium', title: 'File partially scanned', detail: `${label} is ${st.size} bytes; only the first ${limit} were scanned.`, file: label });
 }
 
-async function scanTree(dir: string, label: string, out: Finding[], seen: Set<string>): Promise<void> {
-  for (const f of await walkFiles(dir, MAX_UNPACKED_FILES)) await scanFile(join(dir, f), `${label}${f}`, out, seen);
+async function scanTree(dir: string, label: string, out: Finding[], seen: Set<string>, maxBytes: number): Promise<void> {
+  for (const f of await walkFiles(dir, MAX_UNPACKED_FILES)) await scanFile(join(dir, f), `${label}${f}`, out, seen, maxBytes);
 }
 
 /** Fail closed: an archive that could not be scanned is a problem, not a pass. */
@@ -79,7 +102,7 @@ async function scanArchive(a: ImageArchive, work: string, o: Required<SecretOpti
     const label = `${a.name}!/${f}`;
     const kind = await sniff(p);
     if (kind === 'other') {
-      await scanFile(p, label, out, seen);
+      await scanFile(p, label, out, seen, o.maxScanFileBytes);
       continue;
     }
     if (kind === 'unsupported') {
@@ -96,13 +119,13 @@ async function scanArchive(a: ImageArchive, work: string, o: Required<SecretOpti
         continue;
       }
       if (inner !== 'tar') {
-        await scanFile(layerTar, label, out, seen);
+        await scanFile(layerTar, label, out, seen, o.maxScanFileBytes);
         continue;
       }
     }
     const dest = join(work, `layer-${n++}`);
     reportUnpack(a, label, await unpackTar(layerTar, dest, budget), out);
-    await scanTree(dest, `${label}!/`, out, seen);
+    await scanTree(dest, `${label}!/`, out, seen, o.maxScanFileBytes);
   }
 }
 
@@ -114,11 +137,11 @@ function reportUnpack(a: ImageArchive, label: string, r: UnpackResult, out: Find
 
 /** Secrets in the release's files and in the unpacked image layers. */
 export async function checkSecrets(r: Release, opts: SecretOptions = {}): Promise<Finding[]> {
-  const o = { maxUnpackedBytes: opts.maxUnpackedBytes ?? DEFAULT_MAX_UNPACKED_BYTES, decompressXz: opts.decompressXz ?? decompressXzWithBinary };
+  const o = { maxUnpackedBytes: opts.maxUnpackedBytes ?? DEFAULT_MAX_UNPACKED_BYTES, decompressXz: opts.decompressXz ?? decompressXzWithBinary, maxScanFileBytes: opts.maxScanFileBytes ?? DEFAULT_MAX_SCAN_FILE_BYTES };
   const out: Finding[] = [];
   const seen = new Set<string>();
   const archiveNames = new Set(r.archives.map((a) => a.name));
-  for (const f of r.files) if (!archiveNames.has(f)) await scanFile(join(r.dir, f), f, out, seen);
+  for (const f of r.files) if (!archiveNames.has(f)) await scanFile(join(r.dir, f), f, out, seen, o.maxScanFileBytes);
   for (const a of r.archives) {
     const work = await mkdtemp(join(tmpdir(), 'review-unpack-'));
     try {
