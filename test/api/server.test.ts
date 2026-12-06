@@ -59,4 +59,47 @@ describe('createServer', () => {
     expect((await server.request('/assets/app.js')).status).toBe(200);
     expect((await server.request('/assets/missing.js')).status).toBe(404);
   });
+
+  it('falls back to the SPA for dotted version paths', async () => {
+    const server = createServer(env, { root: siteRoot() });
+    for (const path of ['/packages/dnp/prysm/1.2.3', '/review/dnp/prysm/1.0.0']) {
+      const res = await server.request(path);
+      expect(res.status, path).toBe(200);
+      expect(res.headers.get('content-type')).toContain('text/html');
+    }
+  });
+
+  it('still 404s unknown files under /assets and with static extensions', async () => {
+    const server = createServer(env, { root: siteRoot() });
+    expect((await server.request('/assets/deep/x.woff2')).status).toBe(404);
+    expect((await server.request('/favicon.ico')).status).toBe(404);
+  });
+});
+
+describe('gateway parity with a served chain', () => {
+  const served = (k: string): string | undefined =>
+    ({ RPC_URL_MAINNET: 'http://127.0.0.1:1/l1', RPC_URL_ARB: 'http://127.0.0.1:1/l2' })[k];
+
+  it('OPTIONS preflight on /arb has the same status and CORS headers', async () => {
+    const init = {
+      method: 'OPTIONS',
+      headers: { origin: 'https://example.org', 'access-control-request-method': 'POST', 'access-control-request-headers': 'content-type' },
+    };
+    const a = await createServer(served, { root: siteRoot() }).request('/arb', init);
+    const b = await createApp(served).request('/arb', init);
+    expect(a.status).toBe(b.status);
+    expect(a.headers.get('access-control-allow-origin')).toBe('*');
+    for (const h of ['access-control-allow-origin', 'access-control-allow-methods', 'access-control-allow-headers']) {
+      expect(a.headers.get(h), h).toBe(b.headers.get(h));
+    }
+  });
+
+  it('malformed POST JSON on /arb gives the same status and body', async () => {
+    const init = { method: 'POST', body: '{not json', headers: { 'content-type': 'application/json' } };
+    const a = await createServer(served, { root: siteRoot() }).request('/arb', init);
+    const b = await createApp(served).request('/arb', init);
+    expect(b.status).toBe(400);
+    expect(a.status).toBe(400);
+    expect(await a.text()).toBe(await b.text());
+  });
 });

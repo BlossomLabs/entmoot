@@ -62,7 +62,8 @@ export function createServer(env: Env, opts: { root?: string; log?: boolean } = 
       }
       const file = join(root, path);
       if (file !== root && !file.startsWith(root + sep)) return c.notFound();
-      const hasExt = extname(path) !== '';
+      // only /assets/ and known static extensions are files; dotted versions (/packages/dnp/prysm/1.2.3) are client routes
+      const hasExt = path.startsWith('/assets/') || extname(path) in TYPES;
       // "/" is the prerendered page; other client routes get the SPA shell (React Router writes __spa-fallback.html)
       const body = await readFileOrNull(path === '/' ? join(root, 'index.html') : file) ??
         (hasExt ? null : (await readFileOrNull(join(root, '__spa-fallback.html'))) ?? (await readFileOrNull(join(root, 'index.html'))));
