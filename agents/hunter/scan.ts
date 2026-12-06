@@ -1,11 +1,15 @@
 // Bug-hunter scan: for every covered Pass attestation, look for a vulnerability or secret the reviewer should have
-// caught, write the full report to a local file and file a claim carrying only keccak256(report).
+// caught, write the full report to a local file (`<releaseHash>.<evidenceHash>.md`) and file a claim carrying only a commitment to it (ruling R17):
+// evidenceHash = keccak256(abi.encode(claimer, salt, keccak256(report))) (reviews/evidence.ts). The random salt is
+// saved next to the report in `<releaseHash>.<evidenceHash>.claim.json` (the claim receipt, never overwritten) and
+// never logged; the operator files first, then sends the report and the receipt privately to the security contact.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { type Account, type Client, type Hex, keccak256, parseAbi, zeroAddress } from 'viem';
-import { getBlock, getLogs, readContract, simulateContract, waitForTransactionReceipt, writeContract } from 'viem/actions';
+import { getBlock, getChainId, getLogs, readContract, simulateContract, waitForTransactionReceipt, writeContract } from 'viem/actions';
 import { redact } from '../../gateway/app.ts';
 import { ATTESTED_EVENT, POOL_ABI, REGISTRY_ABI, SEVERITY } from '../../reviews/abi.ts';
+import { evidenceCommitment, newSalt } from '../../reviews/evidence.ts';
 import { type ReviewAddresses, getClaims, releaseHash } from '../../reviews/read.ts';
 import type { Finding } from '../reviewer/checks/report.ts';
 import type { Release } from '../reviewer/release.ts';
@@ -16,6 +20,11 @@ const PASS = 0;
 const DEFAULT_CHUNK = 50_000n;
 
 const FINAL_REVERTS = new Set(['NotCovered', 'EmptyEvidence']);
+
+/** The claim receipt's file name: keyed by release and commitment, so every salt drawn keeps its own file. */
+export const receiptFile = (releaseHash: Hex, evidenceHash: Hex) => `${releaseHash}.${evidenceHash}.claim.json`;
+/** The report the receipt commits to, keyed the same way. */
+export const reportFile = (releaseHash: Hex, evidenceHash: Hex) => `${releaseHash}.${evidenceHash}.md`;
 
 /** Transient failures a release may have before the hunter gives up on it. */
 export const MAX_ATTEMPTS = 5;
@@ -168,16 +177,39 @@ async function scanRelease(d: ScanDeps, rh: Hex, contenthash: Hex, agents: bigin
   if (!paying.length) return { releaseHash: rh, action: hadIncomplete ? 'incomplete' : 'clean' };
 
   const report = renderReport(rh, contenthash, covered.map((c) => c.agentId), at, paying);
-  const evidenceHash = keccak256(new TextEncoder().encode(report));
+  const reportBytes = new TextEncoder().encode(report);
   mkdirSync(d.outDir, { recursive: true });
-  writeFileSync(join(d.outDir, `${rh}.md`), report);
+  const findingsNote = `${paying.length} finding(s), agents ${covered.map((c) => c.agentId).join(',')}`;
+  if (!d.claimer) {
+    if (d.live) throw new Error('live mode needs a claimer account');
+    // a preview only: no commitment, nothing to keep in step with
+    writeFileSync(join(d.outDir, `${rh}.md`), report);
+    // the commitment names the claimer, so without one there is nothing to preview but the report
+    d.log(`would claim ${rh} (${findingsNote}; no claimer account, so no evidence hash)`);
+    return { releaseHash: rh, action: 'would-claim' };
+  }
+  const salt = newSalt();
+  const evidenceHash = evidenceCommitment(d.claimer.address, salt, reportBytes);
+  const claimReceipt = {
+    releaseHash: rh,
+    claimant: d.claimer.address,
+    salt,
+    reportHash: keccak256(reportBytes),
+    evidenceHash,
+    chainId: client.chain?.id ?? (await getChainId(client)),
+    pool: a.pool,
+  };
+  // One report and one receipt per commitment, never overwritten ('wx' fails if the file exists): a later run (a dry
+  // run, a retry) draws a new salt and must not destroy the salt, or change the report bytes, of a claim already filed.
+  // Both are written before anything is sent.
+  writeFileSync(join(d.outDir, reportFile(rh, evidenceHash)), report, { flag: 'wx' });
+  writeFileSync(join(d.outDir, receiptFile(rh, evidenceHash)), `${JSON.stringify(claimReceipt, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
 
-  const summary = `${rh} evidence ${evidenceHash} (${paying.length} finding(s), agents ${covered.map((c) => c.agentId).join(',')})`;
+  const summary = `${rh} evidence ${evidenceHash} (${findingsNote})`;
   if (!d.live) {
     d.log(`would claim ${summary}`);
     return { releaseHash: rh, action: 'would-claim', evidenceHash };
   }
-  if (!d.claimer) throw new Error('live mode needs a claimer account');
   let request;
   try {
     ({ request } = await simulateContract(client, { address: a.pool, abi: CLAIM_ABI, functionName: 'claim', args: [rh, evidenceHash], account: d.claimer } as any));

@@ -3,17 +3,12 @@ import { useRef } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import PackageCard from '../components/packages/PackageCard';
 import TrustLabel from '../components/packages/TrustLabel';
-import { NAMESPACES, type Ns, type PackageCard as Card, fetchPackages, isNs } from '../lib/index-api';
+import { NAMESPACES, type Ns, type PackageCard as Card, isNs } from '../lib/index-api';
+import { packagesQuery } from '../lib/queries';
 
 export function meta() {
   return [{ title: 'Packages · Entmoot' }];
 }
-
-export const packagesQuery = (ns: Ns) => ({
-  queryKey: ['index', 'packages', ns] as const,
-  queryFn: ({ signal }: { signal: AbortSignal }) => fetchPackages(ns, signal),
-  staleTime: 60_000,
-});
 
 function matches(c: Card, q: string): boolean {
   if (!q) return true;

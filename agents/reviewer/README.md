@@ -124,6 +124,7 @@ a truncated reply or invalid JSON fails the job. No fallback model is used, beca
 | `REVIEW_REGISTRY` | `ReviewRegistry` address |
 | `PACKAGE_CONTROLLER_DNP`, `PACKAGE_CONTROLLER_PUBLIC` | `PackageController` addresses on Arbitrum (`dnp`, `public` in `deployments/arbitrum.l2names.json`). A namespace whose variable is unset answers `404`. At startup the service refuses to start unless each set controller serves `<ns>.dappnode.blossomlabs.eth` (`baseNode()`). |
 | `PRICE_USDC` | price per review, default `1` |
+| `ENTMOOT_ORIGIN` | the one browser origin allowed by CORS (the Entmoot web app), default `https://entmoot.blossom.deno.net`; it may send `PAYMENT-SIGNATURE`/`X-PAYMENT` and read `PAYMENT-REQUIRED`/`PAYMENT-RESPONSE`. Other origins get no CORS headers. It must be exactly an origin (no path, no trailing slash), or the service does not start. |
 | `X402_FACILITATOR_URL` | optional override of Coinbase's facilitator URL |
 | `CDP_API_KEY_ID`, `CDP_API_KEY_SECRET` | CDP keys for the facilitator |
 | `ANTHROPIC_API_KEY` | model API key |

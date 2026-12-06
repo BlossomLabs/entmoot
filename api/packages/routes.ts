@@ -2,12 +2,12 @@
 // served only after their bytes are verified against the CID in the URL.
 import { Hono } from 'hono';
 import { CID } from 'multiformats/cid';
-import { type Address, isAddress } from 'viem';
+import type { Address } from 'viem';
 import { redact } from '../../gateway/app.ts';
 import type { Env } from '../../gateway/rollup.ts';
 import { DEFAULT_GATEWAY, TooLargeError, fetchVerifiedFile, isPng } from '../ipfs.ts';
 import type { KvLike } from '../kv.ts';
-import { CONTROLLER_ENV, MAX_AVATAR_BYTES, type Ns, type StoredCard, type VersionEntry, avatarKey, cardKey, cardsPrefix, versionsPrefix } from './index-job.ts';
+import { MAX_AVATAR_BYTES, type Ns, type StoredCard, type VersionEntry, avatarKey, cardKey, cardsPrefix, packageIndexConfig, versionsPrefix } from './index-job.ts';
 
 export type PackageRoutesOptions = { kv?: KvLike; fetch?: typeof fetch; log?: boolean; ipfsTimeoutMs?: number };
 
@@ -19,12 +19,48 @@ const DAG_PB = 0x70;
 const RAW = 0x55;
 const AVATAR_HEADERS = { 'x-content-type-options': 'nosniff' };
 
+/**
+ * A bounded in-memory LRU of verified avatar bytes, keyed by CID (v1 string). Bytes are only stored after the
+ * CID check, and a CID names its bytes forever, so an entry never goes stale; the bounds only cap memory.
+ */
+export function avatarCache(limits: { maxEntries: number; maxBytes: number } = { maxEntries: 512, maxBytes: 32 * 1024 * 1024 }) {
+  const m = new Map<string, Uint8Array>();
+  let bytes = 0;
+  return {
+    get(key: string): Uint8Array | undefined {
+      const v = m.get(key);
+      if (v) {
+        m.delete(key);
+        m.set(key, v);
+      }
+      return v;
+    },
+    set(key: string, value: Uint8Array): void {
+      if (value.byteLength > limits.maxBytes) return;
+      const old = m.get(key);
+      if (old) {
+        m.delete(key);
+        bytes -= old.byteLength;
+      }
+      m.set(key, value);
+      bytes += value.byteLength;
+      for (const [k, v] of m) {
+        if (m.size <= limits.maxEntries && bytes <= limits.maxBytes) break;
+        m.delete(k);
+        bytes -= v.byteLength;
+      }
+    },
+  };
+}
+
 export function packageRoutes(env: Env, opts: PackageRoutesOptions = {}): Hono {
   const app = new Hono();
-  const controller = (ns: Ns): Address | undefined => {
-    const a = env(CONTROLLER_ENV[ns]);
-    return a && isAddress(a) ? a : undefined;
-  };
+  const avatars = avatarCache();
+  const pngResponse = (bytes: Uint8Array) =>
+    new Response(bytes.slice(), {
+      headers: { 'content-type': 'image/png', 'cache-control': 'public, max-age=31536000, immutable', ...AVATAR_HEADERS },
+    });
+  const controller = (ns: Ns): Address | undefined => packageIndexConfig(env).controllers[ns];
 
   app.get('/packages', async (c) => {
     const ns = c.req.query('ns');
@@ -64,6 +100,9 @@ export function packageRoutes(env: Env, opts: PackageRoutesOptions = {}): Hono {
     if (cid.multihash.code !== SHA2_256 || (cid.code !== DAG_PB && cid.code !== RAW)) return c.json({ message: 'unsupported CID' }, 400, AVATAR_HEADERS);
     // only avatars the index has seen: this is not a general IPFS proxy
     if (!opts.kv || !(await opts.kv.get(avatarKey(cid))).value) return c.json({ message: 'not found' }, 404, AVATAR_HEADERS);
+    const key = cid.toV1().toString();
+    const cached = avatars.get(key);
+    if (cached) return pngResponse(cached);
     let file: Awaited<ReturnType<typeof fetchVerifiedFile>>;
     try {
       file = await fetchVerifiedFile(cid, '', MAX_AVATAR_BYTES, {
@@ -73,14 +112,13 @@ export function packageRoutes(env: Env, opts: PackageRoutesOptions = {}): Hono {
       });
     } catch (e) {
       if (e instanceof TooLargeError) return c.json({ message: 'image too large' }, 413, AVATAR_HEADERS);
-      if (opts.log) console.error('avatar', redact(String((e as Error)?.message ?? e), []));
+      if (opts.log) console.error('avatar', redact(String((e as Error)?.message ?? e), [env('IPFS_GATEWAY') ?? '']));
       return c.json({ message: 'could not fetch a verified image' }, 502, AVATAR_HEADERS);
     }
     if (file.kind === 'absent') return c.json({ message: 'not found' }, 404, AVATAR_HEADERS);
     if (!isPng(file.bytes)) return c.json({ message: 'not a PNG image' }, 415, AVATAR_HEADERS);
-    return new Response(file.bytes, {
-      headers: { 'content-type': 'image/png', 'cache-control': 'public, max-age=31536000, immutable', ...AVATAR_HEADERS },
-    });
+    avatars.set(key, file.bytes);
+    return pngResponse(file.bytes);
   });
 
   return app;

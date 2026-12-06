@@ -76,6 +76,29 @@ describe('GetRelease', () => {
     expect(screen.getByRole('button', { name: 'Download docker-compose.yml' })).toBeInTheDocument();
   });
 
+  it('shows Cancelling… at once, and a late end of a cancelled run never overwrites a newer run', async () => {
+    // runs that ignore abort, so the test decides when each one ends
+    const runs: { signal: AbortSignal; progress: (d: number, t: number) => void; reject: (e: unknown) => void }[] = [];
+    downloadFile.mockImplementation((_c: string, _n: string, progress: (d: number, t: number) => void, signal: AbortSignal) => {
+      return new Promise<void>((_, reject) => runs.push({ signal, progress, reject }));
+    });
+    render(<GetRelease ensName={NAME} title="prysm 3.0.29" files={files} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Download docker-compose.yml' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel download of docker-compose.yml' }));
+    expect(runs[0].signal.aborted).toBe(true);
+    expect(screen.getByText('Cancelling…')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Download docker-compose.yml' }));
+    act(() => runs[1].progress(300, 1200));
+    // the first run reports late, then fails late
+    act(() => runs[0].progress(900, 1200));
+    await act(async () => runs[0].reject(new Error('late failure')));
+    const bar = screen.getByRole('progressbar', { name: 'docker-compose.yml download' });
+    expect(bar).toHaveAttribute('value', '300');
+    expect(screen.queryByText(/late failure/)).toBeNull();
+    expect(screen.queryByText('Cancelled')).toBeNull();
+  });
+
   it('says when a file is saved, and when a download fails', async () => {
     const calls = pendingDownload();
     render(<GetRelease ensName={NAME} title="prysm 3.0.29" files={files} />);

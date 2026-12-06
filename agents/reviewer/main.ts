@@ -11,7 +11,7 @@ import { type Address, type Hex, createWalletClient, http, isAddress, parseAbi, 
 import { privateKeyToAccount } from 'viem/accounts';
 import { arbitrum } from 'viem/chains';
 import { redact } from '../../gateway/app.ts';
-import { NETWORK, assertFacilitatorSupportsNetwork, createApp } from './app.ts';
+import { NETWORK, assertFacilitatorSupportsNetwork, createApp, entmootOrigin } from './app.ts';
 import { defaultRun } from './checks/vulns.ts';
 import { dryRunReview } from './dryrun.ts';
 import { DEFAULT_GATEWAY, DEFAULT_MAX_BYTES } from './ipfs.ts';
@@ -56,6 +56,7 @@ const SECRET_KEYS = ['RPC_URL_ARB', 'ANTHROPIC_API_KEY', 'PINATA_JWT', 'CDP_API_
 const secrets = SECRET_KEYS.map((k) => env[k]).filter((x): x is string => !!x);
 
 async function main() {
+  const corsOrigin = entmootOrigin(env.ENTMOOT_ORIGIN); // fails before any chain read on a malformed origin
   const rpc = need('RPC_URL_ARB');
   const account = privateKeyToAccount(agentKey(need('AGENT_KEY_FILE')));
   const agentId = BigInt(need('AGENT_ID'));
@@ -106,6 +107,7 @@ async function main() {
     secrets,
     maxConcurrentJobs: positiveInt('MAX_CONCURRENT_JOBS', 1),
     minGasBalanceWei,
+    entmootOrigin: corsOrigin,
     log: (m) => console.error(redact(m, secrets)),
   });
   const port = positiveInt('PORT', 8080);

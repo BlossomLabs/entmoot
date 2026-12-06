@@ -12,7 +12,8 @@ import {
 } from 'viem';
 import { mainnet } from 'viem/chains';
 import { UnverifiedError } from './colibri.ts';
-import { InvalidNameError, ReleaseError, type VerifyStep, resolveRelease, versionName } from './packages.ts';
+import { deployment } from './deployments.ts';
+import { InvalidNameError, ROOT_NAME, ReleaseError, type VerifyStep, readRootText, resolveRelease, versionName } from './packages.ts';
 
 const UR = '0x00000000000000000000000000000000000000aa' as Address;
 const RESOLVER = '0x00000000000000000000000000000000000000bb' as Address;
@@ -55,11 +56,11 @@ function mock(onCall: (params: any) => unknown, seen = { heads: 0, blocks: [] as
 }
 
 /** A mock client whose eth_call answers come from `answer` (inner resolver calldata in, inner result or a throw out). */
-function client(answer: (inner: Hex) => Hex | Promise<Hex>, seen?: { heads: number; blocks: unknown[] }) {
+function client(answer: (inner: Hex) => Hex | Promise<Hex>, seen?: { heads: number; blocks: unknown[] }, resolverOf: (inner: Hex) => Address = () => RESOLVER) {
   return mock(async (params) => {
     const { args } = decodeFunctionData({ abi: urAbi, data: params[0].data });
     const inner = await answer(args[1] as Hex);
-    return encodeFunctionResult({ abi: urAbi, functionName: 'resolveWithGateways', result: [inner, RESOLVER] });
+    return encodeFunctionResult({ abi: urAbi, functionName: 'resolveWithGateways', result: [inner, resolverOf(args[1] as Hex)] });
   }, seen);
 }
 
@@ -118,7 +119,7 @@ describe('versionName', () => {
 describe('resolveRelease', () => {
   it('reads contenthash and the release text records; colibri and proof ok, ipfs pending', async () => {
     const c = client(records(CONTENTHASH, { version: '3.0.29', security: 'audited', description: 'Prysm', other: 'x' }));
-    const r = await resolveRelease('dnp', 'prysm', '3.0.29', { client: c, universalResolver: UR });
+    const r = await resolveRelease('dnp', 'prysm', '3.0.29', { client: c, universalResolver: UR, ensResolver: RESOLVER });
     expect(r.contenthash).toBe(CONTENTHASH);
     expect(r.cid).toBe('bafybeibj6lixxzqtsb45ysdjnupvqkufgdvzqbnvmhw2kf7cfkesy7r7d4');
     expect(r.texts).toEqual({ version: '3.0.29', security: 'audited', description: 'Prysm' });
@@ -129,7 +130,7 @@ describe('resolveRelease', () => {
     const c = client(() => {
       throw new UnverifiedError('eth_call');
     });
-    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: c, universalResolver: UR }).catch((e) => e);
+    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: c, universalResolver: UR, ensResolver: RESOLVER }).catch((e) => e);
     expect(err).toBeInstanceOf(ReleaseError);
     expect(status(err.steps)).toEqual({ colibri: 'failed', proof: 'pending', ipfs: 'pending' });
     expect(err.steps[0].detail).toMatch(/Colibri could not verify/);
@@ -139,7 +140,7 @@ describe('resolveRelease', () => {
     const c = mock(() => {
       throw new Error('offchain lookup failed', { cause: new UnverifiedError('eth_call') });
     });
-    const err = await resolveRelease('dnp', 'prysm', 'latest', { client: c, universalResolver: UR }).catch((e) => e);
+    const err = await resolveRelease('dnp', 'prysm', 'latest', { client: c, universalResolver: UR, ensResolver: RESOLVER }).catch((e) => e);
     expect(status(err.steps)).toEqual({ colibri: 'failed', proof: 'pending', ipfs: 'pending' });
   });
 
@@ -151,7 +152,7 @@ describe('resolveRelease', () => {
       await new Promise((r) => setTimeout(r, 10));
       throw new UnverifiedError('eth_call');
     });
-    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: c, universalResolver: UR }).catch((e) => e);
+    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: c, universalResolver: UR, ensResolver: RESOLVER }).catch((e) => e);
     expect(status(err.steps)).toEqual({ colibri: 'failed', proof: 'pending', ipfs: 'pending' });
   });
 
@@ -164,14 +165,14 @@ describe('resolveRelease', () => {
       });
       throw Object.assign(new Error('execution reverted'), { code: 3, data });
     });
-    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: c, universalResolver: UR }).catch((e) => e);
+    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: c, universalResolver: UR, ensResolver: RESOLVER }).catch((e) => e);
     expect(err).toBeInstanceOf(ReleaseError);
     expect(status(err.steps)).toEqual({ colibri: 'ok', proof: 'failed', ipfs: 'pending' });
   });
 
   it('an empty contenthash is "no such release" after both checks passed (absence is proven)', async () => {
     const c = client(records('0x', {}));
-    const err = await resolveRelease('dnp', 'prysm', '9.9.9', { client: c, universalResolver: UR }).catch((e) => e);
+    const err = await resolveRelease('dnp', 'prysm', '9.9.9', { client: c, universalResolver: UR, ensResolver: RESOLVER }).catch((e) => e);
     expect(err).toBeInstanceOf(ReleaseError);
     expect(err.message).toMatch(/no release/i);
     expect(status(err.steps)).toEqual({ colibri: 'ok', proof: 'ok', ipfs: 'pending' });
@@ -179,7 +180,7 @@ describe('resolveRelease', () => {
 
   it('a contenthash that is not an IPFS directory fails the ipfs step', async () => {
     const swarm = ('0xe40101fa011b20' + '11'.repeat(32)) as Hex;
-    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: client(records(swarm, {})), universalResolver: UR }).catch((e) => e);
+    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: client(records(swarm, {})), universalResolver: UR, ensResolver: RESOLVER }).catch((e) => e);
     expect(status(err.steps)).toEqual({ colibri: 'ok', proof: 'ok', ipfs: 'failed' });
   });
 
@@ -189,13 +190,13 @@ describe('resolveRelease', () => {
       calls++;
       return '0x';
     });
-    await expect(resolveRelease('dnp', 'Prysm', '1.0.0', { client: c, universalResolver: UR })).rejects.toThrow(InvalidNameError);
+    await expect(resolveRelease('dnp', 'Prysm', '1.0.0', { client: c, universalResolver: UR, ensResolver: RESOLVER })).rejects.toThrow(InvalidNameError);
     expect(calls).toBe(0);
   });
 
   it('reads the head once and pins all five calls to it', async () => {
     const seen = { heads: 0, blocks: [] as unknown[] };
-    await resolveRelease('dnp', 'prysm', '3.0.29', { client: client(records(CONTENTHASH, {}), seen), universalResolver: UR });
+    await resolveRelease('dnp', 'prysm', '3.0.29', { client: client(records(CONTENTHASH, {}), seen), universalResolver: UR, ensResolver: RESOLVER });
     expect(seen.heads).toBe(1);
     expect(seen.blocks).toEqual([HEAD, HEAD, HEAD, HEAD, HEAD]);
   });
@@ -211,7 +212,7 @@ describe('resolveRelease', () => {
         },
       }),
     });
-    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: c, universalResolver: UR }).catch((e) => e);
+    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: c, universalResolver: UR, ensResolver: RESOLVER }).catch((e) => e);
     expect(err).toBeInstanceOf(ReleaseError);
     expect(status(err.steps)).toEqual({ colibri: 'failed', proof: 'pending', ipfs: 'pending' });
     expect(seen.blocks).toEqual([]);
@@ -220,7 +221,7 @@ describe('resolveRelease', () => {
   it('times out: the pending step fails with detail "timeout", later steps stay pending', async () => {
     const c = client(() => new Promise<Hex>(() => {}));
     const t0 = Date.now();
-    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: c, universalResolver: UR, timeoutMs: 50 }).catch((e) => e);
+    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: c, universalResolver: UR, ensResolver: RESOLVER, timeoutMs: 50 }).catch((e) => e);
     expect(Date.now() - t0).toBeLessThan(2_000);
     expect(err).toBeInstanceOf(ReleaseError);
     expect(err.steps).toEqual([
@@ -233,7 +234,7 @@ describe('resolveRelease', () => {
   it('defaults to a 30 s timeout', async () => {
     vi.useFakeTimers();
     try {
-      const p = resolveRelease('dnp', 'prysm', '3.0.29', { client: client(() => new Promise<Hex>(() => {})), universalResolver: UR }).catch((e) => e);
+      const p = resolveRelease('dnp', 'prysm', '3.0.29', { client: client(() => new Promise<Hex>(() => {})), universalResolver: UR, ensResolver: RESOLVER }).catch((e) => e);
       await vi.advanceTimersByTimeAsync(29_000);
       let settled = false;
       void p.then(() => (settled = true));
@@ -250,7 +251,7 @@ describe('resolveRelease', () => {
   it('an abort rejects with the signal reason and marks nothing ok', async () => {
     const ac = new AbortController();
     const c = client(() => new Promise<Hex>(() => {}));
-    const p = resolveRelease('dnp', 'prysm', '3.0.29', { client: c, universalResolver: UR, signal: ac.signal }).catch((e) => e);
+    const p = resolveRelease('dnp', 'prysm', '3.0.29', { client: c, universalResolver: UR, ensResolver: RESOLVER, signal: ac.signal }).catch((e) => e);
     setTimeout(() => ac.abort(), 10);
     const err = await p;
     expect(err.name).toBe('AbortError');
@@ -260,7 +261,7 @@ describe('resolveRelease', () => {
     const seen = { heads: 0, blocks: [] as unknown[] };
     const ac = new AbortController();
     ac.abort();
-    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: client(records(CONTENTHASH, {}), seen), universalResolver: UR, signal: ac.signal }).catch((e) => e);
+    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: client(records(CONTENTHASH, {}), seen), universalResolver: UR, ensResolver: RESOLVER, signal: ac.signal }).catch((e) => e);
     expect(err.name).toBe('AbortError');
     expect(seen).toEqual({ heads: 0, blocks: [] });
   });
@@ -272,8 +273,68 @@ describe('resolveRelease', () => {
       names.push(args[0] as string);
       return encodeFunctionResult({ abi: urAbi, functionName: 'resolveWithGateways', result: [encodeFunctionResult({ abi: profile, functionName: 'contenthash', result: CONTENTHASH }), RESOLVER] });
     });
-    await resolveRelease('dnp', 'prysm', '2024', { client: c, universalResolver: UR, kind: 'tag' }).catch(() => {});
+    await resolveRelease('dnp', 'prysm', '2024', { client: c, universalResolver: UR, ensResolver: RESOLVER, kind: 'tag' }).catch(() => {});
     // DNS-encoded name starts with the label "2024"
     expect(names[0].startsWith('0x04' + Buffer.from('2024').toString('hex'))).toBe(true);
+  });
+});
+
+describe('readRootText', () => {
+  it('reads a text record of dappnode.blossomlabs.eth pinned to the verified head', async () => {
+    const seen = { heads: 0, blocks: [] as unknown[] };
+    const names: string[] = [];
+    const c = mock(async (params) => {
+      const { args } = decodeFunctionData({ abi: urAbi, data: params[0].data });
+      names.push(args[0] as string);
+      const inner = records('0x', { 'security-contact': 'mailto:security@blossom.example' })(args[1] as Hex);
+      return encodeFunctionResult({ abi: urAbi, functionName: 'resolveWithGateways', result: [inner, RESOLVER] });
+    }, seen);
+    await expect(readRootText('security-contact', { client: c as any, universalResolver: UR, ensResolver: RESOLVER })).resolves.toBe('mailto:security@blossom.example');
+    expect(seen.heads).toBe(1);
+    expect(seen.blocks).toEqual([HEAD]);
+    expect(names[0]).toContain(Buffer.from('dappnode').toString('hex'));
+    expect(ROOT_NAME).toBe('dappnode.blossomlabs.eth');
+  });
+
+  it('answers null for an unset record and rejects when Colibri cannot verify', async () => {
+    await expect(readRootText('security-contact', { client: client(records('0x', {})) as any, universalResolver: UR, ensResolver: RESOLVER })).resolves.toBeNull();
+    const bad = mock(() => {
+      throw new UnverifiedError('eth_call');
+    });
+    await expect(readRootText('security-contact', { client: bad as any, universalResolver: UR, ensResolver: RESOLVER })).rejects.toThrow();
+  });
+});
+
+describe('our resolver only (I2)', () => {
+  const OTHER = '0x00000000000000000000000000000000000000cc' as Address;
+  const isText = (inner: Hex) => decodeFunctionData({ abi: profile, data: inner }).functionName === 'text';
+
+  it('fails the proof step when a different, non-zero resolver answered the contenthash', async () => {
+    const c = client(records(CONTENTHASH, { version: '3.0.29' }), undefined, () => OTHER);
+    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: c, universalResolver: UR, ensResolver: RESOLVER }).catch((e) => e);
+    expect(err).toBeInstanceOf(ReleaseError);
+    expect(status(err.steps)).toEqual({ colibri: 'ok', proof: 'failed', ipfs: 'pending' });
+    expect(err.steps.find((x: VerifyStep) => x.id === 'proof').detail).toMatch(/resolver/i);
+  });
+
+  it('fails the proof step when a different resolver answered a text record', async () => {
+    const c = client(records(CONTENTHASH, { version: '3.0.29' }), undefined, (inner) => (isText(inner) ? OTHER : RESOLVER));
+    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: c, universalResolver: UR, ensResolver: RESOLVER }).catch((e) => e);
+    expect(err).toBeInstanceOf(ReleaseError);
+    expect(status(err.steps)).toEqual({ colibri: 'ok', proof: 'failed', ipfs: 'pending' });
+  });
+
+  it('defaults to deployment().l1.ensResolver', async () => {
+    const ours = deployment().l1.ensResolver;
+    const good = await resolveRelease('dnp', 'prysm', '3.0.29', { client: client(records(CONTENTHASH, {}), undefined, () => ours.toLowerCase() as Address), universalResolver: UR });
+    expect(status(good.steps)).toEqual({ colibri: 'ok', proof: 'ok', ipfs: 'pending' });
+    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: client(records(CONTENTHASH, {})), universalResolver: UR }).catch((e) => e);
+    expect(err).toBeInstanceOf(ReleaseError);
+    expect(status(err.steps)).toEqual({ colibri: 'ok', proof: 'failed', ipfs: 'pending' });
+  });
+
+  it('readRootText rejects an answer from a different resolver', async () => {
+    const c = client(records('0x', { 'security-contact': 'mailto:evil@example' }), undefined, () => OTHER);
+    await expect(readRootText('security-contact', { client: c as any, universalResolver: UR, ensResolver: RESOLVER })).rejects.toThrow(/resolver/i);
   });
 });

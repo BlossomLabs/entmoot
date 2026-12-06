@@ -10,3 +10,4 @@ build/
 .react-router/
 app/generated/*
 !app/generated/.gitkeep
+cli/dist/

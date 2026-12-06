@@ -91,7 +91,7 @@ const client = (o: { ccipRead?: { request: typeof ccipRequest } } = {}) =>
     transport: colibriTransport({ checkpoint: CHECKPOINT, store: memoryStateStore() }),
     ...(o.ccipRead ? { ccipRead: o.ccipRead } : {}),
   });
-const opts = () => ({ client: client() as any, universalResolver: env.ur as Address });
+const opts = () => ({ client: client() as any, universalResolver: env.ur as Address, ensResolver: env.resolver as Address });
 const ipfsOpts = { fetch: ipfs.fetch, gateway: 'https://gw.test' };
 
 async function pc(functionName: string, args: unknown[], account?: Address) {
@@ -186,6 +186,12 @@ describe('verified release reads through the Colibri-shaped transport (stub Coli
     }
   });
 
+  test('an answer from any resolver other than ours is not Verified: proof failed', async () => {
+    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { ...opts(), ensResolver: env.verifier as Address }).catch((e) => e);
+    expect(status(err.steps)).toEqual({ colibri: 'ok', proof: 'failed', ipfs: 'pending' });
+    expect(err.steps.find((x: { id: string }) => x.id === 'proof').detail).toMatch(/not Entmoot's resolver/);
+  });
+
   test('a tampered gateway answer is refused by the resolver: proof failed', async () => {
     const tampering = {
       async request(p: Parameters<typeof ccipRequest>[0]) {
@@ -195,7 +201,7 @@ describe('verified release reads through the Colibri-shaped transport (stub Coli
         return `0x${b.toString('hex')}` as Hex;
       },
     };
-    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: client({ ccipRead: tampering }) as any, universalResolver: env.ur }).catch((e) => e);
+    const err = await resolveRelease('dnp', 'prysm', '3.0.29', { client: client({ ccipRead: tampering }) as any, universalResolver: env.ur, ensResolver: env.resolver }).catch((e) => e);
     expect(status(err.steps)).toEqual({ colibri: 'ok', proof: 'failed', ipfs: 'pending' });
   });
 

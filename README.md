@@ -49,6 +49,10 @@ Requires [Foundry](https://getfoundry.sh) and [Bun](https://bun.sh). The reviewe
 
 Deployment steps for the packages: [docs/packages-runbook.md](docs/packages-runbook.md). First deployment is Arbitrum only: live OP chains use dispute game type 9, which Unruggable 1.3.5 can't read.
 
+## Entmoot demo
+
+One Deno Deploy app (`server.ts`) serves the Entmoot site, the gateway at `/arb`, the `/api` index and the crons (copy bot, package and review indexers). Deploy steps, env variable names and the smoke checklist: [docs/entmoot-runbook.md](docs/entmoot-runbook.md).
+
 ## Design docs
 
 - [Unruggable Durin resolver](docs/superpowers/specs/2026-12-05-unruggable-durin-design.md)

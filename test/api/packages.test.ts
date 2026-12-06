@@ -17,6 +17,7 @@ import { type Abi, type Address, type Hex, bytesToHex, createPublicClient, creat
 import { foundry } from 'viem/chains';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createServer } from '../../api/app.ts';
+import { avatarCache } from '../../api/packages/routes.ts';
 import { withLease } from '../../api/kv.ts';
 import { fetchVerifiedFile } from '../../api/ipfs.ts';
 import { PACKAGE_INDEX_LEASE, type PackageCard, avatarKey, cardKey, cursorKey, pendingKey, refreshPackageIndex } from '../../api/packages/index-job.ts';
@@ -471,6 +472,56 @@ describe('GET /api/avatar/:cid', () => {
     const res = await app().request(`/api/avatar/${relX.files['notes.txt']}`);
     expect(res.status).toBe(415);
     expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+  });
+
+  it('caches verified bytes per CID: a second request (v0 or v1 spelling) fetches nothing (M2)', async () => {
+    const server = app();
+    const cid = relA2.files['avatar.png'];
+    ipfsHits = [];
+    const first = await server.request(`/api/avatar/${cid}`);
+    expect(first.status).toBe(200);
+    expect(ipfsHits.length).toBeGreaterThan(0);
+    ipfsHits = [];
+    const again = await server.request(`/api/avatar/${cid.toV1()}`);
+    expect(again.status).toBe(200);
+    expect(again.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+    expect(again.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(new Uint8Array(await again.arrayBuffer())).toEqual(A2_AVATAR);
+    expect(ipfsHits).toEqual([]);
+  });
+
+  it('the avatar cache is bounded (M2)', () => {
+    const c = avatarCache({ maxEntries: 2, maxBytes: 10 });
+    c.set('a', new Uint8Array(4));
+    c.set('b', new Uint8Array(4));
+    c.get('a'); // a is now the most recent
+    c.set('c', new Uint8Array(4)); // over 10 bytes: b (least recent) goes
+    expect(c.get('b')).toBeUndefined();
+    expect(c.get('a')).toBeDefined();
+    expect(c.get('c')).toBeDefined();
+    c.set('d', new Uint8Array(1)); // over 2 entries: a goes
+    expect(c.get('a')).toBeUndefined();
+    c.set('huge', new Uint8Array(11)); // bigger than the whole cache: not kept
+    expect(c.get('huge')).toBeUndefined();
+  });
+
+  it('avatar error logs redact IPFS_GATEWAY (M3)', async () => {
+    const gw = 'gw.secret.test/k/SECRETKEY';
+    const failing = (async (input: any) => {
+      throw new Error(`cannot reach ${String(input)}`);
+    }) as typeof fetch;
+    const errors: string[] = [];
+    const orig = console.error;
+    console.error = (...a: unknown[]) => void errors.push(a.map(String).join(' '));
+    try {
+      const server = createServer((k) => (k === 'IPFS_GATEWAY' ? gw : env(k)), { kv, fetch: failing, log: true });
+      const res = await server.request(`/api/avatar/${relB.files['avatar.png']}`);
+      expect(res.status).toBe(502);
+    } finally {
+      console.error = orig;
+    }
+    expect(errors.join('\n')).toMatch(/avatar/);
+    expect(errors.join('\n')).not.toContain('SECRETKEY');
   });
 
   it('400 for an invalid CID, 404 for an unknown one', async () => {

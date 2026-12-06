@@ -2,7 +2,9 @@
 // Universal Resolver on the Colibri-backed L1 client. One verified eth_call per record:
 //   colibri: Colibri proved the L1 call (an UnverifiedError anywhere in the chain means it did not);
 //   proof:   our resolver accepted the Arbitrum storage proof (the call came back through the gateway
-//            without a revert); a revert or a bad answer is a proof failure;
+//            without a revert) and the Universal Resolver says the answer came from our resolver
+//            (deployment().l1.ensResolver), not from whatever resolver the name happens to point at;
+//            a revert, a bad answer or another resolver is a proof failure;
 //   ipfs:    set by the caller once release files are fetched and CID-checked (app/lib/release.ts).
 // A failed step leaves every later step pending, and nothing is marked ok on an error.
 import { CID } from 'multiformats/cid';
@@ -14,12 +16,12 @@ import {
   bytesToHex,
   decodeFunctionResult,
   encodeFunctionData,
+  getAddress,
   hexToBytes,
   parseAbi,
   stringToBytes,
   zeroAddress,
 } from 'viem';
-import { getEnsText } from 'viem/actions';
 import { namehash } from 'viem/ens';
 import { l1Client } from './colibri.ts';
 import { type Deployment, deployment } from './deployments.ts';
@@ -39,7 +41,7 @@ const LOCAL_BATCH_GATEWAY = 'x-batch-gateway:true';
 const NAMESPACES: readonly string[] = ['dnp', 'public'];
 
 const urAbi = parseAbi(['function resolveWithGateways(bytes name, bytes data, string[] gateways) view returns (bytes, address)']);
-const profileAbi = parseAbi(['function contenthash(bytes32) view returns (bytes)']);
+const profileAbi = parseAbi(['function contenthash(bytes32) view returns (bytes)', 'function text(bytes32, string) view returns (string)']);
 
 export class InvalidNameError extends Error {
   override name = 'InvalidNameError';
@@ -139,11 +141,44 @@ function releaseCid(contenthash: Hex): string {
   return cid.toV1().toString();
 }
 
+/** Not our resolver: the name points somewhere else, so the answer proves nothing about Entmoot's records. */
+export class ForeignResolverError extends Error {
+  override name = 'ForeignResolverError';
+}
+
+/**
+ * One record of `ensName` through the Universal Resolver at `blockNumber`, with CCIP-Read done by this client.
+ * Throws unless the resolver that answered is `ensResolver`. Returns the raw ABI-encoded answer.
+ */
+async function resolveRecord(client: PublicClient, universalResolver: Address, ensResolver: Address, ensName: string, data: Hex, blockNumber: bigint): Promise<Hex> {
+  const [result, resolver] = (await client.readContract({
+    address: universalResolver,
+    blockNumber,
+    abi: urAbi,
+    functionName: 'resolveWithGateways',
+    args: [dnsEncode(ensName), data, [LOCAL_BATCH_GATEWAY]],
+  })) as readonly [Hex, Address];
+  if (resolver === zeroAddress) throw new Error('no resolver answered');
+  if (getAddress(resolver) !== getAddress(ensResolver)) throw new ForeignResolverError(`answered by resolver ${getAddress(resolver)}, not Entmoot's resolver ${getAddress(ensResolver)}`);
+  return result;
+}
+
+/** A text record via `resolveRecord`; an empty answer or an empty string is `null`. */
+async function resolveText(client: PublicClient, universalResolver: Address, ensResolver: Address, ensName: string, key: string, blockNumber: bigint): Promise<string | null> {
+  const data = encodeFunctionData({ abi: profileAbi, functionName: 'text', args: [namehash(ensName), key] });
+  const result = await resolveRecord(client, universalResolver, ensResolver, ensName, data, blockNumber);
+  if (result === '0x') return null;
+  const value = decodeFunctionResult({ abi: profileAbi, functionName: 'text', data: result }) as string;
+  return value ? value : null;
+}
+
 export type ResolveOptions = {
   /** Default: the Colibri client (`l1Client()`). Anything else must give the same guarantees. */
   client?: PublicClient;
   /** Default: the deployment's Universal Resolver. */
   universalResolver?: Address;
+  /** The only resolver whose answers count. Default: the deployment's resolver (`deployment().l1.ensResolver`). */
+  ensResolver?: Address;
   /** As in `versionName`. */
   kind?: ReleaseKind;
   /** Stops waiting: the call rejects with `signal.reason`. Requests already sent are not cancelled, only ignored. */
@@ -193,6 +228,7 @@ export async function resolveRelease(ns: Namespace, name: string, versionOrTag?:
   const ensName = versionName(ns, name, versionOrTag, opts.kind);
   const client = opts.client ?? l1Client();
   const universalResolverAddress = opts.universalResolver ?? deployment().l1.universalResolver;
+  const ensResolver = opts.ensResolver ?? deployment().l1.ensResolver;
 
   const steps: VerifyStep[] = [
     { id: 'colibri', status: 'pending' },
@@ -207,19 +243,12 @@ export async function resolveRelease(ns: Namespace, name: string, versionOrTag?:
   const snapshot = () => steps.map((s) => ({ ...s }));
 
   const readContenthash = async (blockNumber: bigint): Promise<Hex> => {
-    const [result, resolver] = (await client.readContract({
-      address: universalResolverAddress,
-      blockNumber,
-      abi: urAbi,
-      functionName: 'resolveWithGateways',
-      args: [dnsEncode(ensName), encodeFunctionData({ abi: profileAbi, functionName: 'contenthash', args: [namehash(ensName)] }), [LOCAL_BATCH_GATEWAY]],
-    })) as readonly [Hex, Address];
-    if (resolver === zeroAddress) throw new Error('no resolver answered');
+    const data = encodeFunctionData({ abi: profileAbi, functionName: 'contenthash', args: [namehash(ensName)] });
+    const result = await resolveRecord(client, universalResolverAddress, ensResolver, ensName, data, blockNumber);
     return decodeFunctionResult({ abi: profileAbi, functionName: 'contenthash', data: result }) as Hex;
   };
-  // strict: a resolver error throws instead of reading as "no record"
-  const readText = (key: string, blockNumber: bigint) =>
-    getEnsText(client, { name: ensName, key, universalResolverAddress, strict: true, gatewayUrls: [LOCAL_BATCH_GATEWAY], blockNumber });
+  // a resolver error throws instead of reading as "no record"
+  const readText = (key: string, blockNumber: bigint) => resolveText(client, universalResolverAddress, ensResolver, ensName, key, blockNumber);
 
   // One verified head for all five calls (viem pins the CCIP-Read callbacks to it too), so the records are
   // one consistent state. A head that cannot be read verified is a colibri failure.
@@ -271,4 +300,19 @@ export async function resolveRelease(ns: Namespace, name: string, versionOrTag?:
     throw new ReleaseError(`${ensName}: ${message(e)}`, snapshot(), e);
   }
   return { contenthash, cid, texts, steps: snapshot() };
+}
+
+/**
+ * A text record of the root name `dappnode.blossomlabs.eth` (e.g. `security-contact`), read like a release's
+ * records: one verified head, then the record through the Universal Resolver pinned to it on the Colibri client,
+ * answered by our resolver only. `null` when the record is not set (proven absent). Rejects if Colibri cannot
+ * verify the call, the resolver errors, or another resolver answered.
+ */
+export async function readRootText(key: string, opts: Pick<ResolveOptions, 'client' | 'universalResolver' | 'ensResolver' | 'signal'> = {}): Promise<string | null> {
+  opts.signal?.throwIfAborted();
+  const client = opts.client ?? l1Client();
+  const universalResolverAddress = opts.universalResolver ?? deployment().l1.universalResolver;
+  const ensResolver = opts.ensResolver ?? deployment().l1.ensResolver;
+  const blockNumber = await client.getBlockNumber({ cacheTime: 0 });
+  return resolveText(client, universalResolverAddress, ensResolver, ROOT_NAME, key, blockNumber);
 }

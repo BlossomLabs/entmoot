@@ -1,6 +1,6 @@
 // Bug-hunter: a local anvil (chain id 42161) with the real ReviewRegistry and BountyPool artifacts.
 // Release loading, checkVulns and checkSecrets are injected fixtures; no network, no real scanners.
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as netServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +14,7 @@ import { type Release, loadRelease } from '../../agents/reviewer/release.ts';
 import { runHunter } from '../../agents/hunter/main.ts';
 import { type ScanDeps, newScanState, scanOnce } from '../../agents/hunter/scan.ts';
 import { SEVERITY } from '../../reviews/abi.ts';
+import { evidenceCommitment } from '../../reviews/evidence.ts';
 import { releaseHash } from '../../reviews/read.ts';
 
 const OUT = join(import.meta.dirname, '../../contracts/out');
@@ -68,6 +69,7 @@ const claimCount = async () => Number(await chain.readContract({ address: pool, 
 const claimAt = (id: number) => chain.readContract({ address: pool, abi: art('BountyPool').abi, functionName: 'claims', args: [BigInt(id)] }) as Promise<any>;
 
 let release: Release;
+const reports = (dir: string) => readdirSync(dir).filter((f) => f.endsWith('.md'));
 const vuln = (published: number): Finding => ({ check: 'vulns', severity: 'high', title: 'CVE-2020-0001 in libfoo 1.0', detail: `published ${published}`, file: 'x.tar' });
 
 /** checkVulns stand-in: the advisory counts only if published strictly before `at`, like the real check. */
@@ -117,22 +119,51 @@ afterAll(async () => {
 });
 
 describe('hunter', () => {
-  it('files one claim with the keccak256 of the report for an old CVE in a covered release', async () => {
+  it('files one claim with the salted, claimant-bound commitment to the report for an old CVE in a covered release', async () => {
     const { contenthash, at, block } = await attested(APPROVED);
     const { d, out, logs } = deps({ live: true, checkVulns: vulnsPublished(at - 86400) });
     const before = await claimCount();
     const res = await scanOnce(d, block);
     expect(await claimCount()).toBe(before + 1);
     const rh = releaseHash(contenthash);
-    const file = join(out, `${rh}.md`);
+    const evidence = res.find((r) => r.releaseHash === rh)!.evidenceHash!;
+    const file = join(out, `${rh}.${evidence}.md`);
     const bytes = readFileSync(file);
     const c = await claimAt(before);
     expect(c.releaseHash).toBe(rh);
     expect(c.claimant.toLowerCase()).toBe(hunter.address.toLowerCase());
-    expect(c.evidenceHash).toBe(keccak256(bytes));
-    expect(res.filter((r) => r.releaseHash === rh)).toMatchObject([{ action: 'claimed', evidenceHash: keccak256(bytes) }]);
+    // R17: the commitment binds the claimant and a salt saved next to the report, never logged
+    const receipt = JSON.parse(readFileSync(join(out, `${rh}.${evidence}.claim.json`), 'utf8'));
+    expect(receipt).toMatchObject({ releaseHash: rh, claimant: hunter.address, reportHash: keccak256(bytes), pool, chainId: 42161 });
+    expect(receipt.salt).toMatch(/^0x[0-9a-f]{64}$/);
+    const commitment = evidenceCommitment(hunter.address, receipt.salt, bytes);
+    expect(receipt.evidenceHash).toBe(commitment);
+    expect(c.evidenceHash).toBe(commitment);
+    expect(res.filter((r) => r.releaseHash === rh)).toMatchObject([{ action: 'claimed', evidenceHash: commitment }]);
     expect(bytes.toString()).toContain('CVE-2020-0001');
     expect(logs.join('\n')).not.toContain('CVE-2020-0001 in libfoo'); // the report is never printed
+    expect(logs.join('\n')).not.toContain(receipt.salt.slice(2));
+  });
+
+  it('never overwrites a claim receipt: each run keeps its own, keyed by release and commitment', async () => {
+    const { contenthash, at, block } = await attested(APPROVED);
+    const rh = releaseHash(contenthash);
+    const { d, out } = deps({ live: false, checkVulns: vulnsPublished(at - 86400) });
+    const first = (await scanOnce(d, block)).find((r) => r.releaseHash === rh)!;
+    const firstFile = join(out, `${rh}.${first.evidenceHash}.claim.json`);
+    const firstBytes = readFileSync(firstFile, 'utf8');
+    const second = (await scanOnce(d, block)).find((r) => r.releaseHash === rh)!;
+    expect(second.evidenceHash).not.toBe(first.evidenceHash); // a fresh salt per run
+    expect(readFileSync(firstFile, 'utf8')).toBe(firstBytes);
+    const receipts = readdirSync(out).filter((f) => f.endsWith('.claim.json'));
+    expect(receipts.sort()).toEqual([`${rh}.${first.evidenceHash}.claim.json`, `${rh}.${second.evidenceHash}.claim.json`].sort());
+    expect(JSON.parse(firstBytes).evidenceHash).toBe(first.evidenceHash);
+    // each receipt has its own report, and the report's bytes are the ones the receipt commits to
+    for (const r of [first, second]) {
+      const receipt = JSON.parse(readFileSync(join(out, `${rh}.${r.evidenceHash}.claim.json`), 'utf8'));
+      expect(keccak256(readFileSync(join(out, `${rh}.${r.evidenceHash}.md`)))).toBe(receipt.reportHash);
+    }
+    expect(reports(out).sort()).toEqual([`${rh}.${first.evidenceHash}.md`, `${rh}.${second.evidenceHash}.md`].sort());
   });
 
   it('does not claim twice for the same release', async () => {
@@ -151,7 +182,7 @@ describe('hunter', () => {
     const before = await claimCount();
     await scanOnce(d, block);
     expect(await claimCount()).toBe(before);
-    expect(existsSync(join(out, `${releaseHash(contenthash)}.md`))).toBe(false);
+    expect(reports(out)).toEqual([]);
   });
 
   it('files no claim when the attester is not an approved reviewer', async () => {
@@ -196,7 +227,7 @@ describe('hunter', () => {
     expect(await claimCount()).toBe(before);
     expect(res.find((r) => r.releaseHash === releaseHash(contenthash))?.action).toBe('scan-failed');
     expect(logs.join('\n')).not.toContain('SECRET');
-    expect(existsSync(join(out, `${releaseHash(contenthash)}.md`))).toBe(false);
+    expect(reports(out)).toEqual([]);
   });
 
   it('files no claim when checkSecrets throws even if checkVulns found something', async () => {
@@ -266,9 +297,10 @@ describe('hunter', () => {
       const sib: Finding = { check: 'secrets', severity: 'critical', title: 'Private key', detail: 'x', file: 'big.tar!/etc/key' };
       const { d, out } = deps({ live: true, checkVulns: vulnsPublished(at - 86400), checkSecrets: async () => [big, sib] });
       const before = await claimCount();
-      await scanOnce(d, block);
+      const res = await scanOnce(d, block);
       expect(await claimCount()).toBe(before + 1);
-      const report = readFileSync(join(out, `${releaseHash(contenthash)}.md`), 'utf8');
+      const rh = releaseHash(contenthash);
+      const report = readFileSync(join(out, `${rh}.${res.find((r) => r.releaseHash === rh)!.evidenceHash}.md`), 'utf8');
       expect(report).toContain('CVE-2020-0001');
       expect(report).not.toContain('Archive too large');
       expect(report).not.toContain('Private key');

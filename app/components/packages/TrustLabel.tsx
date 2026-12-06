@@ -1,7 +1,7 @@
 // How far a fact on screen has been checked (spec §5). Every screen labels its data with one of these:
 //   verified        — Colibri proved the Ethereum answer and our resolver accepted the Arbitrum storage proof;
 //   content-checked — bytes fetched from IPFS and hashed against the CID they were asked for;
-//   not-yet-proven  — anything else: Entmoot's index, plain Arbitrum reads.
+//   not-yet-proven  — anything else: Entmoot's index, plain Arbitrum reads, a reviewer server's own answers.
 // Nothing from /api is ever "verified". The label carries text, not just colour.
 import type { ReactNode } from 'react';
 

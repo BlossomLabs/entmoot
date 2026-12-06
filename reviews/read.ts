@@ -143,8 +143,9 @@ export function getReviews(c: Client, a: ReviewAddresses, contenthash: Hex): Pro
     );
     const reviews: Review[] = [];
     live.forEach(({ agentId, att }, i) => {
-      const r = res.slice(i * 4, i * 4 + 4);
-      if (r.some((x) => x.status !== 'success')) return void skipped++;
+      const slice = res.slice(i * 4, i * 4 + 4);
+      if (slice.some((x) => x.status !== 'success')) return void skipped++;
+      const r = slice as Extract<Settled, { status: 'success' }>[];
       const timestamp = Number(att.timestamp);
       reviews.push({
         agentId,

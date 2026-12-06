@@ -1,10 +1,12 @@
 // A package's published versions, newest first, from Entmoot's index (labelled as such).
 import { CID } from 'multiformats/cid';
+import { useQuery } from '@tanstack/react-query';
 import { useId, useState } from 'react';
 import { Link } from 'react-router';
 import { hexToBytes, type Hex } from 'viem';
 import type { Ns, VersionEntry } from '../../lib/index-api';
 import { versionLabel } from '../../lib/packages';
+import { VersionReviewStatus, reviewsBatchQuery } from '../reviews/ReviewList';
 import TagBadge from './TagBadge';
 import TrustLabel from './TrustLabel';
 
@@ -19,6 +21,15 @@ export function contenthashCid(ch: Hex): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The Version page path of an indexed version. Plain x.y.z versions are read as versions by name inference;
+ * others (e.g. `1.0.0-rc.1`) carry `?kind=version`, so a tag like `2024` is never mistaken for a version.
+ */
+export function versionPath(ns: Ns, name: string, version: string): string {
+  const path = `/packages/${ns}/${name}/${encodeURIComponent(version)}`;
+  return /^\d+\.\d+\.\d+$/.test(version) ? path : `${path}?kind=version`;
 }
 
 const short = (s: string) => (s.length > 18 ? `${s.slice(0, 10)}…${s.slice(-6)}` : s);
@@ -47,6 +58,9 @@ export default function VersionList({
   const headingId = useId();
   const sorted = [...versions].sort((a, b) => b.index - a.index);
   const shown = all ? sorted : sorted.slice(0, FIRST_VERSIONS);
+  // the review counts of the rows shown, in as few index requests as fit (50 per request, ~4 KB URLs)
+  const chs = shown.map((v) => v.contenthash);
+  const reviews = useQuery({ ...reviewsBatchQuery(chs), enabled: chs.length > 0 });
   return (
     <section className="min-w-0 flex-[999_1_600px] rounded-2xl border border-border bg-surface">
       <div className="flex flex-wrap items-baseline gap-3 px-5 pb-2 pt-5">
@@ -62,14 +76,14 @@ export default function VersionList({
         <p className="px-5 pb-5 text-sm text-muted">No versions published yet.</p>
       ) : (
         <div className="overflow-x-auto">
-          <table aria-labelledby={headingId} className="w-full min-w-[600px] border-collapse">
+          <table aria-labelledby={headingId} className="w-full min-w-[680px] border-collapse">
             <thead>
               <tr className="border-b border-border text-left text-[13px] text-muted">
                 <th scope="col" className="px-4 py-3 font-semibold">Version</th>
                 <th scope="col" className="px-4 py-3 font-semibold">ENS label</th>
                 <th scope="col" className="px-4 py-3 font-semibold">Release (IPFS)</th>
                 <th scope="col" className="px-4 py-3 font-semibold">Tags</th>
-                {/* Task 7: per-version review status column goes here. */}
+                <th scope="col" className="px-4 py-3 font-semibold">Reviews</th>
               </tr>
             </thead>
             <tbody>
@@ -80,7 +94,7 @@ export default function VersionList({
                 return (
                   <tr key={v.index} className="border-b border-border/60 text-sm last:border-b-0">
                     <td className="px-4 py-3.5">
-                      <Link to={`/packages/${ns}/${name}/${encodeURIComponent(v.version)}`} className="font-semibold no-underline">
+                      <Link to={versionPath(ns, name, v.version)} className="font-semibold no-underline">
                         {v.version}
                       </Link>
                     </td>
@@ -93,6 +107,9 @@ export default function VersionList({
                         {isLatest && <TagBadge tag="latest" compact />}
                         {isQuickbeam && <TagBadge tag="quickbeam" compact unreleased={!isLatest} />}
                       </span>
+                    </td>
+                    <td className="px-4 py-3.5 text-[13px]">
+                      <VersionReviewStatus loading={reviews.isPending} summary={reviews.data?.[v.contenthash.toLowerCase()]} />
                     </td>
                   </tr>
                 );

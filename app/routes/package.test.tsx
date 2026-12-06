@@ -22,6 +22,11 @@ vi.mock('../lib/release', async (orig) => ({
   releaseManifest: (...a: unknown[]) => releaseManifest(...a),
   releaseFiles: (...a: unknown[]) => releaseFiles(...a),
 }));
+const fetchReviewsBatch = vi.fn();
+vi.mock('../lib/reviews-api', async (orig) => ({
+  ...(await orig<typeof import('../lib/reviews-api')>()),
+  fetchReviewsBatch: (...a: unknown[]) => fetchReviewsBatch(...a),
+}));
 const { default: Package } = await import('./package');
 
 const CH = '0xe30101701220' + '11'.repeat(32);
@@ -63,7 +68,8 @@ const manifest: DappnodeManifest = {
 const routes = [{ path: '/packages/:ns/:name', element: <Package /> }];
 
 beforeEach(() => {
-  for (const f of [fetchPackage, resolveRelease, releaseManifest, releaseFiles]) f.mockReset();
+  for (const f of [fetchPackage, resolveRelease, releaseManifest, releaseFiles, fetchReviewsBatch]) f.mockReset();
+  fetchReviewsBatch.mockResolvedValue({});
   fetchPackage.mockResolvedValue(detail());
   resolveRelease.mockResolvedValue(latest);
   releaseManifest.mockResolvedValue(manifest);
@@ -159,6 +165,27 @@ describe('Package', () => {
     expect(screen.getAllByText('v3-0-29').length).toBeGreaterThan(0);
   });
 
+  it('shows each version\'s review count from one index request (M5)', async () => {
+    const CH2 = ('0xe30101701220' + '99'.repeat(32)) as `0x${string}`;
+    const CH3 = ('0xe30101701220' + '98'.repeat(32)) as `0x${string}`;
+    fetchPackage.mockResolvedValue(
+      detail({
+        versionsList: [
+          { version: '3.0.28', contenthash: CH3, index: 0 },
+          { version: '3.0.29', contenthash: CH2, index: 1 },
+        ],
+      }),
+    );
+    fetchReviewsBatch.mockResolvedValue({ [CH2]: { reviews: 2, covered: true, openClaims: 0 }, [CH3]: { reviews: 0, covered: false, openClaims: 0 } });
+    renderRoutes('/packages/dnp/prysm', routes);
+    const table = await screen.findByRole('table', { name: 'Versions' });
+    expect(within(table).getByRole('columnheader', { name: 'Reviews' })).toBeInTheDocument();
+    expect(await within(table).findByText('2 reviews')).toBeInTheDocument();
+    expect(within(table).getByText('No reviews')).toBeInTheDocument();
+    expect(fetchReviewsBatch).toHaveBeenCalledTimes(1);
+    expect(fetchReviewsBatch).toHaveBeenCalledWith([CH2, CH3], expect.any(AbortSignal));
+  });
+
   it('shows the first 20 versions, then all on request', async () => {
     const versionsList = Array.from({ length: 25 }, (_, i) => ({ version: `1.0.${i}`, contenthash: CH as `0x${string}`, index: i }));
     fetchPackage.mockResolvedValue(detail({ versionsList, versions: 25, latest: '1.0.24', quickbeam: undefined }));
@@ -167,6 +194,29 @@ describe('Package', () => {
     expect(screen.queryByRole('link', { name: '1.0.4' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Show all 25' }));
     expect(screen.getByRole('link', { name: '1.0.0' })).toBeInTheDocument();
+  });
+
+  it('links a non-plain indexed version with ?kind=version, plain ones as-is', async () => {
+    fetchPackage.mockResolvedValue(
+      detail({ versionsList: [...detail().versionsList, { version: '3.2.0-rc.1', contenthash: CH as `0x${string}`, index: 3 }] }),
+    );
+    renderRoutes('/packages/dnp/prysm', routes);
+    expect(await screen.findByRole('link', { name: '3.2.0-rc.1' })).toHaveAttribute('href', '/packages/dnp/prysm/3.2.0-rc.1?kind=version');
+    expect(screen.getByRole('link', { name: '3.0.28' })).toHaveAttribute('href', '/packages/dnp/prysm/3.0.28');
+  });
+
+  it('refuses an invalid package name without any lookup', () => {
+    renderRoutes('/packages/dnp/Bad_Name', routes);
+    expect(screen.getByRole('alert')).toHaveTextContent('is not a package name');
+    expect(resolveRelease).not.toHaveBeenCalled();
+    expect(fetchPackage).not.toHaveBeenCalled();
+  });
+
+  it('drops manifest links that are not http(s) at render time', async () => {
+    releaseManifest.mockResolvedValue({ ...manifest, links: { homepage: 'https://prysm.example/', evil: 'javascript:alert(1)' } });
+    renderRoutes('/packages/dnp/prysm', routes);
+    expect(await screen.findByRole('link', { name: 'homepage' })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'evil' })).toBeNull();
   });
 
   it('says when the package is not in the index', async () => {

@@ -1,5 +1,11 @@
+import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router';
+import TrustLabel from '../components/packages/TrustLabel';
+import { contenthashCid } from '../components/packages/VersionList';
+import { Verdict, reviewersQuery } from '../components/reviews/ReviewList';
+import { IndexError } from '../lib/index-api';
+import { type RecentReview, type ReviewerJson, isoDay, reviewerName } from '../lib/reviews-api';
 
 export function meta() {
   return [{ title: 'Entmoot' }];
@@ -16,6 +22,89 @@ const STEPS = [
   ['A gateway fetches a proof', 'Anyone can run one. A wrong proof fails, so the worst a gateway can do is not answer.'],
   ['Ethereum checks it', 'The resolver has no admin and no signing key. It only accepts what Arbitrum’s state really holds.'],
 ] as const;
+
+/** How many reviews the home page shows. */
+export const LATEST_REVIEWS = 5;
+
+const short = (s: string) => (s.length > 18 ? `${s.slice(0, 10)}…${s.slice(-6)}` : s);
+
+/** The newest reviews across all approved reviewers (each reviewer's `recent` list from the review index). */
+export function latestReviews(reviewers: readonly ReviewerJson[], n = LATEST_REVIEWS): (RecentReview & { reviewer: string })[] {
+  return reviewers
+    .flatMap((r) => r.recent.map((x) => ({ ...x, reviewer: reviewerName(r, r.agentId) })))
+    .sort((a, b) => b.timestamp - a.timestamp)
+    .slice(0, n);
+}
+
+function LatestReviews() {
+  const q = useQuery(reviewersQuery());
+  let body;
+  if (q.isPending) {
+    body = (
+      <p role="status" className="m-0 text-muted">
+        Loading reviews…
+      </p>
+    );
+  } else if (q.isError) {
+    body =
+      q.error instanceof IndexError && q.error.status === 503 ? (
+        <p role="status" className="m-0 text-muted">
+          The review index is still being built. Try again in a few minutes.
+        </p>
+      ) : (
+        <div role="alert" className="flex flex-wrap items-center gap-3">
+          <span>
+            <strong>Couldn't load the latest reviews.</strong> <span className="text-muted">{q.error.message}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => q.refetch()}
+            className="min-h-11 cursor-pointer rounded-lg border border-[#C2C2C2] bg-surface px-4 font-medium text-ink"
+          >
+            Try again
+          </button>
+        </div>
+      );
+  } else {
+    const list = latestReviews(q.data);
+    body =
+      list.length === 0 ? (
+        <p className="m-0 text-muted">No reviews yet.</p>
+      ) : (
+        <ul className="m-0 flex list-none flex-col gap-0 rounded-xl border border-border bg-surface px-5 py-1 p-0">
+          {list.map((x) => {
+            const cid = contenthashCid(x.contenthash);
+            return (
+              <li key={`${x.reviewer}-${x.contenthash}`} className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-border/60 py-3 last:border-b-0">
+                <strong className="min-w-0 flex-[1_1_200px] break-words">{x.reviewer}</strong>
+                <Verdict verdict={x.verdict} />
+                <span className="text-sm text-muted">{isoDay(x.timestamp)}</span>
+                <span className="font-mono text-[13px] text-muted" title={cid ?? x.contenthash}>
+                  {short(cid ?? x.contenthash)}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      );
+  }
+  return (
+    <section aria-labelledby="latest-reviews" className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 id="latest-reviews" className="m-0 text-[28px] font-bold">
+          Latest reviews
+        </h2>
+        <span className="flex flex-wrap items-center gap-3">
+          <TrustLabel kind="not-yet-proven">From Entmoot's index</TrustLabel>
+          <Link to="/reviewers" className="text-sm font-semibold">
+            All reviewers →
+          </Link>
+        </span>
+      </div>
+      {body}
+    </section>
+  );
+}
 
 export default function Home() {
   const navigate = useNavigate();
@@ -86,7 +175,7 @@ export default function Home() {
         </p>
       </section>
 
-      {/* Task 7: "Latest reviews" section goes here (from the review index, labelled not yet proven). */}
+      <LatestReviews />
     </div>
   );
 }

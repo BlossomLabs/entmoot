@@ -7,7 +7,7 @@ import { type Env, TARGETS } from '../gateway/rollup.ts';
 import { health } from './health.ts';
 import type { KvLike } from './kv.ts';
 import { packageRoutes } from './packages/routes.ts';
-import { createRpcProxy } from './rpc.ts';
+import { reviewRoutes } from './reviews/routes.ts';
 
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -21,7 +21,12 @@ const TYPES: Record<string, string> = {
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
   '.map': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
 };
+
+// The site must never be framed (clickjacking of the wallet buttons). Only frame-ancestors: a full CSP would have to
+// allow Colibri's WASM and WalletConnect, and nothing here needs it.
+const NO_FRAMING = { 'content-security-policy': "frame-ancestors 'none'", 'x-frame-options': 'DENY' };
 
 async function readFileOrNull(path: string): Promise<Buffer | null> {
   try {
@@ -32,7 +37,7 @@ async function readFileOrNull(path: string): Promise<Buffer | null> {
   }
 }
 
-export function createServer(env: Env, opts: { root?: string; log?: boolean; fetch?: typeof fetch; rpcTimeoutMs?: number; kv?: KvLike } = {}): Hono {
+export function createServer(env: Env, opts: { root?: string; log?: boolean; fetch?: typeof fetch; kv?: KvLike } = {}): Hono {
   const app = new Hono();
   const gateway = createApp(env, { log: opts.log });
   const secrets = Object.values(TARGETS).flatMap((t) => [env(t.l1Env), env(t.l2Env)]).filter((x): x is string => !!x);
@@ -52,8 +57,8 @@ export function createServer(env: Env, opts: { root?: string; log?: boolean; fet
   });
 
   app.route('/api', health);
-  app.route('/api', createRpcProxy(env, { log: opts.log, fetch: opts.fetch, timeoutMs: opts.rpcTimeoutMs }));
   app.route('/api', packageRoutes(env, { kv: opts.kv, fetch: opts.fetch, log: opts.log }));
+  app.route('/api', reviewRoutes(env, { kv: opts.kv }));
   app.all('/api/*', (c) => c.json({ message: 'not found' }, 404));
 
   const root = opts.root;
@@ -74,7 +79,7 @@ export function createServer(env: Env, opts: { root?: string; log?: boolean; fet
         (hasExt ? null : (await readFileOrNull(join(root, '__spa-fallback.html'))) ?? (await readFileOrNull(join(root, 'index.html'))));
       if (!body) return c.notFound();
       const served = hasExt ? extname(path) : '.html';
-      const headers: Record<string, string> = { 'content-type': TYPES[served] ?? 'application/octet-stream' };
+      const headers: Record<string, string> = { 'content-type': TYPES[served] ?? 'application/octet-stream', ...NO_FRAMING };
       if (path.startsWith('/assets/')) headers['cache-control'] = 'public, max-age=31536000, immutable';
       return new Response(new Uint8Array(body), { headers });
     });

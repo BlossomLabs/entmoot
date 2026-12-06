@@ -7,6 +7,7 @@ import { type ReleaseFile, downloadFile } from '../../lib/release';
 type FileState =
   | { kind: 'idle' }
   | { kind: 'running'; done: number; total: number }
+  | { kind: 'cancelling' }
   | { kind: 'saved' }
   | { kind: 'cancelled' }
   | { kind: 'failed'; message: string };
@@ -116,6 +117,7 @@ function FileRow({
       )}
       <span aria-live="polite" className="text-[13px]">
         {state.kind === 'saved' && <span className="text-[#0B5A33] dark:text-[#B7EFCF]">Saved, checked against its IPFS address</span>}
+        {state.kind === 'cancelling' && <span className="text-muted">Cancelling…</span>}
         {state.kind === 'cancelled' && <span className="text-muted">Cancelled</span>}
         {state.kind === 'failed' && <span className="text-[#B42318] dark:text-[#FF9C94]">Download failed: {state.message}</span>}
       </span>
@@ -144,21 +146,38 @@ export default function GetRelease({ ensName, title, files }: { ensName: string;
   const set = (name: string, s: FileState) => setStates((prev) => ({ ...prev, [name]: s }));
 
   // Called straight from the click: downloadFile opens the save picker before awaiting anything.
+  // Each run owns its controller; a run that is no longer the file's current one (cancelled and replaced, or
+  // unmounted) never touches the state again, so a late progress report or rejection can't overwrite a newer run.
   const start = (file: ReleaseFile) => {
     controllers.current.get(file.name)?.abort();
     const ctl = new AbortController();
     controllers.current.set(file.name, ctl);
+    const current = () => controllers.current.get(file.name) === ctl;
+    const finish = (s: FileState) => {
+      if (!current()) return;
+      controllers.current.delete(file.name);
+      set(file.name, s);
+    };
     set(file.name, { kind: 'running', done: 0, total: file.size });
-    downloadFile(file.cid, file.name, (done, total) => set(file.name, { kind: 'running', done, total }), ctl.signal).then(
-      () => {
-        if (controllers.current.get(file.name) === ctl) controllers.current.delete(file.name);
-        set(file.name, { kind: 'saved' });
+    downloadFile(
+      file.cid,
+      file.name,
+      (done, total) => {
+        if (current() && !ctl.signal.aborted) set(file.name, { kind: 'running', done, total });
       },
-      (e: unknown) => {
-        if (controllers.current.get(file.name) === ctl) controllers.current.delete(file.name);
-        set(file.name, ctl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError') ? { kind: 'cancelled' } : { kind: 'failed', message: message(e) });
-      },
+      ctl.signal,
+    ).then(
+      () => finish({ kind: 'saved' }),
+      (e: unknown) =>
+        finish(ctl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError') ? { kind: 'cancelled' } : { kind: 'failed', message: message(e) }),
     );
+  };
+
+  const cancel = (file: ReleaseFile) => {
+    const ctl = controllers.current.get(file.name);
+    if (!ctl) return;
+    ctl.abort();
+    set(file.name, { kind: 'cancelling' });
   };
 
   return (
@@ -186,7 +205,7 @@ export default function GetRelease({ ensName, title, files }: { ensName: string;
                   command={command}
                   state={states[f.name] ?? { kind: 'idle' }}
                   onDownload={() => start(f)}
-                  onCancel={() => controllers.current.get(f.name)?.abort()}
+                  onCancel={() => cancel(f)}
                 />
               ))}
             </ul>

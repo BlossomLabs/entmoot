@@ -7,6 +7,7 @@ import { decodePaymentSignatureHeader, encodePaymentRequiredHeader, encodePaymen
 import type { x402ResourceServer } from '@x402/core/server';
 import { type Context, Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
+import { cors } from 'hono/cors';
 import { type Account, type Address, type Client, type Hex, getAddress, keccak256 } from 'viem';
 import { getBalance } from 'viem/actions';
 import { redact } from '../../gateway/app.ts';
@@ -27,6 +28,26 @@ export function assertFacilitatorSupportsNetwork(x402: x402ResourceServer): void
     );
   }
 }
+/** The hosted Entmoot web app: the one browser origin allowed to call the service (ENTMOOT_ORIGIN overrides it). */
+export const DEFAULT_ENTMOOT_ORIGIN = 'https://entmoot.blossom.deno.net';
+
+/**
+ * The CORS origin from ENTMOOT_ORIGIN (default DEFAULT_ENTMOOT_ORIGIN). It must be exactly an http(s) origin (scheme,
+ * lower-case host, optional port; no path or trailing slash), or the service refuses to start.
+ */
+export function entmootOrigin(value: string | undefined): string {
+  if (value === undefined) return DEFAULT_ENTMOOT_ORIGIN;
+  let u: URL | undefined;
+  try {
+    u = new URL(value);
+  } catch {
+    u = undefined;
+  }
+  if (!u || (u.protocol !== 'https:' && u.protocol !== 'http:') || u.origin !== value)
+    throw new Error(`ENTMOOT_ORIGIN must be an http(s) origin such as ${DEFAULT_ENTMOOT_ORIGIN} (no path or trailing slash)`);
+  return value;
+}
+
 export const USDC: Address = '0xaf88d065e77c8cC2239327C5EDb3A432268e5831';
 
 export type AppConfig = {
@@ -52,6 +73,8 @@ export type AppConfig = {
   /** Below this agent-wallet balance (wei) no payment is taken (503): a paid job could not attest. */
   minGasBalanceWei?: bigint;
   log?: (msg: string) => void;
+  /** The browser origin allowed by CORS (default DEFAULT_ENTMOOT_ORIGIN). */
+  entmootOrigin?: string;
 };
 
 const MAX_BODY_BYTES = 4096;
@@ -86,6 +109,21 @@ export function createApp(cfg: AppConfig) {
   }
 
   const app = new Hono();
+  // CORS for the Entmoot origin only: it may send the x402 payment header (v2 PAYMENT-SIGNATURE, v1 X-PAYMENT) and
+  // read the x402 answer headers. Other origins get no CORS headers at all, so browsers keep them out.
+  const origin = entmootOrigin(cfg.entmootOrigin);
+  const entmootCors = cors({
+    origin,
+    allowMethods: ['GET', 'POST', 'OPTIONS'],
+    allowHeaders: ['content-type', 'payment-signature', 'x-payment'],
+    exposeHeaders: ['payment-required', 'payment-response'],
+    maxAge: 600,
+  });
+  app.use('*', async (c, next) => {
+    if (c.req.header('origin') === origin) return entmootCors(c, next);
+    await next();
+    c.header('Vary', 'Origin', { append: true });
+  });
   app.onError((e, c) => {
     log(`${c.req.method} ${c.req.path}: ${safe(String(e?.message ?? e))}`);
     return c.json({ message: 'internal error' }, 500);

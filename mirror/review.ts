@@ -187,7 +187,7 @@ export class SignedLedger {
    * Queues it for the next pass if it has retries left (`deferred`), otherwise forgets it (`dropped`).
    */
   async deferNotReady(name: string): Promise<{ outcome: 'deferred' | 'dropped'; retry: number }> {
-    return this.update(async (st) => {
+    return this.update<{ outcome: 'deferred' | 'dropped'; retry: number }>(async (st) => {
       const retries = { ...(st.retries ?? {}) };
       const n = retries[name] ?? 0;
       if (n >= NOT_READY_RETRIES) {
