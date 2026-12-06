@@ -216,8 +216,7 @@ export async function syncPass(opts: {
  * the hosted default. Runs the on-chain pre-flight before writing. Errors are redacted before they leave.
  * After a copy-bot pass (not the bulk import) the review hook may hire the reviewer for the versions just
  * published (mirror/review.ts); it never throws, so it cannot fail or block the pass.
- * `opts.reviewStore` is where signed review payments are persisted (Deno KV on the hosted bot; default the
- * REVIEW_STATE_FILE JSON file). `opts.apm` and `opts.fetch` replace the APM read and the reviewer HTTP client (tests).
+ * `opts.reviewStore` is the hosted bot's review ledger (Deno KV); without it (the CLI) no review is requested (R21). `opts.apm` and `opts.fetch` replace the APM read and the reviewer HTTP client (tests).
  */
 export async function sync(
   env: Env,
@@ -239,7 +238,13 @@ export async function sync(
     const s = summarize(r.packages, r.actions, r.skips);
     log(`sync: ${s.packages} packages, ${r.txs.length} txs, ${s.versionsToWrite} versions written, ${r.skips.length} skips`);
     let reviews: ReviewSummary | undefined;
-    if (!opts.bulkImport) reviews = await reviewPublished(env, { arb, account, actions: r.actions, log, fetch: opts.fetch, store: opts.reviewStore, secrets });
+    if (opts.bulkImport) {
+      // the one-time import is not the copy bot
+    } else if (opts.reviewStore) {
+      reviews = await reviewPublished(env, { arb, account, actions: r.actions, log, fetch: opts.fetch, store: opts.reviewStore, secrets });
+    } else if (env('REVIEW_ENDPOINT') || env('REVIEW_BUDGET_USDC_PER_DAY')) {
+      log('review: not run: only the hosted bot requests reviews (one review-enabled runner per key, ruling R21); unset REVIEW_* for CLI sync');
+    }
     return { ...r, chunk, reviews };
   } catch (e) {
     throw new Error(redact(String((e as Error)?.message ?? e), secrets));

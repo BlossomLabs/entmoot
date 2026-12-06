@@ -27,7 +27,7 @@ import { createApp } from '../../agents/reviewer/app.ts';
 import { JobStore } from '../../agents/reviewer/jobs.ts';
 import { scanOnce } from '../../agents/hunter/scan.ts';
 import { deployPackageStack } from '../../mirror/fork.ts';
-import { spentToday } from '../../mirror/review.ts';
+import { memoryStore, spentToday } from '../../mirror/review.ts';
 import { preflight, sync } from '../../mirror/sync.ts';
 import type { ApmPackage, Controllers } from '../../mirror/types.ts';
 import { POOL_ABI, REGISTRY_ABI, REPUTATION_ABI } from '../../reviews/abi.ts';
@@ -253,7 +253,6 @@ describe.skipIf(!ARB)('reviews end to end on an Arbitrum One fork (needs RPC_URL
       PACKAGE_CONTROLLER_PUBLIC: controllers.public,
       REVIEW_ENDPOINT: reviewerUrl,
       REVIEW_PAY_TO: agent.address,
-      REVIEW_STATE_FILE: join(tmp, 'review-state.json'),
       ...o,
     })[k] || undefined;
 
@@ -265,7 +264,8 @@ describe.skipIf(!ARB)('reviews end to end on an Arbitrum One fork (needs RPC_URL
 
     // copy bot pass: publishes the seeded release and pays the reviewer 1 USDC from its own wallet
     const logs: string[] = [];
-    const r = await sync(env({ REVIEW_BUDGET_USDC_PER_DAY: '5' }), (m) => logs.push(m), { apm: async () => ({ packages: [seeded(1)], skips: [] }) });
+    const reviewStore = memoryStore(); // the hosted bot's KV ledger
+    const r = await sync(env({ REVIEW_BUDGET_USDC_PER_DAY: '5' }), (m) => logs.push(m), { apm: async () => ({ packages: [seeded(1)], skips: [] }), reviewStore });
     expect(r.reviews?.outcomes).toEqual([{ name: NAME, result: 'paid' }]);
     expect(await balance(bot.address)).toBe(usdc(4));
     expect(await balance(agent.address)).toBe(usdc(1));
@@ -284,7 +284,7 @@ describe.skipIf(!ARB)('reviews end to end on an Arbitrum One fork (needs RPC_URL
     expect(await c.readContract({ address: pool, abi: POOL_ABI, functionName: 'isCovered', args: [rh, agentId, now] })).toBe(true);
 
     // next pass (as after a restart): the budget is read back from the chain; 1 USDC left of 1 -> nothing requested
-    const r2 = await sync(env({ REVIEW_BUDGET_USDC_PER_DAY: '1' }), () => {}, { apm: async () => ({ packages: [seeded(2)], skips: [] }) });
+    const r2 = await sync(env({ REVIEW_BUDGET_USDC_PER_DAY: '1' }), () => {}, { apm: async () => ({ packages: [seeded(2)], skips: [] }), reviewStore });
     expect(r2.txs.length).toBeGreaterThan(0);
     expect(r2.reviews?.outcomes.map((o) => o.result)).toEqual(['over-budget']);
     expect(await balance(bot.address)).toBe(usdc(4));

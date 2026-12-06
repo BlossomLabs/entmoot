@@ -1,15 +1,16 @@
 // The runbooks' `cast` commands, executed: the shell snippets are read from docs/packages-runbook.md (step 8.3,
 // setConfig with the DNS-encoded name) and docs/reviews-runbook.md (step 6.1, the security-contact apex resolver
-// with its role bitmap), turned from `cast send` into `cast calldata` (placeholders filled, signing flags
+// with its role bitmap; 7.1, the seeded test release), turned from `cast send` into `cast calldata` (placeholders filled, signing flags
 // dropped), run in bash, and the resulting calldata is sent on the local e2e harness (L1 ENSv2 + L2 tree on one
 // anvil, proofs through the self-rollup gateway). If a runbook command changes, this test runs the new one.
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { type Address, type Hex, decodeEventLog, parseAbi, toHex, zeroAddress } from 'viem';
+import { CID } from 'multiformats/cid';
+import { type Address, type Hex, decodeEventLog, decodeFunctionResult, encodeFunctionData, hexToBytes, parseAbi, toHex, zeroAddress } from 'viem';
 import { namehash } from 'viem/ens';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
-import { type Env, type PackageTree, abis, dnsEncode, launch } from './setup';
+import { BATCH_GATEWAY, type Env, type PackageTree, abis, dnsEncode, launch } from './setup';
 
 const ROOT = 'dappnode.blossomlabs.eth';
 const CONTACT = 'mailto:security@example.org';
@@ -102,6 +103,32 @@ describe('runbook cast commands', () => {
     await env.commitL2();
     expect(await text(ROOT, 'security-contact')).toBe('mailto:new@example.org');
     await expect(env.send({ address: apex, abi: resolverAbi, functionName: 'setText', args: [namehash(ROOT), 'security-contact', 'x'], account: bob })).rejects.toThrow();
+  });
+
+  test('reviews-runbook 7.1: the contenthash snippet and the Safe seeding `public/seeded` with publishers = []', async () => {
+    const { alice } = env.accounts;
+    const md = readFileSync(join(DOCS, 'reviews-runbook.md'), 'utf8');
+    // the CIDv0 -> ENSIP-7 contenthash one-liner, run as written
+    const cidV0 = CID.decode(hexToBytes(`0x${CH.slice(6)}`)).toV0().toString();
+    const cmd = snippet('reviews-runbook.md', 'CID=<release CID>').replace('<release CID>', cidV0);
+    expect(execFileSync('bash', ['-c', cmd], { encoding: 'utf8', cwd: join(import.meta.dirname, '../..') }).trim()).toBe(CH);
+    // the three Safe calls, in the runbook's order, from the Safe (namespace admin and package admin), no publisher listed
+    const line = md.split('\n').find((l) => l.includes('createPackage("seeded"'))!;
+    const calls = [...line.matchAll(/`(createPackage|publish|setTag)\(([^`]*)\)`/g)].map((m) => [m[1], JSON.parse(`[${m[2].replace('<Safe>', `"${alice}"`).replace('<contenthash>', `"${CH}"`)}]`)] as const);
+    expect(calls.map((c) => c[0])).toEqual(['createPackage', 'publish', 'setTag']);
+    for (const [functionName, args] of calls) await env.send({ address: tree.controllers.public, abi: abis.packages, functionName, args, account: alice } as any);
+    await env.commitL2();
+    const name = md.match(/The name is `([^`]+)`/)![1];
+    expect(name).toBe(`v0-1-0.seeded.public.${ROOT}`);
+    const profiles = parseAbi(['function contenthash(bytes32) view returns (bytes)']);
+    const [result] = (await env.client.readContract({
+      address: env.ur,
+      abi: abis.ur,
+      functionName: 'resolveWithGateways',
+      args: [dnsEncode(name), encodeFunctionData({ abi: profiles, functionName: 'contenthash', args: [namehash(name)] }), [BATCH_GATEWAY]],
+    })) as [Hex, Address];
+    expect(decodeFunctionResult({ abi: profiles, functionName: 'contenthash', data: result })).toBe(CH);
+    expect(await env.client.getEnsText({ name: `latest.seeded.public.${ROOT}`, key: 'version', universalResolverAddress: env.ur })).toBe('0.1.0');
   });
 
   test('setConfig with apex 0 (the runbook default) leaves the name without records of its own', async () => {

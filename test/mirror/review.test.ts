@@ -1,8 +1,7 @@
 // The copy bot's review hook (spec §4.6): after a pass publishes new versions it may hire the reviewer with
 // x402, paying from the bot wallet, within a daily USDC budget read back from the chain. Offline: a fake
 // reviewer (fetch), and a local anvil for the on-chain budget ledger and for a whole sync pass.
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { encodePaymentRequiredHeader } from '@x402/core/http';
@@ -13,7 +12,7 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { arbitrum } from 'viem/chains';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { deployPackageStack } from '../../mirror/fork';
-import { type ReviewStore, SignedLedger, USDC_ARB, fileStore, kvStore, memoryStore, publishedNames, reviewConfig, reviewPublished, spentToday } from '../../mirror/review';
+import { type ReviewStore, SignedLedger, USDC_ARB, kvStore, memoryStore, publishedNames, reviewConfig, reviewPublished, spentToday } from '../../mirror/review';
 import { sync } from '../../mirror/sync';
 import type { Action, ApmPackage } from '../../mirror/types';
 
@@ -71,12 +70,23 @@ function reviewer(o: { price?: bigint; unpaid?: (name: string) => Response | und
 
 const hook = (
   env: (k: string) => string | undefined,
-  o: { fetch?: typeof globalThis.fetch; spent?: bigint | Error; logs?: string[]; store?: ReviewStore; used?: (p: Address, n: Hex) => Promise<boolean> } = {},
+  o: {
+    fetch?: typeof globalThis.fetch;
+    spent?: bigint | Error;
+    logs?: string[];
+    store?: ReviewStore;
+    used?: (p: Address, n: Hex) => Promise<boolean>;
+    tamper?: (authorization: any) => void;
+    deadlineMs?: number;
+    actions?: Action[];
+  } = {},
 ) =>
   reviewPublished(env, {
     arb: noChain,
     account: bot,
-    actions,
+    actions: o.actions ?? actions,
+    tamperSigned: o.tamper,
+    deadlineMs: o.deadlineMs,
     log: (m) => o.logs?.push(m),
     fetch: o.fetch ?? reviewer().fetch,
     store: o.store ?? memoryStore(),
@@ -86,6 +96,40 @@ const hook = (
       return o.spent ?? 0n;
     },
   });
+
+/** Deno KV stand-in: versionstamps, atomic check-and-set, and an await between every step (interleaving). */
+function fakeKv() {
+  const m = new Map<string, { value: unknown; versionstamp: string }>();
+  let n = 0;
+  const tick = () => new Promise((r) => setTimeout(r, 1));
+  return {
+    async get(k: unknown[]) {
+      await tick();
+      return m.get(JSON.stringify(k)) ?? { value: null, versionstamp: null };
+    },
+    atomic() {
+      const checks: { key: unknown[]; versionstamp: string | null }[] = [];
+      const sets: [unknown[], unknown][] = [];
+      const op = {
+        check(c: { key: unknown[]; versionstamp: string | null }) {
+          checks.push(c);
+          return op;
+        },
+        set(k: unknown[], v: unknown) {
+          sets.push([k, v]);
+          return op;
+        },
+        async commit() {
+          await tick();
+          for (const c of checks) if ((m.get(JSON.stringify(c.key))?.versionstamp ?? null) !== c.versionstamp) return { ok: false };
+          for (const [k, v] of sets) m.set(JSON.stringify(k), { value: structuredClone(v), versionstamp: String(++n).padStart(20, '0') });
+          return { ok: true };
+        },
+      };
+      return op;
+    },
+  };
+}
 
 describe('config', () => {
   test('off unless REVIEW_ENDPOINT is set and the budget is above 0 (default 0)', () => {
@@ -236,68 +280,129 @@ describe('failures are logged, never thrown', () => {
   });
 
   test('R19/R20: a signed authorization is persisted before it is sent; after a restart (state reloaded) it still counts until settled or expired', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'review-state-'));
-    try {
-      const path = join(dir, 'sub', 'review-state.json');
-      const refusing = reviewer({ paid: () => Response.json({}, { status: 402 }) });
-      let savedBeforeSend = false;
-      const watch = (async (u: any, init?: RequestInit) => {
-        if (new Headers(init?.headers).get('payment-signature')) savedBeforeSend = JSON.parse(readFileSync(path, 'utf8')).signed.length === 1;
-        return refusing.fetch(u, init);
-      }) as typeof fetch;
-      await hook(on('2'), { fetch: watch, store: fileStore(path) });
-      expect(savedBeforeSend).toBe(true);
-      // restart: a fresh store on the same file, nothing settled on chain: 1 of 2 USDC left
-      const next = reviewer();
-      const res = await hook(on('2'), { fetch: next.fetch, store: fileStore(path) });
-      expect(res.paid).toBe(USDC(1));
-      expect(next.calls).toEqual([NAMES[0], `${NAMES[0]}+pay`]);
-      // another restart: both signed and unsettled -> budget used up, nothing requested
-      const third = reviewer();
-      await hook(on('2'), { fetch: third.fetch, store: fileStore(path) });
-      expect(third.calls).toEqual([]);
-      // once settled (their Transfers are in `spent`) the ledger stops counting them, and forgets them
-      const ledger = new SignedLedger(fileStore(path));
-      expect(await ledger.outstanding(async () => false)).toBe(USDC(2));
-      expect(await ledger.outstanding(async () => true)).toBe(0n);
-      expect(JSON.parse(readFileSync(path, 'utf8')).signed).toEqual([]);
-      expect(statSync(path).mode & 0o077).toBe(0);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    const kv = fakeKv();
+    const refusing = reviewer({ paid: () => Response.json({}, { status: 402 }) });
+    let savedBeforeSend = false;
+    const watch = (async (u: any, init?: RequestInit) => {
+      if (new Headers(init?.headers).get('payment-signature')) savedBeforeSend = ((await kv.get(['mirror', 'review', 'ledger'])).value as any)?.signed?.length === 1;
+      return refusing.fetch(u, init);
+    }) as typeof fetch;
+    await hook(on('2'), { fetch: watch, store: kvStore(kv) });
+    expect(savedBeforeSend).toBe(true);
+    // restart: a fresh store on the same KV, nothing settled on chain: 1 of 2 USDC left
+    const next = reviewer();
+    const res = await hook(on('2'), { fetch: next.fetch, store: kvStore(kv), actions: actions.slice(0, 1) });
+    expect(res.paid).toBe(USDC(1));
+    expect(next.calls.filter((c) => c.endsWith('+pay'))).toHaveLength(1);
+    // another restart: both signed and unsettled -> budget used up, nothing requested
+    const third = reviewer();
+    await hook(on('2'), { fetch: third.fetch, store: kvStore(kv) });
+    expect(third.calls).toEqual([]);
+    // once settled (their Transfers are in `spent`) the ledger stops counting them, and forgets them
+    const deps = (settled: boolean) => ({ used: async () => settled, spent: async () => 0n });
+    expect(await new SignedLedger(kvStore(kv), deps(false)).remaining(USDC(2))).toBe(0n);
+    expect(await new SignedLedger(kvStore(kv), deps(true)).remaining(USDC(2))).toBe(USDC(2));
   });
 
   test('an unsettled authorization stops counting once it has expired', async () => {
-    const ledger = new SignedLedger(memoryStore());
-    await ledger.add({ payer: bot.address, nonce: `0x${'11'.repeat(32)}`, amount: USDC(1), validBefore: 1000n });
-    expect(await ledger.outstanding(async () => false, 999n)).toBe(USDC(1));
-    expect(await ledger.outstanding(async () => false, 1000n)).toBe(0n);
+    const store = memoryStore();
+    const at = (now: bigint) => new SignedLedger(store, { used: async () => false, spent: async () => 0n, now: () => now });
+    expect(await at(500n).reserve({ payer: bot.address, nonce: `0x${'11'.repeat(32)}`, amount: USDC(1), validBefore: 1000n }, USDC(5))).toBe(true);
+    expect(await at(999n).remaining(USDC(5))).toBe(USDC(4));
+    expect(await at(1000n).remaining(USDC(5))).toBe(USDC(5));
   });
 
   test('if the signed authorization cannot be persisted it is never sent, and the pass stops', async () => {
     const r = reviewer();
     const logs: string[] = [];
-    const broken: ReviewStore = { load: async () => [], save: async () => { throw new Error('disk full'); } };
+    const broken: ReviewStore = { load: async () => ({ state: { signed: [], queue: [] }, version: null }), commit: async () => { throw new Error('kv down'); } };
     const res = await hook(on('5'), { fetch: r.fetch, store: broken, logs });
     expect(r.calls).toEqual([NAMES[0]]);
     expect(res.paid).toBe(0n);
-    expect(logs.join('\n')).toMatch(/could not persist .*not sent/);
+    expect(logs.join('\n')).toMatch(/could not reserve .*not sent/);
   });
 
   test('the ledger cannot be loaded: budget unknown, nothing requested', async () => {
     const r = reviewer();
     const logs: string[] = [];
-    await hook(on('5'), { fetch: r.fetch, store: { load: async () => { throw new Error('kv down'); }, save: async () => {} }, logs });
+    await hook(on('5'), { fetch: r.fetch, store: { load: async () => { throw new Error('kv down'); }, commit: async () => true }, logs });
     expect(r.calls).toEqual([]);
     expect(logs.join('\n')).toMatch(/budget unknown/);
   });
 
-  test('kvStore keeps the ledger in Deno KV (hosted bot)', async () => {
-    const m = new Map<string, unknown>();
-    const kv = { get: async (k: unknown[]) => ({ value: m.get(JSON.stringify(k)) ?? null }), set: async (k: unknown[], v: unknown) => void m.set(JSON.stringify(k), v) };
-    const r = reviewer({ paid: () => Response.json({}, { status: 402 }) });
-    await hook(on('2'), { fetch: r.fetch, store: kvStore(kv) });
-    expect(await new SignedLedger(kvStore(kv)).outstanding(async () => false)).toBe(USDC(1));
+  test('R21: two runners sharing the KV ledger never reserve more than the budget', async () => {
+    const kv = fakeKv();
+    const r = reviewer();
+    const [a, b] = await Promise.all([hook(on('1'), { fetch: r.fetch, store: kvStore(kv) }), hook(on('1'), { fetch: r.fetch, store: kvStore(kv) })]);
+    expect(a.paid + b.paid).toBe(USDC(1));
+    expect(r.calls.filter((c) => c.endsWith('+pay'))).toHaveLength(1);
+    // and directly: ten concurrent reservations of 1 against a budget of 3 (a fresh ledger)
+    const fakeKv2 = fakeKv();
+    const ledger = () => new SignedLedger(kvStore(fakeKv2), { used: async () => false, spent: async () => 0n });
+    const results = await Promise.all(
+      Array.from({ length: 10 }, (_, i) => ledger().reserve({ payer: bot.address, nonce: `0x${i.toString(16).padStart(64, '0')}`, amount: USDC(1), validBefore: 2n ** 40n }, USDC(3))),
+    );
+    expect(results.filter(Boolean)).toHaveLength(3);
+  });
+});
+
+describe('R19 on the signed authorization (I1)', () => {
+  test('a string maxTimeoutSeconds is refused before signing', async () => {
+    for (const over of [{ maxTimeoutSeconds: '600' }, { maxTimeoutSeconds: '60' }, { maxTimeoutSeconds: 1.5 }]) {
+      const r = reviewer({ over });
+      const res = await hook(on('5'), { fetch: r.fetch });
+      expect(r.calls.some((c) => c.endsWith('+pay')), JSON.stringify(over)).toBe(false);
+      expect(res.paid).toBe(0n);
+    }
+  });
+
+  test('a signed authorization whose payee, value, validity or signer differs from what was checked is dropped unsent', async () => {
+    const tampers: ((a: any) => void)[] = [
+      (a) => (a.to = '0x0000000000000000000000000000000000000bad'),
+      (a) => (a.value = (BigInt(a.value) + 1n).toString()),
+      (a) => (a.validBefore = (BigInt(a.validBefore) + 3600n).toString()),
+      (a) => (a.from = '0x0000000000000000000000000000000000000001'),
+    ];
+    for (const tamper of tampers) {
+      const r = reviewer();
+      const store = memoryStore();
+      const logs: string[] = [];
+      const res = await hook(on('5'), { fetch: r.fetch, store, tamper, logs });
+      expect(r.calls.some((c) => c.endsWith('+pay'))).toBe(false);
+      expect(res.paid).toBe(0n);
+      expect((await store.load()).state.signed).toEqual([]);
+      expect(logs.join('\n')).toMatch(/signed authorization does not match/);
+    }
+  });
+
+  test('the ledger records the signed value', async () => {
+    const store = memoryStore();
+    await hook(on('1'), { fetch: reviewer().fetch, store });
+    const [s] = (await store.load()).state.signed;
+    expect(s.amount).toBe(USDC(1));
+    expect(s.payer).toBe(bot.address);
+  });
+});
+
+describe('deadline (M1)', () => {
+  test('the hook stops after its deadline; the rest is queued and requested by the next pass', async () => {
+    const store = memoryStore();
+    const slow = reviewer();
+    const f = (async (u: any, init?: RequestInit) => {
+      await new Promise((r) => setTimeout(r, 40));
+      return slow.fetch(u, init);
+    }) as typeof fetch;
+    const logs: string[] = [];
+    const res = await hook(on('10'), { fetch: f, store, deadlineMs: 60, logs });
+    expect(res.outcomes.filter((o) => o.result === 'deferred').length).toBeGreaterThan(0);
+    expect(logs.join('\n')).toMatch(/deadline .*deferred to the next pass/);
+    const deferred = res.outcomes.filter((o) => o.result === 'deferred').map((o) => o.name);
+    expect((await store.load()).state.queue).toEqual(deferred);
+    // next pass, nothing newly published: the queued releases are requested
+    const next = reviewer();
+    const res2 = await hook(on('10'), { fetch: next.fetch, store, actions: [] });
+    expect(res2.outcomes.map((o) => o.name)).toEqual(deferred);
+    expect((await store.load()).state.queue).toEqual([]);
   });
 });
 
@@ -373,30 +478,39 @@ describe('a whole sync pass', () => {
       REVIEW_ENDPOINT: 'http://127.0.0.1:1',
       REVIEW_BUDGET_USDC_PER_DAY: '5',
       REVIEW_PAY_TO: PAY_TO,
-      REVIEW_STATE_FILE: join(mkdtempSync(join(tmpdir(), 'review-state-')), 'state.json'),
     });
     const logs: string[] = [];
-    const r = await sync(env, (m) => logs.push(m), { apm: async () => ({ packages: [pkg(2)], skips: [] }) });
+    // the hosted bot (mirror/main.ts) passes its KV ledger
+    const r = await sync(env, (m) => logs.push(m), { apm: async () => ({ packages: [pkg(2)], skips: [] }), reviewStore: memoryStore() });
     expect(r.txs.length).toBeGreaterThan(0);
-    expect(r.reviews?.outcomes.map((o) => o.result)).toEqual(['failed']);
+    expect(r.reviews?.outcomes.map((o) => o.result)).toEqual(['failed', 'deferred']);
     expect(logs.some((l) => /^review: v1-0-1\.prysm\.dnp\.dappnode\.blossomlabs\.eth: .*failed/.test(l))).toBe(true);
     expect(logs.some((l) => l.startsWith('sync: 1 packages'))).toBe(true);
 
     // a broken review config is logged and the pass still succeeds
     const bad = (k: string) => (k === 'REVIEW_BUDGET_USDC_PER_DAY' ? 'lots' : env(k));
     const logs2: string[] = [];
-    const r2 = await sync(bad, (m) => logs2.push(m), { apm: async () => ({ packages: [pkg(3)], skips: [] }) });
+    const r2 = await sync(bad, (m) => logs2.push(m), { apm: async () => ({ packages: [pkg(3)], skips: [] }), reviewStore: memoryStore() });
     expect(r2.txs.length).toBeGreaterThan(0);
     expect(logs2.join('\n')).toMatch(/review: off: .*REVIEW_BUDGET_USDC_PER_DAY/);
+
+    // R21: the CLI `sync` (no ledger) never requests reviews, and says so when REVIEW_* is set
+    const logs4: string[] = [];
+    let asked = 0;
+    const r4 = await sync(env, (m) => logs4.push(m), { apm: async () => ({ packages: [pkg(4)], skips: [] }), fetch: (async () => (asked++, new Response('', { status: 500 }))) as any });
+    expect(r4.txs.length).toBeGreaterThan(0);
+    expect(r4.reviews).toBeUndefined();
+    expect(asked).toBe(0);
+    expect(logs4.join('\n')).toMatch(/review: not run: only the hosted bot requests reviews/);
 
     // the bulk import (temporary namespace-admin key) is not the copy bot: no review requests
     const admin = parseAbi(['function setNamespaceAdmin(address account, bool enabled)']);
     await client.waitForTransactionReceipt({ hash: await client.writeContract({ address: controllers.dnp, abi: admin, functionName: 'setNamespaceAdmin', args: [bot.address, true], account: SAFE }) });
     await client.waitForTransactionReceipt({ hash: await client.writeContract({ address: controllers.public, abi: admin, functionName: 'setNamespaceAdmin', args: [bot.address, true], account: SAFE }) });
-    const r3 = await sync(env, () => {}, { bulkImport: true, apm: async () => ({ packages: [pkg(4)], skips: [] }) });
+    const r3 = await sync(env, () => {}, { bulkImport: true, apm: async () => ({ packages: [pkg(5)], skips: [] }), reviewStore: memoryStore() });
     expect(r3.txs.length).toBeGreaterThan(0);
     expect(r3.reviews).toBeUndefined();
     // and with the key still a namespace admin the hosted pass refuses before writing or paying (R18 unchanged)
-    await expect(sync(env, () => {}, { apm: async () => ({ packages: [pkg(5)], skips: [] }) })).rejects.toThrow(/is a namespace admin/);
+    await expect(sync(env, () => {}, { apm: async () => ({ packages: [pkg(6)], skips: [] }), reviewStore: memoryStore() })).rejects.toThrow(/is a namespace admin/);
   }, 120_000);
 });
