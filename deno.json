@@ -1,9 +1,29 @@
 {
   "nodeModulesDir": "auto",
+  "unstable": [
+    "kv",
+    "cron"
+  ],
   "tasks": {
     "gateway": "deno run --env-file=.env --allow-net --allow-env --allow-read gateway/main.ts",
     "check:gateway": "deno check gateway/main.ts",
     "mirror": "deno run --env-file=.env --allow-net --allow-env --allow-read --unstable-cron --unstable-kv mirror/main.ts",
-    "check:mirror": "deno check mirror/main.ts"
+    "check:mirror": "deno check mirror/main.ts",
+    "dev": {
+      "dependencies": [
+        "dev:api",
+        "dev:web"
+      ]
+    },
+    "dev:web": "deno run -A npm:@react-router/dev dev",
+    "dev:api": "deno run --env-file=.env -A --watch api/main.ts",
+    "checkpoint": "deno run --allow-net --allow-env --allow-read --allow-write scripts/checkpoint.ts",
+    "build": "deno task checkpoint && deno run -A npm:@react-router/dev build",
+    "start": "deno run --env-file=.env --allow-net --allow-read --allow-env server.ts",
+    "check:server": "deno check server.ts api/main.ts"
+  },
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "jsxImportSource": "react"
   }
 }

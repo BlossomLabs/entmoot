@@ -15,6 +15,8 @@ The contracts, agents and services behind **Entmoot**: ENS names on Arbitrum res
 | `contracts/src/reviews/` | `ReviewRegistry` (attestations, no admin) and `BountyPool` (USDC, owned by a Safe, writes ERC-8004 feedback) |
 | `contracts/script/` | Deploy scripts, and per-chain config in `chains.json`, `l2names.json`, `reviews.json` |
 | `gateway/` | Stock Unruggable gateway wrapped in Hono. See [gateway/README.md](gateway/README.md) |
+| `app/` | Entmoot web app: package browsing, version details and verified release reads |
+| `api/` | Package index, release routes and read-only Arbitrum RPC proxy |
 | `mirror/` | APM → Arbitrum importer and the hosted sync bot. See [mirror/README.md](mirror/README.md) |
 | `agents/reviewer/` | x402 reviewer service. See [agents/reviewer/README.md](agents/reviewer/README.md) |
 | `agents/hunter/` | Bug-hunter agent: watches attestations, re-scans covered releases, files claims (dry run by default) |
@@ -38,6 +40,8 @@ Requires [Foundry](https://getfoundry.sh) and [Bun](https://bun.sh). The reviewe
 | `bun run test:contracts` | Foundry tests |
 | `bun run test:e2e` / `test:mainnet` | End-to-end on local chains / against mainnet forks |
 | `bun run test:gateway` / `test:mirror` / `test:reviews` / `test:agents` | Component suites |
+| `bun run test:api` / `test:app` / `test:scripts` | API, app and checkpoint-script suites |
+| `deno task dev` / `build` / `start` | Develop, build or serve the Entmoot app |
 | `bun run gateway` or `deno task gateway` | Run a gateway |
 | `bun run mirror:import plan` | Plan the APM import. `deno task mirror` runs the hosted sync |
 | `bun run reviewer` | Run the reviewer agent |
