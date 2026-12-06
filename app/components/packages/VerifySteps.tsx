@@ -12,8 +12,8 @@ const STEPS: Record<VerifyStep['id'], { title: string; body: string }> = {
     body: 'The resolver on Ethereum checked an Arbitrum storage proof for this name’s contenthash and text records. A wrong proof fails, so the gateway that fetched it can’t lie.',
   },
   ipfs: {
-    title: 'Files match the IPFS address',
-    body: 'The release’s files were fetched from IPFS and hashed against its content address, so a wrong file can’t pass.',
+    title: 'File list and manifest match IPFS',
+    body: 'The release’s file list and manifest were fetched from IPFS and checked against their content addresses. Downloaded files are checked as they arrive.',
   },
 };
 
@@ -49,7 +49,19 @@ export default function VerifySteps({ steps, error }: { steps: VerifyStep[]; err
       {failure && <CouldNotVerify detail={failure} />}
       <ol className="m-0 flex list-none flex-col gap-3 p-0">
         {steps.map((s) => {
-          const st = STATUS[s.status === 'pending' && failure ? 'skipped' : s.status];
+          const skipped = s.status === 'pending' && !!failure;
+          const st = STATUS[skipped ? 'skipped' : s.status];
+          let { title, body } = STEPS[s.id];
+          if (s.id === 'proof' && s.status !== 'ok') {
+            title = 'Storage proof verification';
+            body = 'The resolver on Ethereum must verify an Arbitrum storage proof for this name’s contenthash and text records before they can be used.';
+          }
+          if (s.id === 'ipfs' && s.status !== 'ok') {
+            title = 'IPFS file verification';
+            body = skipped
+              ? 'IPFS checking has not started: the release lookup did not return a verified IPFS address. See the lookup result above.'
+              : 'The release’s file list and manifest must be fetched from IPFS and checked against the verified content address before downloads are available.';
+          }
           return (
             <li key={s.id} data-testid={`step-${s.id}`} className="grid grid-cols-[40px_minmax(0,1fr)] gap-3.5 rounded-xl bg-bg p-4">
               <span aria-hidden="true" className={`flex h-9 w-9 items-center justify-center rounded-full font-bold ${st.className}`}>
@@ -57,14 +69,10 @@ export default function VerifySteps({ steps, error }: { steps: VerifyStep[]; err
               </span>
               <span className="flex flex-col gap-1">
                 <span className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-                  <strong className="text-[15px]">{s.id === 'proof' && s.status !== 'ok' ? 'Storage proof verification' : STEPS[s.id].title}</strong>
+                  <strong className="text-[15px]">{title}</strong>
                   <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${st.className}`}>{st.text}</span>
                 </span>
-                <span className="text-sm leading-normal text-muted">
-                  {s.id === 'proof' && s.status !== 'ok'
-                    ? 'The resolver on Ethereum must verify an Arbitrum storage proof for this name’s contenthash and text records before they can be used.'
-                    : STEPS[s.id].body}
-                </span>
+                <span className="text-sm leading-normal text-muted">{body}</span>
                 {s.status === 'failed' && s.detail && <span className="break-words text-sm text-[#B42318] dark:text-[#FF9C94]">{s.detail}</span>}
               </span>
             </li>
