@@ -15,6 +15,18 @@ import { releaseCid } from './ipfs.ts';
 import { NotFound, type PackageControllers, type Subject, parseContenthash, resolveName } from './resolve.ts';
 
 export const NETWORK = 'eip155:42161';
+
+/**
+ * Fails fast when the configured facilitator's `/supported` (read by `x402.initialize()`) does not list the x402 v2
+ * `exact` scheme on Arbitrum One: every payment would otherwise be refused at verification.
+ */
+export function assertFacilitatorSupportsNetwork(x402: x402ResourceServer): void {
+  if (!x402.getSupportedKind(2, NETWORK, 'exact')) {
+    throw new Error(
+      `the x402 facilitator does not list the x402 v2 "exact" scheme on ${NETWORK} in its /supported answer; payments for reviews could not be verified or settled. Use a facilitator that supports Arbitrum One (X402_FACILITATOR_URL) — see docs/reviews-runbook.md step 5`,
+    );
+  }
+}
 export const USDC: Address = '0xaf88d065e77c8cC2239327C5EDb3A432268e5831';
 
 export type AppConfig = {

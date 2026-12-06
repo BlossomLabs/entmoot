@@ -72,6 +72,14 @@ Reviewer (a small VM or container host; it unpacks image archives and runs syft 
 
 Run one instance only (the job store is a local file). Check `GET /` returns the agentId, `eip155:42161`, the price and `payTo` = the agent wallet.
 
+**x402 facilitator on Arbitrum One (checked 2026-12-06: not determined).** Reviews are paid with the x402 `exact` scheme on `eip155:42161`; the facilitator must list that pair in its `/supported` answer. A read-only check without keys was not possible: Coinbase's hosted facilitator answers `GET https://api.cdp.coinbase.com/platform/v2/x402/supported` with `401 Unauthorized` (its `/supported` needs CDP auth headers), and the CDP network-support docs page could not be read during the check. Do not assume support: confirm it before step 7, either in the CDP x402 docs (network support page) or by starting the reviewer with the real CDP keys and no payment involved. At startup the reviewer reads the facilitator's `/supported` (authenticated with the CDP keys) and **refuses to start** with `the x402 facilitator does not list the x402 v2 "exact" scheme on eip155:42161 …` if the pair is missing; a clean start (the `listening on` line) is the confirmation. For a facilitator with a public `/supported` (set as `X402_FACILITATOR_URL`), the same check by hand:
+
+```sh
+curl -s "$X402_FACILITATOR_URL/supported" | jq -e '.kinds[] | select(.x402Version == 2 and .scheme == "exact" and .network == "eip155:42161")'
+```
+
+(exit status 0 and one printed kind = supported). Never test it with a real payment. If Coinbase's facilitator does not support Arbitrum One, set `X402_FACILITATOR_URL` to one that does and re-run the check.
+
 **Before turning on the copy bot's budget, dry-run the verdict policy (ruling R22) on 2–3 real mirrored releases.** On the reviewer host (syft, grype and xz on `PATH`; no agent key, CDP keys or RPC needed; `ANTHROPIC_API_KEY` optional — without it the model review is skipped and the report says so):
 
 ```sh

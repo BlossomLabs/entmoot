@@ -23,7 +23,7 @@ import { type Abi, type Address, type Hex, bytesToHex, createTestClient, http, k
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { arbitrum } from 'viem/chains';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { createApp } from '../../../agents/reviewer/app.ts';
+import { assertFacilitatorSupportsNetwork, createApp } from '../../../agents/reviewer/app.ts';
 import { dryRunReview } from '../../../agents/reviewer/dryrun.ts';
 import { decodePaymentSignatureHeader } from '@x402/core/http';
 import { fetchRelease } from '../../../agents/reviewer/ipfs.ts';
@@ -361,6 +361,26 @@ describe('name parsing', () => {
     for (const bad of ['prysm.dnp.dappnode.blossomlabs.eth', 'v1.prysm.other.dappnode.blossomlabs.eth', 'v1.prysm.dnp.dappnode.eth', 'a.b.v1.prysm.dnp.dappnode.blossomlabs.eth', 'v1.pr_ysm.dnp.dappnode.blossomlabs.eth']) {
       expect(parseName(bad)).toBeUndefined();
     }
+  });
+});
+
+describe('startup check of the x402 facilitator', () => {
+  const facilitatorListing = async (kinds: unknown[]) => {
+    const app = new Hono();
+    app.get('/supported', (c) => c.json({ kinds, extensions: [], signers: {} }));
+    const port = await freePort();
+    servers.push(serve({ fetch: app.fetch, port, hostname: '127.0.0.1' }));
+    const x402 = new x402ResourceServer(new HTTPFacilitatorClient({ url: `http://127.0.0.1:${port}` })).register('eip155:42161', new ExactEvmScheme());
+    await x402.initialize();
+    return x402;
+  };
+  it('refuses to start when the facilitator does not list exact on eip155:42161', async () => {
+    const x402 = await facilitatorListing([{ x402Version: 2, scheme: 'exact', network: 'eip155:8453' }]);
+    expect(() => assertFacilitatorSupportsNetwork(x402)).toThrow(/facilitator does not list the x402 v2 "exact" scheme on eip155:42161/);
+  });
+  it('accepts a facilitator that lists it', async () => {
+    const x402 = await facilitatorListing([{ x402Version: 2, scheme: 'exact', network: 'eip155:42161' }]);
+    expect(() => assertFacilitatorSupportsNetwork(x402)).not.toThrow();
   });
 });
 

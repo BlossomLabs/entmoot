@@ -11,7 +11,7 @@ import { type Address, type Hex, createWalletClient, http, isAddress, parseAbi, 
 import { privateKeyToAccount } from 'viem/accounts';
 import { arbitrum } from 'viem/chains';
 import { redact } from '../../gateway/app.ts';
-import { NETWORK, createApp } from './app.ts';
+import { NETWORK, assertFacilitatorSupportsNetwork, createApp } from './app.ts';
 import { defaultRun } from './checks/vulns.ts';
 import { dryRunReview } from './dryrun.ts';
 import { DEFAULT_GATEWAY, DEFAULT_MAX_BYTES } from './ipfs.ts';
@@ -84,6 +84,7 @@ async function main() {
   const facilitator = new HTTPFacilitatorClient({ ...cdp, ...(env.X402_FACILITATOR_URL ? { url: env.X402_FACILITATOR_URL } : {}) });
   const x402 = new x402ResourceServer(facilitator).register(NETWORK, new ExactEvmScheme());
   await x402.initialize();
+  assertFacilitatorSupportsNetwork(x402);
 
   const dataDir = env.DATA_DIR ?? '.';
   const { app } = createApp({
