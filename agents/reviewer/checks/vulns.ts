@@ -36,6 +36,17 @@ async function osvRecord(id: string, deps: VulnDeps, cache: Map<string, any>): P
   return rec;
 }
 
+/**
+ * Report severity from the scanner's (ruling R22): Critical/High → high, Medium → low (listed, not a problem),
+ * Low/Negligible/Unknown or none → info. Only advisories published before the cutoff with a fix reach this.
+ */
+export function vulnSeverity(scanner: unknown): Finding['severity'] {
+  const s = String(scanner ?? '').trim().toLowerCase();
+  if (s === 'critical' || s === 'high') return 'high';
+  if (s === 'medium') return 'low';
+  return 'info';
+}
+
 const osvFixed = (rec: any): string[] =>
   (rec?.affected ?? []).flatMap((a: any) => (a.ranges ?? []).flatMap((r: any) => (r.events ?? []).map((e: any) => e.fixed))).filter(Boolean);
 
@@ -71,7 +82,7 @@ async function scanImage(a: ImageArchive, at: Date, deps: VulnDeps, cache: Map<s
       if (!(published < at) || !fixed.length) continue;
       out.push({
         check: 'vulns',
-        severity: 'high',
+        severity: vulnSeverity(m.vulnerability?.severity),
         title: `${id} in ${pkg}`,
         detail: `Published ${published.toISOString().slice(0, 10)}, before the review. Fixed in ${fixed.join(', ')}. Scanner severity: ${m.vulnerability?.severity ?? 'unknown'}.`,
         file: a.name,
@@ -85,7 +96,7 @@ async function scanImage(a: ImageArchive, at: Date, deps: VulnDeps, cache: Map<s
 
 /**
  * syft then grype on every image archive. Keeps vulnerabilities whose OSV record was published before `at` and
- * that have a fixed version. A scanner or OSV failure throws: a failed scan must not read as a clean one.
+ * that have a fixed version, at the severity `vulnSeverity` maps the scanner's to. A scanner or OSV failure throws: a failed scan must not read as a clean one.
  */
 export async function checkVulns(r: Release, at: Date, deps: VulnDeps): Promise<Finding[]> {
   const cache = new Map<string, any>();

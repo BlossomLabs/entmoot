@@ -222,12 +222,14 @@ describe('hunter', () => {
   });
 
   it('ignores info findings and severities the pool does not pay (medium cap 0)', async () => {
-    const { block } = await attested(APPROVED);
+    const { contenthash, block } = await attested(APPROVED);
     const info: Finding = { check: 'vulns', severity: 'info', title: 'unverified', detail: 'x' };
     const med: Finding = { check: 'secrets', severity: 'medium', title: 'weak', detail: 'x' };
+    const low: Finding = { check: 'vulns', severity: 'low', title: 'CVE-2020-0002 in libmed 1.0', detail: 'x' };
     const before = await claimCount();
-    await scanOnce(deps({ live: true, checkVulns: async () => [info], checkSecrets: async () => [med] }).d, block);
+    const res = await scanOnce(deps({ live: true, checkVulns: async () => [info, low], checkSecrets: async () => [med] }).d, block);
     expect(await claimCount()).toBe(before);
+    expect(res.find((r) => r.releaseHash === releaseHash(contenthash))?.action).toBe('clean');
   });
 
   it.each([

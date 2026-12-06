@@ -93,6 +93,13 @@ function pemBody(mid: string): boolean {
   return rest.every((l) => PEM_BODY.test(l)) && rest.join('').replace(/[^A-Za-z0-9+/=]/g, '').length >= 64;
 }
 
+/** Source-file extensions where a bare PEM header is a parser or test constant (ruling R22). */
+const SOURCE_EXT = /\.(?:py|js|go|rs|c|h|java|rb)$/i;
+/** Directories where language runtimes and package managers install library code and its docs (ruling R22). */
+const LIBRARY_DIR = /(?:^|\/)(?:node_modules|site-packages|dist-packages|vendor|gems|usr\/(?:local\/)?lib|usr\/share|usr\/include)\//;
+/** Whether a BEGIN line without a key body at `path` is a library's header literal rather than a possible key. */
+export const headerLiteralPath = (path: string): boolean => SOURCE_EXT.test(path) || LIBRARY_DIR.test(path);
+
 type PemHit = { start: number; end: number; complete: boolean };
 /**
  * PEM private keys in `text`: a complete one has BEGIN, a valid body and the matching END within PEM_MAX_SPAN; a
@@ -172,7 +179,11 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
       line += bytes.subarray(0, Math.min(WINDOW, bytesRead)).reduce((n, c) => n + (c === 10 ? 1 : 0), 0);
     }
     // A BEGIN line with no complete key in a text file: maybe a key in a form not recognised. Never for binaries.
-    if (!binary && !completeKey && incompleteAt !== undefined) add('Possible private key (incomplete)', 'medium', `A private key BEGIN line at line ${incompleteAt} has no complete key after it (value not shown).`);
+    // In library source and library paths it is a parser or test constant: listed as info (ruling R22).
+    if (!binary && !completeKey && incompleteAt !== undefined) {
+      if (headerLiteralPath(hint.path)) add('Private key header (no key body)', 'info', `A private key BEGIN line at line ${incompleteAt} with no key body after it, in library source; usually a parser or test constant (value not shown).`);
+      else add('Possible private key (incomplete)', 'medium', `A private key BEGIN line at line ${incompleteAt} has no complete key after it (value not shown).`);
+    }
   } finally {
     await fh.close();
   }
