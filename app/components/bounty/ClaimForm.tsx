@@ -377,6 +377,18 @@ function ClaimPanel({ contenthash, stale }: { contenthash: Hex; stale: boolean }
     }
   }
 
+  // the salt exists only on this page until the receipt is downloaded: ask before the tab is closed or reloaded
+  const unsaved = phase.k === 'sent' && !downloaded;
+  useEffect(() => {
+    if (!unsaved) return;
+    const guard = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = ''; // older browsers
+    };
+    window.addEventListener('beforeunload', guard);
+    return () => window.removeEventListener('beforeunload', guard);
+  }, [unsaved]);
+
   function startOver() {
     onText('');
     removeFile();

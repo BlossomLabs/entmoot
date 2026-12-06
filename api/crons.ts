@@ -50,7 +50,7 @@ export function registerCrons(cron: CronFn, d: { env: Env; kv: KvLike; jobs?: Cr
           const timer = setInterval(() => {
             lease.renew().then(
               (ok) => ok || log(`${c.name}: lease lost while running`),
-              () => {},
+              (e) => log(`${c.name}: lease renewal failed: ${redact(String((e as Error)?.message ?? e), secretsOf(env))}`),
             );
           }, c.leaseMs / 3);
           try {

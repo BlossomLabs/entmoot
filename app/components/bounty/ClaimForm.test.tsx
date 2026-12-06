@@ -166,6 +166,23 @@ describe('ClaimForm', () => {
     expect(screen.getByLabelText('Your report')).toHaveValue('');
   });
 
+  it('guards leaving the page while the sent claim\'s receipt is not downloaded', async () => {
+    stubDownload();
+    const leave = () => {
+      const e = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(e);
+      return e.defaultPrevented;
+    };
+    open();
+    await writeReport();
+    expect(leave()).toBe(false); // nothing sent yet
+    fireEvent.click(await filed());
+    await screen.findByRole('button', { name: 'Download claim receipt' });
+    expect(leave()).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Download claim receipt' }));
+    expect(leave()).toBe(false);
+  });
+
   it('revokes the receipt download URL only after a delay, not while the download starts', async () => {
     const revoke = vi.fn();
     stubDownload(undefined, revoke);

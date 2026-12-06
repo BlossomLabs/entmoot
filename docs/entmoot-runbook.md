@@ -46,7 +46,7 @@ This covers packages-runbook step 2 and reviews-runbook steps 2 and 3.1 (caps). 
 
 The verifier's gateway URL is frozen, so the app **must** be served at `https://entmoot.blossom.deno.net`, and the gateway answers at exactly `/arb`. Until it does, no `*.dappnode.blossomlabs.eth` name resolves on Ethereum.
 
-- Build: `deno task build`. It fetches a fresh finalized beacon checkpoint (Colibri's trust anchor), then builds the site into `build/client`. Entrypoint: `server.ts`. KV and cron are enabled in `deno.json` (`unstable: kv, cron`).
+- Build: `deno task build`. It fetches a fresh finalized beacon checkpoint (Colibri's trust anchor), then builds the site into `build/client`. **Rebuild and redeploy within 14 days before the demo**: the app warns once the baked checkpoint is older than 14 days (`CHECKPOINT_MAX_AGE_DAYS`), so a build from earlier would show that warning on stage. The smoke checklist below runs on that fresh build. Entrypoint: `server.ts`. KV and cron are enabled in `deno.json` (`unstable: kv, cron`).
 - Start with the copy bot off: leave `MIRROR_KEY` unset. The `apm-mirror` cron then logs `apm-mirror: disabled (MIRROR_KEY is not set)` and does nothing.
 
 **Build-time variables** (they end up in the public bundle, so only public values belong here):
@@ -137,7 +137,7 @@ Test in a supported browser (below), against `https://entmoot.blossom.deno.net`.
 - **Reviewers `/reviewers`:** the agent, its ERC-8004 identity, its reputation summary and recent reviews.
 - **Bounty `/bounty`:** pool balance 50 USDC and caps 30/10/3. The verified `security-contact` shows (after step 7). Open and settled claims are listed.
 - **(a) Real wallet on the wrong chain (deferred from review):** MetaMask on **Ethereum mainnet**. Open the Request a review page and the Bounty claim form. Both must offer "Switch to Arbitrum One" and must not ask MetaMask to sign anything (no signature or transaction prompt) until you have switched.
-- **(b) Claim simulate and send from a real wallet (deferred from review):** on Arbitrum One, pick a release with **no** covered review. The form says "Not covered — a claim would revert" and filing is disabled. On a covered release (after step 6), file a short demo report. The simulation runs first, then the wallet asks for exactly `claim(releaseHash, evidenceHash)` on the `BountyPool`. After sending, the Arbiscan link opens. "Download claim receipt" saves a JSON with `releaseHash`, `claimant`, `salt`, `reportHash`, `evidenceHash`, `chainId`, `pool` and `txHash`. "File another claim" warns while the receipt has not been downloaded.
+- **(b) Claim simulate and send from a real wallet (deferred from review):** on Arbitrum One, pick a release with **no** covered review. The form says "Not covered — a claim would revert" and filing is disabled. On a covered release (after step 6), file a short demo report. The simulation runs first, then the wallet asks for exactly `claim(releaseHash, evidenceHash)` on the `BountyPool`. After sending, the Arbiscan link opens. "Download claim receipt" saves a JSON with `releaseHash`, `claimant`, `salt`, `reportHash`, `evidenceHash`, `chainId`, `pool` and `txHash`. "File another claim" warns while the receipt has not been downloaded, and so does closing or reloading the tab.
 - **Colibri state across a rebuild with a new checkpoint (R5):** open a Version page and let it verify. In DevTools, Application, Cache Storage, note the one `colibri-…` cache. Rebuild and redeploy (`deno task build` fetches a newer checkpoint), then hard-reload the same page. Expect exactly one `colibri-…` cache with a **different** name (the old one and any `colibri-storage` are deleted), and the page verifies again with **Verified** labels and no errors in the console.
 
 ## Bug-claim procedure
@@ -145,9 +145,9 @@ Test in a supported browser (below), against `https://entmoot.blossom.deno.net`.
 The full procedure, with every command, is [reviews-runbook step 7](reviews-runbook.md#7-demo-script) items 4–6. In short:
 
 1. **File first.** Use the Bounty page, or the hunter (`agents/hunter`), or `cast` by hand. Only `evidenceHash = keccak256(abi.encode(claimant, salt, keccak256(report)))` goes on chain (ruling R17). The commitment binds the claimant and a fresh random salt, so a copied hash or report can't be claimed by anyone else.
-2. **Keep the receipt.** The Bounty page offers it as a download, with the tx hash. The hunter writes `agents/hunter/out/<releaseHash>.<evidenceHash>.claim.json` and never overwrites one. Without the salt the claim can't be checked.
+2. **Keep the receipt.** The Bounty page offers it as a download, with the tx hash. The hunter writes the report and the receipt as `agents/hunter/out/<releaseHash>.<evidenceHash>.md` and `….claim.json`, and never overwrites either, so a receipt always matches its report. Without the salt the claim can't be checked.
 3. **Then send** the report and the receipt privately to the `security-contact`.
-4. **The pool owner checks** that `cast keccak $(cast abi-encode "f(address,bytes32,bytes32)" <claimant> <salt> $(cast keccak < report.md))` equals the claim's on-chain `evidenceHash`, then accepts or rejects. Among several valid claims for the same bug, the **earliest valid `filedAt` wins**.
+4. **The pool owner checks** that `cast keccak $(cast abi-encode "f(address,bytes32,bytes32)" <claimant> <salt> $(bun scripts/report-hash.ts report.md))` equals the claim's on-chain `evidenceHash`, then accepts or rejects. `scripts/report-hash.ts` hashes the file's raw bytes, whatever their size or content. Never use `cast keccak < report.md`: it reads a file that starts with `0x` as hex. For a file up to about 60 KiB, `cast keccak 0x$(xxd -p report.md | tr -d '\n')` gives the same hash. Among several valid claims for the same bug, the **earliest valid `filedAt` wins**.
 
 ## Browser support
 

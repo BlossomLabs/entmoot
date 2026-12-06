@@ -78,6 +78,51 @@ describe('server crons', () => {
     });
   }
 
+  it('redacts the raw MIRROR_KEY and an RPC value that is not a URL (only the secrets list can catch them)', async () => {
+    const rpc = 'arb-node.internal:8545/k/SECRETKEY'; // no scheme: the URL pattern in redact() does not match it
+    const { run, logs } = setup(
+      { ...MIRROR_ENV, RPC_URL_ARB: rpc },
+      { mirror: vi.fn(async () => { throw new Error(`signer ${MIRROR_ENV.MIRROR_KEY} refused by ${rpc}`); }) },
+    );
+    await run('apm-mirror');
+    const out = logs.join('\n');
+    expect(out).toMatch(/apm-mirror: failed: signer .* refused by/);
+    expect(out).not.toContain('SECRETKEY');
+    expect(out).not.toContain(MIRROR_ENV.MIRROR_KEY.slice(2));
+  });
+
+  it('renews the lease while a long job runs, and logs a failed renewal', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    try {
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      const { run, kv, logs } = setup({}, { reviewIndex: vi.fn(() => held) });
+      const leaseMs = CRONS.find((c) => c.name === 'review-index')!.leaseMs;
+      const first = run('review-index');
+      await vi.waitFor(async () => expect((await kv.get(cronLeaseKey('review-index'))).versionstamp).not.toBeNull());
+      const before = (await kv.get(cronLeaseKey('review-index'))).versionstamp;
+      await vi.advanceTimersByTimeAsync(leaseMs / 3);
+      const after = (await kv.get(cronLeaseKey('review-index'))).versionstamp;
+      expect(after).not.toBe(before); // renewed
+      // past the original ttl the lease is still held, thanks to the renewals
+      await vi.advanceTimersByTimeAsync(leaseMs);
+      expect((await kv.get(cronLeaseKey('review-index'))).value).not.toBeNull();
+      // a renewal that throws is logged, not swallowed
+      const atomic = kv.atomic.bind(kv);
+      kv.atomic = () => {
+        const a = atomic();
+        return { ...a, check: () => ({ set: () => ({ commit: async () => { throw new Error('kv unavailable'); } }) }) } as any;
+      };
+      await vi.advanceTimersByTimeAsync(leaseMs / 3);
+      expect(logs.join('\n')).toMatch(/review-index: lease renewal failed: kv unavailable/);
+      kv.atomic = atomic;
+      release();
+      await first;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a failing job is logged with secrets redacted and never throws out of the cron', async () => {
     const url = 'https://arb.example/rpc?dkey=SECRETKEY';
     const { run, logs } = setup(
