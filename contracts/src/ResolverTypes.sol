@@ -8,15 +8,23 @@ struct Chain {
     IGatewayVerifier verifier;
 }
 
-/// @dev `verifier == 0` means the chain default. Stored `l2Registry == 0` means no config.
-///      A stored config is effective only while `setBy` can still redirect its name
+/// @dev Serves the configured name and (with `wildcard`) the names below it from an ENSv2 tree on L2.
+///      `rootRegistry`: the tree root (`PermissionedRegistry`) holding the labels directly below the
+///      configured name; stored `rootRegistry == 0` means no config.
+///      `apexResolver`: resolver holding the configured name's own records (0 = it has none).
+///      `l2BaseName`: DNS-encoded name the tree's records are keyed under on L2; a name
+///      `<labels>.<configured name>` reads the L2 node `namehash(<labels>.<l2BaseName>)`.
+///      `verifier == 0` means the chain default.
+///      A stored config is effective only while `setter` can still redirect its name
 ///      (ENSv2Auth.canRedirect); otherwise lookups treat it as absent.
 struct Config {
     uint64 chainKey;
+    address rootRegistry;
+    address apexResolver;
+    bytes l2BaseName;
     bool wildcard;
-    address l2Registry;
     IGatewayVerifier verifier;
-    address setBy;
+    address setter;
 }
 
 /// @dev A single record lookup decoded from resolver calldata.
@@ -88,7 +96,10 @@ error InvalidChain(uint256 index);
 error NoConfig(bytes name);
 error ZeroRegistry();
 error UnsupportedResolverProfile(bytes4 selector);
-error BaseNodeMismatch(bytes32 baseNode);
+error InvalidBaseName();
+/// @dev A lookup answered with an L1 time (`l1Now`, the build-time `block.timestamp`) in the future or
+///      older than `UnruggableEnsResolver.MAX_LOOKUP_AGE`.
+error LookupTimeOutOfRange(uint64 l1Now);
 error TooManyRecords();
 error InvalidRecordRef();
 error InvalidOverrideValue();
@@ -101,7 +112,9 @@ event ConfigSet(
     bytes32 indexed node,
     bytes name,
     uint64 chainKey,
-    address l2Registry,
+    address rootRegistry,
+    address apexResolver,
+    bytes l2BaseName,
     bool wildcard,
     address verifier
 );

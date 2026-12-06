@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
+pragma solidity ^0.8.24;
 
-import {NameCoder} from "@ens/contracts/utils/NameCoder.sol";
 import {IAddrResolver} from "@ens/contracts/resolvers/profiles/IAddrResolver.sol";
 import {ITextResolver} from "@ens/contracts/resolvers/profiles/ITextResolver.sol";
 import {IContentHashResolver} from "@ens/contracts/resolvers/profiles/IContentHashResolver.sol";
@@ -9,11 +8,8 @@ import {IMulticallable} from "@ens/contracts/resolvers/IMulticallable.sol";
 import {IGatewayVerifier} from "@unruggable/gateways/IGatewayVerifier.sol";
 import {IGatewayProtocol} from "@unruggable/gateways/IGatewayProtocol.sol";
 import {GatewayRequest} from "@unruggable/gateways/GatewayRequest.sol";
-import {GatewayFetchTarget, OffchainLookup} from "@unruggable/gateways/GatewayFetchTarget.sol";
-import {UnruggableDurinResolver} from "../src/UnruggableDurinResolver.sol";
-import {DurinRequests} from "../src/DurinRequests.sol";
+import {EnsV2Requests} from "../src/EnsV2Requests.sol";
 import {
-    Chain as ResolverChain,
     Kind,
     Query,
     RecordKind,
@@ -28,49 +24,21 @@ import {
     NotCovered,
     InvalidRecordRef,
     InvalidOverrideValue,
-    BaseNodeMismatch,
     OverrideSet,
     OverrideCleared
 } from "../src/ResolverTypes.sol";
 import {RegistryRolesLib} from "@ensv2/registry/libraries/RegistryRolesLib.sol";
-import {ENSv2Fixture} from "./helpers/ENSv2Fixture.sol";
+import {EnsResolverFixture} from "./helpers/EnsResolverFixture.sol";
 
-contract OverridesTest is ENSv2Fixture {
-    address alice = makeAddr("alice");
-    address bob = makeAddr("bob");
-    address carol = makeAddr("carol");
-    address l2Reg = makeAddr("l2Reg");
-    IGatewayVerifier verifier = IGatewayVerifier(makeAddr("verifier"));
-    UnruggableDurinResolver r;
-
-    bytes constant LATEST_CTX = hex"c0ffee";
+contract OverridesTest is EnsResolverFixture {
     bytes constant PROOF = hex"beef";
-    string constant BOB = "bob.example.eth";
 
     function setUp() public {
-        setUpENSv2();
-        registerEth("example", alice);
-        ResolverChain[] memory cs = new ResolverChain[](1);
-        cs[0] = ResolverChain(10, verifier);
-        r = new UnruggableDurinResolver(root, cs);
-        vm.etch(address(verifier), hex"00");
-        string[] memory urls = new string[](1);
-        urls[0] = "https://default.gw";
-        vm.mockCall(address(verifier), abi.encodeCall(IGatewayVerifier.getLatestContext, ()), abi.encode(LATEST_CTX));
-        vm.mockCall(address(verifier), abi.encodeCall(IGatewayVerifier.gatewayURLs, ()), abi.encode(urls));
-        vm.prank(alice);
-        r.setConfig(_enc("example.eth"), 0, l2Reg, true, IGatewayVerifier(address(0)));
+        setUpResolver();
+        _config("example.eth", true);
     }
 
     // ------------------------------------------------------------------ helpers
-
-    function _enc(string memory n) internal pure returns (bytes memory) {
-        return NameCoder.encode(n);
-    }
-
-    function _node(string memory n) internal pure returns (bytes32) {
-        return NameCoder.namehash(NameCoder.encode(n), 0);
-    }
 
     function _text(string memory key) internal pure returns (RecordRef memory) {
         return RecordRef(RecordKind.TEXT, 0, key);
@@ -99,37 +67,13 @@ contract OverridesTest is ENSv2Fixture {
         r.setOverrides(_enc(BOB), _one(ref, value), _exp());
     }
 
-    /// @dev Mocks a holder proof result: [baseNode, owner word].
-    function _mockOwner(bytes32 baseNode, address owner) internal {
-        bytes[] memory values = new bytes[](2);
-        values[0] = abi.encode(baseNode);
-        values[1] = abi.encode(owner);
-        vm.mockCall(
-            address(verifier),
-            abi.encodeWithSelector(IGatewayVerifier.getStorageValues.selector),
-            abi.encode(values, uint8(0))
-        );
-    }
-
     function _bobSets(RecordRef memory ref, bytes memory value) internal {
-        _mockOwner(_node("example.eth"), bob);
         vm.prank(bob);
         r.setOverridesAsHolder(_enc(BOB), _one(ref, value), _exp(), PROOF);
     }
 
-    function _expectLookup(bytes memory name, bytes memory data) internal returns (bytes memory carry, bytes memory callData) {
-        try r.resolve(name, data) returns (bytes memory) {
-            revert("expected OffchainLookup");
-        } catch (bytes memory err) {
-            assertEq(bytes4(err), OffchainLookup.selector);
-            bytes memory args = new bytes(err.length - 4);
-            for (uint256 i; i < args.length; ++i) {
-                args[i] = err[i + 4];
-            }
-            bytes memory extra;
-            (,, callData,, extra) = abi.decode(args, (address, string[], bytes, bytes4, bytes));
-            carry = abi.decode(extra, (GatewayFetchTarget.Session)).carry;
-        }
+    function _expectLookup(bytes memory name, bytes memory data) internal view {
+        _captureLookup(name, data);
     }
 
     // ------------------------------------------------------------------ tests
@@ -180,7 +124,6 @@ contract OverridesTest is ENSv2Fixture {
         r.setOverrides(_enc(BOB), _one(_text("url"), "x"), nowTs + 7 days);
         vm.stopPrank();
         // holder path is bounded the same way
-        _mockOwner(_node("example.eth"), bob);
         vm.prank(bob);
         vm.expectRevert(abi.encodeWithSelector(InvalidExpiry.selector, tooLate));
         r.setOverridesAsHolder(_enc(BOB), _one(_text("k"), "x"), tooLate, PROOF);
@@ -227,20 +170,20 @@ contract OverridesTest is ENSv2Fixture {
         assertEq(uint8(r.getOverride(_node(BOB), _text("url")).origin), uint8(Origin.NONE));
     }
 
-    function test_holderPathRejectsBadBaseNode() public {
-        bytes32 bad = _node("other.eth");
-        _mockOwner(bad, bob);
+    /// @dev The holder is proven in the configured tree: a name nobody holds there, and the configured
+    ///      name itself (no token in the tree), have no holder.
+    function test_holderPathNoHolder() public {
         vm.prank(bob);
-        vm.expectRevert(abi.encodeWithSelector(BaseNodeMismatch.selector, bad));
-        r.setOverridesAsHolder(_enc(BOB), _one(_text("url"), "x"), _exp(), PROOF);
+        vm.expectRevert(abi.encodeWithSelector(NotHolder.selector, address(0)));
+        r.setOverridesAsHolder(_enc("nope.example.eth"), _one(_text("url"), "x"), _exp(), PROOF);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(NotHolder.selector, address(0)));
+        r.setOverridesAsHolder(_enc("example.eth"), _one(_text("url"), "x"), _exp(), PROOF);
     }
 
     function test_holderPathUsesLatestContext() public {
-        _mockOwner(_node("example.eth"), bob);
-        GatewayRequest memory req = DurinRequests.forOwner(l2Reg, _node(BOB));
-        vm.expectCall(
-            address(verifier), abi.encodeCall(IGatewayVerifier.getStorageValues, (LATEST_CTX, req, PROOF))
-        );
+        GatewayRequest memory req = EnsV2Requests.forHolder(_tree(), hex"03626f62", uint64(block.timestamp));
+        vm.expectCall(address(verifier), abi.encodeCall(IGatewayVerifier.getStorageValues, (CTX, req, PROOF)));
         vm.prank(bob);
         r.setOverridesAsHolder(_enc(BOB), _one(_text("url"), "x"), _exp(), PROOF);
 
@@ -253,7 +196,6 @@ contract OverridesTest is ENSv2Fixture {
 
     function test_holderCannotOverwriteEnsv2Override() public {
         _aliceSets(_text("url"), bytes("alice"));
-        _mockOwner(_node("example.eth"), bob);
         bytes32 key = r.recordKey(_text("url"));
         vm.prank(bob);
         vm.expectRevert(abi.encodeWithSelector(OverrideLocked.selector, key));
@@ -268,7 +210,6 @@ contract OverridesTest is ENSv2Fixture {
 
     function test_holderCannotClearEnsv2Override() public {
         _aliceSets(_text("url"), bytes("alice"));
-        _mockOwner(_node("example.eth"), bob);
         bytes32 key = r.recordKey(_text("url"));
         vm.prank(bob);
         vm.expectRevert(abi.encodeWithSelector(OverrideLocked.selector, key));
@@ -296,7 +237,7 @@ contract OverridesTest is ENSv2Fixture {
     function test_uncoveredNameRejected() public {
         // non-wildcard config on pay.example.eth: a.pay.example.eth is not covered
         vm.startPrank(alice);
-        r.setConfig(_enc("pay.example.eth"), 0, l2Reg, false, IGatewayVerifier(address(0)));
+        r.setConfig(_enc("pay.example.eth"), 0, _tree(), _apex(), _enc("example.eth"), false, IGatewayVerifier(address(0)));
         bytes memory n = _enc("a.pay.example.eth");
         vm.expectRevert(abi.encodeWithSelector(NotCovered.selector, n));
         r.setOverrides(n, _one(_text("url"), "x"), _exp());
@@ -329,24 +270,21 @@ contract OverridesTest is ENSv2Fixture {
         calls[1] = abi.encodeCall(ITextResolver.text, (bytes32(0), "b"));
         calls[2] = abi.encodeCall(IContentHashResolver.contenthash, (bytes32(0)));
         bytes memory data = abi.encodeCall(IMulticallable.multicall, (calls));
-        (bytes memory carry, bytes memory callData) = _expectLookup(_enc(BOB), data);
+        Lookup memory l = _captureLookup(_enc(BOB), data);
 
         // only b and contenthash are requested from L2
         Query[] memory qs = new Query[](2);
         qs[0] = Query(Kind.TEXT, 0, "b", 0);
         qs[1] = Query(Kind.CONTENTHASH, 0, "", 0);
-        GatewayRequest memory req = DurinRequests.forRecords(l2Reg, _node(BOB), qs);
-        assertEq(callData, abi.encodeCall(IGatewayProtocol.proveRequest, (LATEST_CTX, req)));
+        GatewayRequest memory req =
+            EnsV2Requests.forRecords(_tree(), hex"03626f62", _node(BOB), qs, uint64(block.timestamp));
+        assertEq(l.callData, abi.encodeCall(IGatewayProtocol.proveRequest, (CTX, req)));
 
-        bytes[] memory values = new bytes[](3);
-        values[0] = abi.encode(_node("example.eth"));
-        values[1] = bytes("B");
-        values[2] = hex"e30101";
-        bytes[] memory out = abi.decode(r.resolveCallback(values, 0, carry), (bytes[]));
+        bytes[] memory out = abi.decode(_answer(l), (bytes[]));
         assertEq(out.length, 3);
         assertEq(abi.decode(out[0], (string)), "A!");
-        assertEq(abi.decode(out[1], (string)), "B");
-        assertEq(abi.decode(out[2], (bytes)), hex"e30101");
+        assertEq(abi.decode(out[1], (string)), "");
+        assertEq(abi.decode(out[2], (bytes)), CH);
     }
 
     function test_allOverriddenMulticallSkipsLookup() public {
@@ -365,7 +303,7 @@ contract OverridesTest is ENSv2Fixture {
         _aliceSets(_text("url"), bytes("https://rescue"));
         assertEq(r.getOverride(_node(BOB), _text("url")).configGeneration, r.configGeneration(_node("example.eth")));
         vm.prank(alice);
-        r.setConfig(_enc("example.eth"), 0, makeAddr("otherReg"), true, IGatewayVerifier(address(0)));
+        r.setConfig(_enc("example.eth"), 0, makeAddr("otherReg"), address(0), _enc("example.eth"), true, IGatewayVerifier(address(0)));
         _expectLookup(_enc(BOB), abi.encodeCall(ITextResolver.text, (bytes32(0), "url")));
     }
 
@@ -373,7 +311,7 @@ contract OverridesTest is ENSv2Fixture {
         _aliceSets(_text("url"), bytes("https://rescue"));
         vm.startPrank(alice);
         r.clearConfig(_enc("example.eth"));
-        r.setConfig(_enc("example.eth"), 0, l2Reg, true, IGatewayVerifier(address(0)));
+        r.setConfig(_enc("example.eth"), 0, _tree(), _apex(), _enc("example.eth"), true, IGatewayVerifier(address(0)));
         vm.stopPrank();
         _expectLookup(_enc(BOB), abi.encodeCall(ITextResolver.text, (bytes32(0), "url")));
     }
@@ -383,14 +321,14 @@ contract OverridesTest is ENSv2Fixture {
         // closer config node (bob.example.eth) that happens to be on its first generation too
         _aliceSets(_text("url"), bytes("https://rescue"));
         vm.prank(alice);
-        r.setConfig(_enc(BOB), 0, l2Reg, false, IGatewayVerifier(address(0)));
+        r.setConfig(_enc(BOB), 0, _tree(), _apex(), _enc("example.eth"), false, IGatewayVerifier(address(0)));
         _expectLookup(_enc(BOB), abi.encodeCall(ITextResolver.text, (bytes32(0), "url")));
     }
 
     function test_staleEnsv2OverrideDoesNotLockHolder() public {
         _aliceSets(_text("url"), bytes("alice"));
         vm.prank(alice);
-        r.setConfig(_enc("example.eth"), 0, l2Reg, true, IGatewayVerifier(address(0)));
+        r.setConfig(_enc("example.eth"), 0, _tree(), _apex(), _enc("example.eth"), true, IGatewayVerifier(address(0)));
         _bobSets(_text("url"), bytes("bob"));
         Override memory o = r.getOverride(_node(BOB), _text("url"));
         assertEq(uint8(o.origin), uint8(Origin.HOLDER));
@@ -409,7 +347,6 @@ contract OverridesTest is ENSv2Fixture {
         r.setOverrides(_enc(BOB), _one(_addr(60), abi.encodePacked(carol)), _exp());
         r.setOverrides(_enc(BOB), _one(_addr(0), hex"76a914"), _exp());
         vm.stopPrank();
-        _mockOwner(_node("example.eth"), bob);
         vm.prank(bob);
         vm.expectRevert(InvalidOverrideValue.selector);
         r.setOverridesAsHolder(_enc(BOB), _one(_addr(60), hex"aabb"), _exp(), PROOF);
@@ -446,7 +383,7 @@ contract OverridesTest is ENSv2Fixture {
     function test_overrideNotRevivedAfterCloserConfigSetThenCleared() public {
         _aliceSets(_text("url"), bytes("https://rescue"));
         vm.startPrank(alice);
-        r.setConfig(_enc(BOB), 0, l2Reg, false, IGatewayVerifier(address(0)));
+        r.setConfig(_enc(BOB), 0, _tree(), _apex(), _enc("example.eth"), false, IGatewayVerifier(address(0)));
         r.clearConfig(_enc(BOB));
         vm.stopPrank();
         // example.eth's config (unchanged) covers again, but the override must stay retired
@@ -461,9 +398,11 @@ contract OverridesTest is ENSv2Fixture {
         address op = makeAddr("op");
         _grantOp(op);
         vm.prank(op);
-        r.setConfig(_enc("pay.example.eth"), 0, makeAddr("opReg"), true, IGatewayVerifier(address(0)));
+        r.setConfig(_enc("pay.example.eth"), 0, _tree(), _apex(), _enc("example.eth"), true, IGatewayVerifier(address(0)));
+        // under op's config, x.pay.example.eth is x.example.eth in the tree: bob holds it
+        vm.prank(appAdmin);
+        nc.issue("x", bob, new bytes[](0), false);
         string memory name = "x.pay.example.eth";
-        _mockOwner(_node("example.eth"), bob);
         vm.prank(bob);
         r.setOverridesAsHolder(_enc(name), _one(_text("url"), bytes("bob")), _exp(), PROOF);
         (, bool active) = r.activeOverride(_enc(name), _text("url"));
@@ -480,7 +419,7 @@ contract OverridesTest is ENSv2Fixture {
     function test_overrideWrittenAfterCloserConfigClearedIsActive() public {
         // a closer node's generation bumped BEFORE the write does not retire the override
         vm.startPrank(alice);
-        r.setConfig(_enc(BOB), 0, l2Reg, false, IGatewayVerifier(address(0)));
+        r.setConfig(_enc(BOB), 0, _tree(), _apex(), _enc("example.eth"), false, IGatewayVerifier(address(0)));
         r.clearConfig(_enc(BOB));
         vm.stopPrank();
         _aliceSets(_text("url"), bytes("https://rescue"));
@@ -509,7 +448,7 @@ contract OverridesTest is ENSv2Fixture {
     function test_activeOverrideGenerationRetired() public {
         _aliceSets(_text("url"), bytes("https://rescue"));
         vm.prank(alice);
-        r.setConfig(_enc("example.eth"), 0, makeAddr("otherReg"), true, IGatewayVerifier(address(0)));
+        r.setConfig(_enc("example.eth"), 0, makeAddr("otherReg"), address(0), _enc("example.eth"), true, IGatewayVerifier(address(0)));
         (, bool active) = r.activeOverride(_enc(BOB), _text("url"));
         assertFalse(active);
     }
@@ -539,7 +478,6 @@ contract OverridesTest is ENSv2Fixture {
     function test_holderClearLeavesExpiredEnsv2Override() public {
         _aliceSets(_text("url"), bytes("alice"));
         vm.warp(_exp());
-        _mockOwner(_node("example.eth"), bob);
         vm.prank(bob);
         r.clearOverridesAsHolder(_enc(BOB), _refs(_text("url")), PROOF);
         Override memory o = r.getOverride(_node(BOB), _text("url"));
@@ -550,8 +488,7 @@ contract OverridesTest is ENSv2Fixture {
     function test_holderClearLeavesRetiredEnsv2Override() public {
         _aliceSets(_text("url"), bytes("alice"));
         vm.prank(alice);
-        r.setConfig(_enc("example.eth"), 0, l2Reg, true, IGatewayVerifier(address(0)));
-        _mockOwner(_node("example.eth"), bob);
+        r.setConfig(_enc("example.eth"), 0, _tree(), _apex(), _enc("example.eth"), true, IGatewayVerifier(address(0)));
         vm.prank(bob);
         r.clearOverridesAsHolder(_enc(BOB), _refs(_text("url")), PROOF);
         Override memory o = r.getOverride(_node(BOB), _text("url"));

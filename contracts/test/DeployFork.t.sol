@@ -8,7 +8,7 @@ import {IGatewayVerifier} from "@unruggable/gateways/IGatewayVerifier.sol";
 import {IStandardGatewayVerifier} from "@unruggable/gateways/IStandardGatewayVerifier.sol";
 import {DeployVerifiers} from "../script/DeployVerifiers.s.sol";
 import {DeployResolver} from "../script/DeployResolver.s.sol";
-import {UnruggableDurinResolver} from "../src/UnruggableDurinResolver.sol";
+import {UnruggableEnsResolver} from "../src/UnruggableEnsResolver.sol";
 
 /// Fork test of the Sepolia deploy scripts, run in-process (no broadcast).
 /// Skipped unless SEPOLIA_RPC_URL is set.
@@ -42,7 +42,7 @@ contract DeployForkTest is Test {
         assertEq(v.length, 1);
         _assertArb(v[0]);
 
-        UnruggableDurinResolver r = new DeployResolver().deploy("sepolia", v);
+        UnruggableEnsResolver r = new DeployResolver().deploy("sepolia", v);
         assertEq(r.chainCount(), 1);
         (uint64 chainId, IGatewayVerifier verifier) = r.chains(0);
         assertEq(chainId, 421614);
@@ -69,7 +69,7 @@ contract DeployForkTest is Test {
         assertGt(op.getLatestContext().length, 0);
         _assertArb(v[1]);
 
-        UnruggableDurinResolver r = new DeployResolver().deploy("sepolia", v, f);
+        UnruggableEnsResolver r = new DeployResolver().deploy("sepolia", v, f);
         assertEq(r.chainCount(), 2);
         (uint64 c0,) = r.chains(0);
         (uint64 c1,) = r.chains(1);

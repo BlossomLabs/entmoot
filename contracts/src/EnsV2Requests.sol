@@ -84,6 +84,24 @@ library EnsV2Requests {
         req.push(_recordsProgram(l2Node, qs, uint8(keys.length + 1))).dup(1).evalIf();
     }
 
+    /// @notice Records of a given `resolver` for `l2Node`, without a walk: the outputs of a zero-label
+    ///         `forRecords` (`0` = `l1Now`, then each query's record outputs; all empty if `resolver` is 0),
+    ///         so `decodeRecords(…, qs, l1Now)` decodes them. For a name whose resolver is fixed outside
+    ///         the tree (the configured name's apex resolver).
+    /// @dev Reverts like `forRecords`.
+    function forResolverRecords(address resolver, bytes32 l2Node, Query[] memory qs, uint64 l1Now)
+        internal
+        pure
+        returns (GatewayRequest memory req)
+    {
+        uint256 total = 1 + outputCount(qs);
+        if (total > type(uint8).max) revert TooManyRecords();
+        req = GatewayFetcher.newRequest(uint8(total));
+        req.push(uint256(l1Now)).setOutput(0);
+        req.push(resolver); // [res]
+        req.push(_recordsProgram(l2Node, qs, 1)).dup(1).evalIf();
+    }
+
     /// @notice Request outputs: `0..k` as in `forRecords`; `k+1` = `_owners[tokenId]` (32-byte word) in
     ///         the registry holding `l_k`, with `tokenId = withVersion(labelhash, tokenVersionId)` as
     ///         `_constructTokenId` builds it, zeroed if `l_k` isn't alive at `l1Now`; empty if the walk

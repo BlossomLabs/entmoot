@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
+pragma solidity ^0.8.24;
 
-import {NameCoder} from "@ens/contracts/utils/NameCoder.sol";
 import {IExtendedResolver} from "@ens/contracts/resolvers/profiles/IExtendedResolver.sol";
 import {IAddrResolver} from "@ens/contracts/resolvers/profiles/IAddrResolver.sol";
 import {IAddressResolver} from "@ens/contracts/resolvers/profiles/IAddressResolver.sol";
@@ -13,119 +12,192 @@ import {IMulticallable} from "@ens/contracts/resolvers/IMulticallable.sol";
 import {IERC7996} from "@ens/contracts/utils/IERC7996.sol";
 import {ResolverFeatures} from "@ens/contracts/resolvers/ResolverFeatures.sol";
 import {IGatewayVerifier} from "@unruggable/gateways/IGatewayVerifier.sol";
-import {GatewayFetchTarget, OffchainLookup} from "@unruggable/gateways/GatewayFetchTarget.sol";
-import {UnruggableDurinResolver} from "../src/UnruggableDurinResolver.sol";
+import {IGatewayProtocol} from "@unruggable/gateways/IGatewayProtocol.sol";
+import {GatewayRequest} from "@unruggable/gateways/GatewayRequest.sol";
+import {GatewayFetchTarget} from "@unruggable/gateways/GatewayFetchTarget.sol";
+import {UnruggableEnsResolver} from "../src/UnruggableEnsResolver.sol";
+import {EnsV2Requests, UnsupportedContentType, L1TimeMismatch} from "../src/EnsV2Requests.sol";
 import {
-    Chain as ResolverChain,
     Kind,
     Query,
     UnsupportedResolverProfile,
-    BaseNodeMismatch,
-    TooManyRecords
+    TooManyRecords,
+    LookupTimeOutOfRange
 } from "../src/ResolverTypes.sol";
-import {ENSv2Fixture} from "./helpers/ENSv2Fixture.sol";
-import {L2Registry} from "@durin/L2Registry.sol";
-import {L2RegistryFactory} from "@durin/L2RegistryFactory.sol";
-import {DurinRequests} from "../src/DurinRequests.sol";
-import {IGatewayProtocol} from "@unruggable/gateways/IGatewayProtocol.sol";
-import {GatewayRequest} from "@unruggable/gateways/GatewayRequest.sol";
+import {EnsResolverFixture} from "./helpers/EnsResolverFixture.sol";
 
-contract ResolveTest is ENSv2Fixture {
-    address alice = makeAddr("alice");
-    address l2Reg = makeAddr("l2Reg");
-    IGatewayVerifier verifier = IGatewayVerifier(makeAddr("verifier"));
-    UnruggableDurinResolver r;
-
-    bytes constant CTX = hex"c0ffee";
-
+contract ResolveTest is EnsResolverFixture {
     function setUp() public {
-        setUpENSv2();
-        registerEth("example", alice);
-        ResolverChain[] memory cs = new ResolverChain[](1);
-        cs[0] = ResolverChain(10, verifier);
-        r = new UnruggableDurinResolver(root, cs);
-        string[] memory urls = new string[](1);
-        urls[0] = "https://default.gw";
-        vm.mockCall(address(verifier), abi.encodeCall(IGatewayVerifier.getLatestContext, ()), abi.encode(CTX));
-        vm.mockCall(address(verifier), abi.encodeCall(IGatewayVerifier.gatewayURLs, ()), abi.encode(urls));
+        setUpResolver();
     }
 
-    function _enc(string memory n) internal pure returns (bytes memory) {
-        return NameCoder.encode(n);
+    function _textCall(string memory key) internal pure returns (bytes memory) {
+        return abi.encodeCall(ITextResolver.text, (bytes32(0), key));
     }
 
-    function _node(string memory n) internal pure returns (bytes32) {
-        return NameCoder.namehash(NameCoder.encode(n), 0);
-    }
-
-    function _config(string memory n, bool wildcard) internal {
-        vm.prank(alice);
-        r.setConfig(_enc(n), 0, l2Reg, wildcard, IGatewayVerifier(address(0)));
-    }
-
-    struct Lookup {
-        address sender;
-        string[] urls;
-        bytes callData;
-        bytes4 callbackFunction;
-        bytes extraData;
-    }
-
-    function _captureLookup(bytes memory name, bytes memory data) internal returns (Lookup memory l) {
-        try r.resolve(name, data) returns (bytes memory) {
-            revert("expected OffchainLookup");
-        } catch (bytes memory err) {
-            assertEq(bytes4(err), OffchainLookup.selector);
-            bytes memory args = new bytes(err.length - 4);
-            for (uint256 i; i < args.length; ++i) {
-                args[i] = err[i + 4];
-            }
-            (l.sender, l.urls, l.callData, l.callbackFunction, l.extraData) =
-                abi.decode(args, (address, string[], bytes, bytes4, bytes));
-        }
-    }
-
-    function _carry(string memory n, uint256 off, bytes memory data, uint256 records)
-        internal
-        pure
-        returns (bytes memory)
-    {
-        return abi.encode(_enc(n), off, data, new bytes[](records));
-    }
-
-    function _values(bytes32 baseNode, bytes memory v) internal pure returns (bytes[] memory vs) {
-        vs = new bytes[](2);
-        vs[0] = abi.encode(baseNode);
-        vs[1] = v;
+    function _oneText(string memory key) internal pure returns (Query[] memory qs) {
+        qs = new Query[](1);
+        qs[0] = Query(Kind.TEXT, 0, key, 0);
     }
 
     function test_resolveRevertsOffchainLookup() public {
         _config("example.eth", true);
-        Lookup memory l =
-            _captureLookup(_enc("bob.example.eth"), abi.encodeCall(ITextResolver.text, (bytes32(0), "url")));
+        Lookup memory l = _captureLookup(_enc(BOB), _textCall("url"));
         assertEq(l.sender, address(r));
         assertEq(l.callbackFunction, GatewayFetchTarget.fetchCallback.selector);
         assertEq(l.urls.length, 1);
         assertEq(l.urls[0], "https://default.gw");
 
-        // request = forRecords(l2Reg, namehash(name), [TEXT "url"]) against the latest context
-        Query[] memory qs = new Query[](1);
-        qs[0] = Query(Kind.TEXT, 0, "url", 0);
-        GatewayRequest memory req = DurinRequests.forRecords(l2Reg, _node("bob.example.eth"), qs);
+        // request = forRecords(tree root, labels below the config, L2 node, [TEXT "url"], L1 now)
+        GatewayRequest memory req = EnsV2Requests.forRecords(
+            _tree(), hex"03626f62", _node(BOB), _oneText("url"), uint64(block.timestamp)
+        );
         assertEq(l.callData, abi.encodeCall(IGatewayProtocol.proveRequest, (CTX, req)));
-        // carry = abi.encode(name, configOffset, data, overridden[1])
         GatewayFetchTarget.Session memory ses = abi.decode(l.extraData, (GatewayFetchTarget.Session));
         assertEq(address(ses.verifier), address(verifier));
-        assertEq(ses.callback, UnruggableDurinResolver.resolveCallback.selector);
+        assertEq(ses.callback, UnruggableEnsResolver.resolveCallback.selector);
+        // carry = abi.encode(name, configOffset, data, overridden[1], l1Now)
         assertEq(
-            ses.carry,
-            _carry("bob.example.eth", 4, abi.encodeCall(ITextResolver.text, (bytes32(0), "url")), 1)
+            ses.carry, abi.encode(_enc(BOB), uint256(4), _textCall("url"), new bytes[](1), uint64(block.timestamp))
         );
     }
 
+    function test_resolvesEveryProfileEndToEnd() public {
+        _config("example.eth", true);
+        bytes memory n = _enc(BOB);
+        assertEq(abi.decode(_resolve(n, _textCall("url")), (string)), "https://bob");
+        assertEq(abi.decode(_resolve(n, abi.encodeCall(IAddrResolver.addr, (bytes32(0)))), (address)), bob);
+        assertEq(
+            abi.decode(_resolve(n, abi.encodeCall(IAddressResolver.addr, (bytes32(0), 0))), (bytes)),
+            hex"76a914deadbeef"
+        );
+        // EVM coin with nothing set falls back to the default EVM address (here: none set either)
+        assertEq(
+            abi.decode(_resolve(n, abi.encodeCall(IAddressResolver.addr, (bytes32(0), (1 << 31) | 10))), (bytes)), ""
+        );
+        assertEq(abi.decode(_resolve(n, abi.encodeCall(IContentHashResolver.contenthash, (bytes32(0)))), (bytes)), CH);
+        (uint256 ct, bytes memory abiData) =
+            abi.decode(_resolve(n, abi.encodeCall(IABIResolver.ABI, (bytes32(0), 13))), (uint256, bytes));
+        assertEq(ct, 4);
+        assertEq(abiData, hex"aa");
+        assertEq(_resolve(n, abi.encodeCall(IABIResolver.ABI, (bytes32(0), 3))), abi.encode(uint256(0), bytes("")));
+        assertEq(abi.decode(_resolve(n, _textCall("none")), (string)), "");
+
+        // multicall in call order
+        bytes[] memory calls = new bytes[](2);
+        calls[0] = _textCall("url");
+        calls[1] = abi.encodeCall(IAddrResolver.addr, (bytes32(0)));
+        bytes[] memory out = abi.decode(_resolve(n, abi.encodeCall(IMulticallable.multicall, (calls))), (bytes[]));
+        assertEq(out.length, 2);
+        assertEq(abi.decode(out[0], (string)), "https://bob");
+        assertEq(abi.decode(out[1], (address)), bob);
+    }
+
+    function test_missingAndDeeperNamesResolveEmpty() public {
+        _config("example.eth", true);
+        assertEq(abi.decode(_resolve(_enc("nope.example.eth"), _textCall("url")), (string)), "");
+        assertEq(
+            abi.decode(_resolve(_enc("x.bob.example.eth"), abi.encodeCall(IAddrResolver.addr, (bytes32(0)))), (address)),
+            address(0)
+        );
+    }
+
+    // ------------------------------------------------------------------ apex
+
+    function test_apexRecordsFromApexResolver() public {
+        _config("example.eth", true);
+        bytes memory n = _enc("example.eth");
+        Lookup memory l = _captureLookup(n, _textCall("k"));
+        GatewayRequest memory req =
+            EnsV2Requests.forResolverRecords(_apex(), _node("example.eth"), _oneText("k"), uint64(block.timestamp));
+        assertEq(l.callData, abi.encodeCall(IGatewayProtocol.proveRequest, (CTX, req)));
+        assertEq(abi.decode(_answer(l), (string)), "apex");
+        // bob's records are not the apex's
+        assertEq(abi.decode(_resolve(n, _textCall("url")), (string)), "");
+    }
+
+    function test_noApexResolverMeansNoApexRecords() public {
+        vm.prank(alice);
+        r.setConfig(_enc("example.eth"), 0, _tree(), address(0), _enc("example.eth"), true, IGatewayVerifier(address(0)));
+        // answered without a lookup
+        assertEq(abi.decode(r.resolve(_enc("example.eth"), _textCall("k")), (string)), "");
+        assertEq(r.resolve(_enc("example.eth"), abi.encodeCall(IAddrResolver.addr, (bytes32(0)))), abi.encode(address(0)));
+        // names below still resolve through the tree
+        assertEq(abi.decode(_resolve(_enc(BOB), _textCall("url")), (string)), "https://bob");
+    }
+
+    // ------------------------------------------------------------------ L2 base name
+
+    /// @dev The same tree served under two L1 names; a base name the tree isn't keyed under finds nothing.
+    function test_l2BaseName_rewrite() public {
+        registerEth("other", alice);
+        _config("example.eth", true);
+        _config("other.eth", true);
+        assertEq(abi.decode(_resolve(_enc("bob.other.eth"), _textCall("url")), (string)), "https://bob");
+        assertEq(abi.decode(_resolve(_enc("other.eth"), _textCall("k")), (string)), "apex");
+        assertEq(abi.decode(_resolve(_enc(BOB), _textCall("url")), (string)), "https://bob");
+
+        // the L2 node is namehash(labels below the config . l2BaseName)
+        Lookup memory l = _captureLookup(_enc("bob.other.eth"), _textCall("url"));
+        GatewayRequest memory req =
+            EnsV2Requests.forRecords(_tree(), hex"03626f62", _node(BOB), _oneText("url"), uint64(block.timestamp));
+        assertEq(l.callData, abi.encodeCall(IGatewayProtocol.proveRequest, (CTX, req)));
+
+        vm.prank(alice);
+        r.setConfig(_enc("other.eth"), 0, _tree(), _apex(), _enc("elsewhere.eth"), true, IGatewayVerifier(address(0)));
+        assertEq(abi.decode(_resolve(_enc("bob.other.eth"), _textCall("url")), (string)), "");
+        assertEq(abi.decode(_resolve(_enc("other.eth"), _textCall("k")), (string)), "");
+    }
+
+    // ------------------------------------------------------------------ lookup time (l1Now) bound
+
+    function test_callbackAcceptsWithinWindow() public {
+        _config("example.eth", true);
+        Lookup memory l = _captureLookup(_enc(BOB), _textCall("url"));
+        vm.warp(block.timestamp + r.MAX_LOOKUP_AGE());
+        assertEq(abi.decode(_answer(l), (string)), "https://bob");
+    }
+
+    function test_callbackRejectsStaleLookup() public {
+        _config("example.eth", true);
+        uint64 t = uint64(block.timestamp);
+        Lookup memory l = _captureLookup(_enc(BOB), _textCall("url"));
+        vm.warp(block.timestamp + r.MAX_LOOKUP_AGE() + 1);
+        vm.expectRevert(abi.encodeWithSelector(LookupTimeOutOfRange.selector, t));
+        this.answer(l);
+    }
+
+    function test_callbackRejectsFutureLookup() public {
+        _config("example.eth", true);
+        vm.warp(block.timestamp + 1 days);
+        uint64 t = uint64(block.timestamp);
+        Lookup memory l = _captureLookup(_enc(BOB), _textCall("url"));
+        vm.warp(t - 1);
+        vm.expectRevert(abi.encodeWithSelector(LookupTimeOutOfRange.selector, t));
+        this.answer(l);
+    }
+
+    /// @dev Outputs proven for one time can't be decoded as another (the request echoes its l1Now).
+    function test_callbackRejectsCarriedTimeMismatch() public {
+        _config("example.eth", true);
+        uint64 t = uint64(block.timestamp);
+        Lookup memory l = _captureLookup(_enc(BOB), _textCall("url"));
+        GatewayFetchTarget.Session memory ses = abi.decode(l.extraData, (GatewayFetchTarget.Session));
+        (bytes[] memory values,) = verifier.getStorageValues(CTX, ses.req, "");
+        bytes memory carry = abi.encode(_enc(BOB), uint256(4), _textCall("url"), new bytes[](1), t - 1);
+        vm.expectRevert(abi.encodeWithSelector(L1TimeMismatch.selector, t, t - 1));
+        r.resolveCallback(values, 0, carry);
+    }
+
+    function answer(Lookup memory l) external view returns (bytes memory) {
+        return _answer(l);
+    }
+
+    // ------------------------------------------------------------------ carried over unchanged
+
     function test_uncoveredReturnsEmpty() public {
         _config("pay.example.eth", false);
-        bytes memory res = r.resolve(_enc("a.pay.example.eth"), abi.encodeCall(ITextResolver.text, (bytes32(0), "url")));
+        bytes memory res = r.resolve(_enc("a.pay.example.eth"), _textCall("url"));
         assertEq(res, abi.encode(""));
         res = r.resolve(_enc("other.eth"), abi.encodeCall(IAddrResolver.addr, (bytes32(0))));
         assertEq(res, abi.encode(address(0)));
@@ -137,7 +209,7 @@ contract ResolveTest is ENSv2Fixture {
         assertEq(res, abi.encode(uint256(0), bytes("")));
 
         bytes[] memory calls = new bytes[](2);
-        calls[0] = abi.encodeCall(ITextResolver.text, (bytes32(0), "url"));
+        calls[0] = _textCall("url");
         calls[1] = abi.encodeCall(IAddrResolver.addr, (bytes32(0)));
         res = r.resolve(_enc("other.eth"), abi.encodeCall(IMulticallable.multicall, (calls)));
         bytes[] memory out = abi.decode(res, (bytes[]));
@@ -146,109 +218,13 @@ contract ResolveTest is ENSv2Fixture {
         assertEq(out[1], abi.encode(address(0)));
     }
 
-    function test_callbackEncodesProfiles() public {
-        _config("example.eth", true);
-        bytes32 base = _node("example.eth");
-        string memory n = "bob.example.eth";
-        address bob = makeAddr("bob");
-
-        // addr(bytes32): 20 bytes -> address
-        bytes memory data = abi.encodeCall(IAddrResolver.addr, (bytes32(0)));
-        bytes memory res = r.resolveCallback(_values(base, abi.encodePacked(bob)), 0, _carry(n, 4, data, 1));
-        assertEq(abi.decode(res, (address)), bob);
-
-        // addr(bytes32) empty -> address(0)
-        res = r.resolveCallback(_values(base, ""), 0, _carry(n, 4, data, 1));
-        assertEq(abi.decode(res, (address)), address(0));
-
-        // addr(bytes32,uint256): raw bytes
-        data = abi.encodeCall(IAddressResolver.addr, (bytes32(0), 0));
-        res = r.resolveCallback(_values(base, hex"76a914deadbeef"), 0, _carry(n, 4, data, 1));
-        assertEq(abi.decode(res, (bytes)), hex"76a914deadbeef");
-
-        // text
-        data = abi.encodeCall(ITextResolver.text, (bytes32(0), "url"));
-        res = r.resolveCallback(_values(base, bytes("https://bob")), 0, _carry(n, 4, data, 1));
-        assertEq(abi.decode(res, (string)), "https://bob");
-
-        // contenthash
-        data = abi.encodeCall(IContentHashResolver.contenthash, (bytes32(0)));
-        res = r.resolveCallback(_values(base, hex"e301017012"), 0, _carry(n, 4, data, 1));
-        assertEq(abi.decode(res, (bytes)), hex"e301017012");
-
-        // ABI(node, 1|4|8): outputs for types 1,4,8; first non-empty is 4
-        data = abi.encodeCall(IABIResolver.ABI, (bytes32(0), 13));
-        bytes[] memory vs = new bytes[](4);
-        vs[0] = abi.encode(base);
-        vs[1] = "";
-        vs[2] = hex"aa";
-        vs[3] = hex"bb";
-        res = r.resolveCallback(vs, 0, _carry(n, 4, data, 1));
-        (uint256 ct, bytes memory abiData) = abi.decode(res, (uint256, bytes));
-        assertEq(ct, 4);
-        assertEq(abiData, hex"aa");
-
-        // ABI all empty -> (0, "")
-        vs[2] = "";
-        vs[3] = "";
-        res = r.resolveCallback(vs, 0, _carry(n, 4, data, 1));
-        assertEq(res, abi.encode(uint256(0), bytes("")));
-
-        // multicall: text + addr in call order
-        bytes[] memory calls = new bytes[](2);
-        calls[0] = abi.encodeCall(ITextResolver.text, (bytes32(0), "url"));
-        calls[1] = abi.encodeCall(IAddrResolver.addr, (bytes32(0)));
-        data = abi.encodeCall(IMulticallable.multicall, (calls));
-        vs = new bytes[](3);
-        vs[0] = abi.encode(base);
-        vs[1] = bytes("https://bob");
-        vs[2] = abi.encodePacked(bob);
-        res = r.resolveCallback(vs, 0, _carry(n, 4, data, 2));
-        bytes[] memory out = abi.decode(res, (bytes[]));
-        assertEq(out.length, 2);
-        assertEq(abi.decode(out[0], (string)), "https://bob");
-        assertEq(abi.decode(out[1], (address)), bob);
-    }
-
-    function test_callbackAcceptsAncestorBaseNode() public {
-        _config("pay.example.eth", true);
-        bytes memory data = abi.encodeCall(ITextResolver.text, (bytes32(0), "url"));
-        // a.pay.example.eth: config at offset 2; registry baseNode is example.eth (ancestor of config)
-        bytes memory res = r.resolveCallback(
-            _values(_node("example.eth"), bytes("x")), 0, _carry("a.pay.example.eth", 2, data, 1)
-        );
-        assertEq(abi.decode(res, (string)), "x");
-        // baseNode == config name itself is fine too
-        res = r.resolveCallback(
-            _values(_node("pay.example.eth"), bytes("y")), 0, _carry("a.pay.example.eth", 2, data, 1)
-        );
-        assertEq(abi.decode(res, (string)), "y");
-    }
-
-    function test_callbackRejectsUnrelatedBaseNode() public {
-        _config("example.eth", true);
-        bytes memory data = abi.encodeCall(ITextResolver.text, (bytes32(0), "url"));
-        bytes32 bad = _node("other.eth");
-        vm.expectRevert(abi.encodeWithSelector(BaseNodeMismatch.selector, bad));
-        r.resolveCallback(_values(bad, bytes("x")), 0, _carry("bob.example.eth", 4, data, 1));
-
-        // a descendant of the config name (below configOffset) is not accepted
-        bad = _node("bob.example.eth");
-        vm.expectRevert(abi.encodeWithSelector(BaseNodeMismatch.selector, bad));
-        r.resolveCallback(_values(bad, bytes("x")), 0, _carry("bob.example.eth", 4, data, 1));
-
-        // root node is never accepted
-        vm.expectRevert(abi.encodeWithSelector(BaseNodeMismatch.selector, bytes32(0)));
-        r.resolveCallback(_values(bytes32(0), bytes("x")), 0, _carry("bob.example.eth", 4, data, 1));
-    }
-
     function test_unsupportedProfileReverts() public {
         _config("example.eth", true);
         bytes memory data = abi.encodeCall(IInterfaceResolver.interfaceImplementer, (bytes32(0), bytes4(0)));
         vm.expectRevert(
             abi.encodeWithSelector(UnsupportedResolverProfile.selector, IInterfaceResolver.interfaceImplementer.selector)
         );
-        r.resolve(_enc("bob.example.eth"), data);
+        r.resolve(_enc(BOB), data);
 
         // also inside multicall, and for uncovered names
         bytes[] memory calls = new bytes[](1);
@@ -259,6 +235,20 @@ contract ResolveTest is ENSv2Fixture {
         r.resolve(_enc("other.eth"), abi.encodeCall(IMulticallable.multicall, (calls)));
     }
 
+    function test_abiContentTypeAbove8Reverts() public {
+        _config("example.eth", true);
+        bytes memory data = abi.encodeCall(IABIResolver.ABI, (bytes32(0), 17));
+        vm.expectRevert(abi.encodeWithSelector(UnsupportedContentType.selector, 17));
+        r.resolve(_enc(BOB), data);
+        // the configured name itself, with or without an apex resolver
+        vm.expectRevert(abi.encodeWithSelector(UnsupportedContentType.selector, 17));
+        r.resolve(_enc("example.eth"), data);
+        vm.prank(alice);
+        r.setConfig(_enc("example.eth"), 0, _tree(), address(0), _enc("example.eth"), true, IGatewayVerifier(address(0)));
+        vm.expectRevert(abi.encodeWithSelector(UnsupportedContentType.selector, 17));
+        r.resolve(_enc("example.eth"), data);
+    }
+
     function test_perNameGatewayUrlsUsed() public {
         _config("example.eth", true);
         string[] memory urls = new string[](2);
@@ -266,8 +256,7 @@ contract ResolveTest is ENSv2Fixture {
         urls[1] = "https://b.gw";
         vm.prank(alice);
         r.setGatewayURLs(_enc("example.eth"), urls);
-        Lookup memory l =
-            _captureLookup(_enc("bob.example.eth"), abi.encodeCall(ITextResolver.text, (bytes32(0), "url")));
+        Lookup memory l = _captureLookup(_enc(BOB), _textCall("url"));
         assertEq(l.urls.length, 2);
         assertEq(l.urls[0], urls[0]);
         assertEq(l.urls[1], urls[1]);
@@ -277,10 +266,25 @@ contract ResolveTest is ENSv2Fixture {
         _config("example.eth", true);
         bytes[] memory calls = new bytes[](33);
         for (uint256 i; i < calls.length; ++i) {
-            calls[i] = abi.encodeCall(ITextResolver.text, (bytes32(0), "k"));
+            calls[i] = _textCall("k");
         }
         vm.expectRevert(TooManyRecords.selector);
-        r.resolve(_enc("bob.example.eth"), abi.encodeCall(IMulticallable.multicall, (calls)));
+        r.resolve(_enc(BOB), abi.encodeCall(IMulticallable.multicall, (calls)));
+        // addr(bytes32) takes two outputs (coin 60 + default EVM address): 17 of them exceed 32
+        calls = new bytes[](17);
+        for (uint256 i; i < calls.length; ++i) {
+            calls[i] = abi.encodeCall(IAddrResolver.addr, (bytes32(0)));
+        }
+        vm.expectRevert(TooManyRecords.selector);
+        r.resolve(_enc(BOB), abi.encodeCall(IMulticallable.multicall, (calls)));
+        // 32 texts are fine
+        calls = new bytes[](32);
+        for (uint256 i; i < calls.length; ++i) {
+            calls[i] = _textCall("url");
+        }
+        bytes[] memory out =
+            abi.decode(_resolve(_enc(BOB), abi.encodeCall(IMulticallable.multicall, (calls))), (bytes[]));
+        assertEq(abi.decode(out[31], (string)), "https://bob");
     }
 
     function test_supportsInterface() public view {
@@ -288,56 +292,6 @@ contract ResolveTest is ENSv2Fixture {
         assertTrue(r.supportsInterface(0x01ffc9a7));
         assertTrue(r.supportsInterface(type(IERC7996).interfaceId));
         assertFalse(r.supportsInterface(0xffffffff));
-    }
-
-    /// @dev GatewayVM FOLLOW: slot' = keccak(key ++ slot).
-    function _follow(uint256 slot, bytes memory key) internal pure returns (uint256) {
-        return uint256(keccak256(abi.encodePacked(key, slot)));
-    }
-
-    /// @dev Storage word of a short (< 32 bytes) `bytes`/`string`: data left-aligned | len * 2.
-    function _short(bytes memory v) internal pure returns (bytes32 w) {
-        assembly {
-            w := mload(add(v, 32))
-        }
-        w = (w & ~bytes32(uint256(0xff))) | bytes32(v.length * 2);
-    }
-
-    /// @dev Pins the slot constants and key encodings the request program relies on against a real
-    ///      Durin L2Registry (program execution itself is proven end-to-end in Task 6).
-    function test_durinSlotLayout() public {
-        address admin = makeAddr("admin");
-        address bob = makeAddr("bob");
-        L2RegistryFactory factory = new L2RegistryFactory(address(new L2Registry()));
-        vm.startPrank(admin);
-        L2Registry reg = L2Registry(factory.deployRegistry("example.eth"));
-        bytes32 node = reg.createSubnode(reg.baseNode(), "bob", admin, new bytes[](0));
-        reg.clearRecords(node); // version 1, so a wrong version key would read empty
-        reg.setText(node, "url", "https://bob");
-        reg.setAddr(node, bob);
-        reg.setAddr(node, 2147483658, hex"cafe");
-        reg.setContenthash(node, hex"e30101");
-        reg.setABI(node, 4, hex"aabb");
-        reg.transferFrom(admin, bob, uint256(node));
-        vm.stopPrank();
-
-        assertEq(vm.load(address(reg), bytes32(DurinRequests.SLOT_BASE_NODE)), _node("example.eth"));
-        bytes memory v =
-            abi.encode(vm.load(address(reg), bytes32(_follow(DurinRequests.SLOT_RECORD_VERSIONS, abi.encode(node)))));
-        assertEq(abi.decode(v, (uint256)), 1);
-
-        uint256 s = _follow(_follow(_follow(DurinRequests.SLOT_TEXTS, v), abi.encode(node)), bytes("url"));
-        assertEq(vm.load(address(reg), bytes32(s)), _short(bytes("https://bob")));
-        s = _follow(_follow(_follow(DurinRequests.SLOT_ADDRESSES, v), abi.encode(node)), abi.encode(uint256(60)));
-        assertEq(vm.load(address(reg), bytes32(s)), _short(abi.encodePacked(bob)));
-        s = _follow(_follow(_follow(DurinRequests.SLOT_ADDRESSES, v), abi.encode(node)), abi.encode(uint256(2147483658)));
-        assertEq(vm.load(address(reg), bytes32(s)), _short(hex"cafe"));
-        s = _follow(_follow(DurinRequests.SLOT_HASHES, v), abi.encode(node));
-        assertEq(vm.load(address(reg), bytes32(s)), _short(hex"e30101"));
-        s = _follow(_follow(_follow(DurinRequests.SLOT_ABIS, v), abi.encode(node)), abi.encode(uint256(4)));
-        assertEq(vm.load(address(reg), bytes32(s)), _short(hex"aabb"));
-        s = _follow(DurinRequests.SLOT_OWNERS, abi.encode(node));
-        assertEq(vm.load(address(reg), bytes32(s)), bytes32(uint256(uint160(bob))));
     }
 
     /// @dev ERC-7996 advertised with no features: URv2 calls single profiles directly and splits
@@ -353,16 +307,15 @@ contract ResolveTest is ENSv2Fixture {
     ///      config, not the old owner's exact config.
     function test_resolutionFollowsNewOwnerAfterSale() public {
         address dave = makeAddr("dave");
-        address daveReg = makeAddr("daveReg");
-        bytes memory data = abi.encodeCall(ITextResolver.text, (bytes32(0), "url"));
+        address daveTree = makeAddr("daveTree");
+        bytes memory data = _textCall("url");
         _config("pay.example.eth", false);
         Lookup memory l = _captureLookup(_enc("pay.example.eth"), data);
-        Query[] memory qs = new Query[](1);
-        qs[0] = Query(Kind.TEXT, 0, "url", 0);
         assertEq(
             l.callData,
             abi.encodeCall(
-                IGatewayProtocol.proveRequest, (CTX, DurinRequests.forRecords(l2Reg, _node("pay.example.eth"), qs))
+                IGatewayProtocol.proveRequest,
+                (CTX, EnsV2Requests.forResolverRecords(_apex(), _node("example.eth"), _oneText("url"), uint64(block.timestamp)))
             )
         );
 
@@ -372,15 +325,17 @@ contract ResolveTest is ENSv2Fixture {
         assertEq(r.resolve(_enc("pay.example.eth"), data), abi.encode(""));
 
         vm.prank(dave);
-        r.setConfig(_enc("example.eth"), 0, daveReg, true, IGatewayVerifier(address(0)));
+        r.setConfig(_enc("example.eth"), 0, daveTree, address(0), _enc("example.eth"), true, IGatewayVerifier(address(0)));
         l = _captureLookup(_enc("pay.example.eth"), data);
         assertEq(
             l.callData,
             abi.encodeCall(
-                IGatewayProtocol.proveRequest, (CTX, DurinRequests.forRecords(daveReg, _node("pay.example.eth"), qs))
+                IGatewayProtocol.proveRequest,
+                (CTX, EnsV2Requests.forRecords(daveTree, hex"03706179", _node("pay.example.eth"), _oneText("url"), uint64(block.timestamp)))
             )
         );
-        GatewayFetchTarget.Session memory ses = abi.decode(l.extraData, (GatewayFetchTarget.Session));
-        assertEq(ses.carry, _carry("pay.example.eth", 4, data, 1));
+        assertEq(
+            _carry(l), abi.encode(_enc("pay.example.eth"), uint256(4), data, new bytes[](1), uint64(block.timestamp))
+        );
     }
 }

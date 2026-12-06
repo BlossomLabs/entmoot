@@ -16,15 +16,16 @@ import {IContentHashResolver} from "@ens/contracts/resolvers/profiles/IContentHa
 import {IABIResolver} from "@ens/contracts/resolvers/profiles/IABIResolver.sol";
 import {IMulticallable} from "@ens/contracts/resolvers/IMulticallable.sol";
 import {ENSv2Auth} from "./ENSv2Auth.sol";
-import {DurinRequests} from "./DurinRequests.sol";
+import {EnsV2Requests} from "./EnsV2Requests.sol";
 import {
     Chain,
     Config,
     Kind,
     Query,
     UnsupportedResolverProfile,
-    BaseNodeMismatch,
     TooManyRecords,
+    InvalidBaseName,
+    LookupTimeOutOfRange,
     RecordKind,
     RecordRef,
     Origin,
@@ -48,11 +49,17 @@ import {
     GatewayURLsSet
 } from "./ResolverTypes.sol";
 
-/// @notice Admin-less L1 resolver for Durin L2 subname records. No owner, no upgrade path;
-///         every write is authorized by ENSv2 roles of msg.sender.
-contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7996 {
-    /// @dev Max record outputs (excluding the baseNode output) in one request.
+/// @notice Admin-less L1 resolver for names served from ENSv2 registry trees on L2, read with storage
+///         proofs (`EnsV2Requests`). No owner, no upgrade path; every write is authorized by ENSv2 roles
+///         of msg.sender, or (holder path) by a proof that msg.sender holds the name's token on L2.
+contract UnruggableEnsResolver is GatewayFetchTarget, IExtendedResolver, IERC7996 {
+    /// @dev Max record outputs (`EnsV2Requests.outputCount`) in one request.
     uint256 internal constant MAX_RECORD_OUTPUTS = 32;
+    /// @notice Longest a lookup's answer stays usable after the lookup (by L1 time). A lookup proves L2
+    ///         state as seen at its build-time L1 `block.timestamp` (`l1Now`: entry expiry is evaluated
+    ///         against it), so its callback refuses answers for an `l1Now` older than this, or in the
+    ///         future. One hour covers CCIP-Read round trips with a wide margin.
+    uint64 public constant MAX_LOOKUP_AGE = 1 hours;
     /// @notice Longest an override may live per write (renewable any number of times).
     uint64 public constant MAX_OVERRIDE = 7 days;
 
@@ -97,29 +104,36 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7
         return chains.length;
     }
 
+    /// @param rootRegistry Tree root on L2 (labels directly below `name`); non-zero.
+    /// @param apexResolver Resolver of `name`'s own records on L2; 0 = `name` has no records.
+    /// @param l2BaseName DNS-encoded name the tree's records are keyed under on L2 (not the root name).
     function setConfig(
         bytes calldata name,
         uint64 chainKey,
-        address l2Registry,
+        address rootRegistry,
+        address apexResolver,
+        bytes calldata l2BaseName,
         bool wildcard,
         IGatewayVerifier verifier
     ) external {
         _auth(name);
         if (chainKey >= chains.length) revert UnknownChain(chainKey);
-        if (l2Registry == address(0)) revert ZeroRegistry();
+        if (rootRegistry == address(0)) revert ZeroRegistry();
+        if (l2BaseName.length < 2) revert InvalidBaseName(); // "" or the root name
+        NameCoder.namehash(l2BaseName, 0); // reverts DNSDecodingFailed unless well-formed
         bytes32 node = NameCoder.namehash(name, 0);
         Config storage old = _configs[node];
         // per-name gateway URLs belong to the previous chain / setter: drop them
         if (
-            old.l2Registry != address(0) && (old.chainKey != chainKey || old.setBy != msg.sender)
+            old.rootRegistry != address(0) && (old.chainKey != chainKey || old.setter != msg.sender)
                 && _gatewayURLs[node].length != 0
         ) {
             delete _gatewayURLs[node];
             emit GatewayURLsSet(node, new string[](0));
         }
-        _configs[node] = Config(chainKey, wildcard, l2Registry, verifier, msg.sender);
+        _configs[node] = Config(chainKey, rootRegistry, apexResolver, l2BaseName, wildcard, verifier, msg.sender);
         _bumpGeneration(node);
-        emit ConfigSet(node, name, chainKey, l2Registry, wildcard, address(verifier));
+        emit ConfigSet(node, name, chainKey, rootRegistry, apexResolver, l2BaseName, wildcard, address(verifier));
     }
 
     function clearConfig(bytes calldata name) external {
@@ -134,7 +148,7 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7
     function setGatewayURLs(bytes calldata name, string[] calldata urls) external {
         _auth(name);
         bytes32 node = NameCoder.namehash(name, 0);
-        if (_configs[node].l2Registry == address(0)) revert NoConfig(name);
+        if (_configs[node].rootRegistry == address(0)) revert NoConfig(name);
         delete _gatewayURLs[node];
         for (uint256 i; i < urls.length; ++i) {
             _gatewayURLs[node].push(urls[i]);
@@ -151,7 +165,7 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7
     }
 
     /// @notice Nearest ancestor-or-self of `name` with an effective config (zero values if none):
-    ///         one whose `setBy` can still redirect the config's name. Ineffective configs are
+    ///         one whose `setter` can still redirect the config's name. Ineffective configs are
     ///         skipped as if absent.
     /// @return configNode Namehash of the config holder.
     /// @return configOffset Byte offset into `name` of the config holder (0 = exact name).
@@ -169,9 +183,9 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7
             bytes32 node = NameCoder.namehash(name, offset);
             Config memory c = _configs[node];
             if (
-                c.l2Registry != address(0)
+                c.rootRegistry != address(0)
                     && ENSv2Auth.canRedirect(
-                        root, offset == 0 ? name : BytesUtils.substring(name, offset, name.length - offset), c.setBy
+                        root, offset == 0 ? name : BytesUtils.substring(name, offset, name.length - offset), c.setter
                     )
             ) {
                 return (node, offset, c, c.wildcard || offset == 0);
@@ -199,7 +213,8 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7
     // ------------------------------------------------------------------ resolution
 
     /// @notice ENSIP-10 entry point. Uncovered names resolve to empty records without a lookup;
-    ///         covered names revert `OffchainLookup` for a storage-proof read of the L2Registry.
+    ///         covered names revert `OffchainLookup` for a storage-proof read of the L2 tree, unless every
+    ///         record is overridden or (configured name without an apex resolver) there is nothing to read.
     /// @dev The node argument inside `data` is ignored; the node is `namehash(name)`.
     function resolve(bytes calldata name, bytes calldata data) external view returns (bytes memory) {
         return _resolve(name, data);
@@ -208,23 +223,52 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7
     function _resolve(bytes memory name, bytes memory data) internal view returns (bytes memory) {
         (bool multi, Query[] memory qs) = _decodeQueries(data);
         (bytes32 configNode, uint256 configOffset, Config memory cfg, bool covers) = findConfig(name);
-        if (!covers) {
-            bytes[] memory empty = new bytes[](qs.length);
-            for (uint256 i; i < qs.length; ++i) {
-                empty[i] = _emptyResult(qs[i]);
-            }
-            return _wrap(multi, empty);
-        }
-        bytes32 node = NameCoder.namehash(name, 0);
-        bytes[] memory overridden = _overriddenResults(name, node, _scope(name, configOffset, configNode), qs);
+        if (!covers) return _wrap(multi, _fillEmpty(qs, new bytes[](qs.length)));
+        bytes[] memory overridden =
+            _overriddenResults(name, NameCoder.namehash(name, 0), _scope(name, configOffset, configNode), qs);
         Query[] memory pending = _pending(qs, overridden);
         if (pending.length == 0) return _wrap(multi, overridden);
+        // the configured name itself: its records live in the apex resolver, if any
+        if (configOffset == 0 && cfg.apexResolver == address(0)) return _wrap(multi, _fillEmpty(qs, overridden));
+        uint64 l1Now = uint64(block.timestamp);
         _lookup(
             cfg,
-            DurinRequests.forRecords(cfg.l2Registry, node, pending),
-            abi.encode(name, configOffset, data, overridden),
+            _recordsRequest(name, configOffset, cfg, pending, l1Now),
+            abi.encode(name, configOffset, data, overridden, l1Now),
             configNode
         );
+    }
+
+    /// @dev The configured name itself (`configOffset == 0`): the apex resolver's records. Below it: the
+    ///      walk from the tree root over the labels below the configured name.
+    function _recordsRequest(
+        bytes memory name,
+        uint256 configOffset,
+        Config memory cfg,
+        Query[] memory pending,
+        uint64 l1Now
+    ) internal pure returns (GatewayRequest memory) {
+        bytes32 l2Node = _l2Node(name, configOffset, cfg);
+        if (configOffset == 0) return EnsV2Requests.forResolverRecords(cfg.apexResolver, l2Node, pending, l1Now);
+        return EnsV2Requests.forRecords(cfg.rootRegistry, _labelsBelow(name, configOffset), l2Node, pending, l1Now);
+    }
+
+    /// @dev `overridden` with every non-overridden query answered empty.
+    function _fillEmpty(Query[] memory qs, bytes[] memory overridden) internal pure returns (bytes[] memory) {
+        for (uint256 i; i < qs.length; ++i) {
+            if (overridden[i].length == 0) overridden[i] = _emptyResult(qs[i]);
+        }
+        return overridden;
+    }
+
+    /// @dev `name`'s labels above `configOffset` (the part below the configured name), unterminated.
+    function _labelsBelow(bytes memory name, uint256 configOffset) internal pure returns (bytes memory) {
+        return BytesUtils.substring(name, 0, configOffset);
+    }
+
+    /// @dev The L2 node `name` is keyed under: namehash(<labels below the config> . l2BaseName).
+    function _l2Node(bytes memory name, uint256 configOffset, Config memory cfg) internal pure returns (bytes32) {
+        return NameCoder.namehash(bytes.concat(_labelsBelow(name, configOffset), cfg.l2BaseName), 0);
     }
 
     /// @dev One entry per record; non-empty = already-encoded answer from an active override,
@@ -248,7 +292,7 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7
     {
         RecordRef memory ref;
         if (q.kind == Kind.ADDR) {
-            ref = RecordRef(RecordKind.ADDR, DurinRequests.COIN_TYPE_ETH, "");
+            ref = RecordRef(RecordKind.ADDR, EnsV2Requests.COIN_TYPE_ETH, "");
         } else if (q.kind == Kind.ADDR_COIN) {
             ref = RecordRef(RecordKind.ADDR, q.coinType, "");
         } else if (q.kind == Kind.TEXT) {
@@ -259,11 +303,7 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7
             return ""; // ABI is never overridden
         }
         Override storage o = _overrides[node][recordKey(ref)];
-        if (_isActive(o, scope, name)) {
-            bytes[] memory values = new bytes[](1);
-            values[0] = o.value;
-            (result, ) = _encodeResult(q, values, 0);
-        }
+        if (_isActive(o, scope, name)) result = _encodeResult(q, o.value);
     }
 
     function _lookup(Config memory cfg, GatewayRequest memory req, bytes memory carry, bytes32 configNode)
@@ -274,26 +314,24 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7
     }
 
     /// @notice Called (via `fetchCallback`) with the verified request outputs.
-    /// @dev `values[0]` is the registry's `baseNode`; the rest are the pending records' outputs
-    ///      in request order. Results are merged with `overridden` in call order.
+    /// @dev `values` are the outputs of the `forRecords` / `forResolverRecords` request built in `resolve`
+    ///      for the pending queries at `l1Now`; decoded by `EnsV2Requests.decodeRecords` (which checks the
+    ///      request's echoed `l1Now`). Results are merged with `overridden` in call order. Reverts
+    ///      `LookupTimeOutOfRange` unless `block.timestamp - MAX_LOOKUP_AGE <= l1Now <= block.timestamp`.
     function resolveCallback(bytes[] memory values, uint8, bytes memory carry)
         external
-        pure
+        view
         returns (bytes memory)
     {
-        (bytes memory name, uint256 configOffset, bytes memory data, bytes[] memory overridden) =
-            abi.decode(carry, (bytes, uint256, bytes, bytes[]));
-        _checkBaseNode(name, configOffset, _word(values[0]));
-        if (values.length > MAX_RECORD_OUTPUTS + 1) revert TooManyRecords();
+        (, , bytes memory data, bytes[] memory overridden, uint64 l1Now) =
+            abi.decode(carry, (bytes, uint256, bytes, bytes[], uint64));
+        if (l1Now > block.timestamp || block.timestamp - l1Now > MAX_LOOKUP_AGE) revert LookupTimeOutOfRange(l1Now);
         (bool multi, Query[] memory qs) = _decodeQueries(data);
+        bytes[] memory answers = EnsV2Requests.decodeRecords(values, _pending(qs, overridden), l1Now);
         bytes[] memory results = new bytes[](qs.length);
-        uint256 pos = 1;
+        uint256 pos;
         for (uint256 i; i < qs.length; ++i) {
-            if (overridden[i].length != 0) {
-                results[i] = overridden[i];
-            } else {
-                (results[i], pos) = _encodeResult(qs[i], values, pos);
-            }
+            results[i] = overridden[i].length != 0 ? overridden[i] : _encodeResult(qs[i], answers[pos++]);
         }
         return _wrap(multi, results);
     }
@@ -309,44 +347,17 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7
         for (uint256 i; i < qs.length; ++i) {
             if (overridden[i].length == 0) p[n++] = qs[i];
         }
-        if (DurinRequests.outputCount(p) > MAX_RECORD_OUTPUTS) revert TooManyRecords();
+        if (EnsV2Requests.outputCount(p) > MAX_RECORD_OUTPUTS) revert TooManyRecords();
     }
 
-    /// @dev The registry's baseNode must be the config holder or one of its ancestors (not root).
-    function _checkBaseNode(bytes memory name, uint256 configOffset, bytes32 baseNode) internal pure {
-        uint256 offset = configOffset;
-        while (true) {
-            (uint8 size, uint256 next) = NameCoder.nextLabel(name, offset);
-            if (size == 0) break;
-            if (NameCoder.namehash(name, offset) == baseNode) return;
-            offset = next;
-        }
-        revert BaseNodeMismatch(baseNode);
-    }
-
-    function _encodeResult(Query memory q, bytes[] memory values, uint256 pos)
-        internal
-        pure
-        returns (bytes memory result, uint256 next)
-    {
+    /// @dev Profile-encodes one record. `value`: raw record bytes (see `EnsV2Requests.decodeRecords`),
+    ///      except ABI, which arrives already encoded as `(contentType, data)`.
+    function _encodeResult(Query memory q, bytes memory value) internal pure returns (bytes memory result) {
         if (q.kind == Kind.ABI) {
-            next = pos;
-            for (uint256 ct = 1; ct <= 8; ct <<= 1) {
-                if (q.contentType & ct != 0) {
-                    bytes memory v = values[next++];
-                    if (result.length == 0 && v.length != 0) result = abi.encode(ct, v);
-                }
-            }
-            if (result.length == 0) result = abi.encode(uint256(0), bytes(""));
-            return (result, next);
-        }
-        bytes memory value = values[pos];
-        next = pos + 1;
-        if (q.kind == Kind.ADDR) {
-            // Durin: empty -> address(0), else the 20-byte address (coin 60 only ever holds 0 or 20 bytes)
-            address a;
-            if (value.length == 20) a = address(bytes20(value));
-            result = abi.encode(a);
+            result = value;
+        } else if (q.kind == Kind.ADDR) {
+            // as the L2 resolver's addr(bytes32): the first 20 bytes of the coin-60 address
+            result = abi.encode(address(bytes20(value)));
         } else if (q.kind == Kind.TEXT) {
             result = abi.encode(string(value));
         } else {
@@ -462,8 +473,8 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7
         }
     }
 
-    /// @notice Holder path: the L2 token owner of `name`, proven against the verifier's latest
-    ///         context. Can't overwrite an active ENSv2-origin override.
+    /// @notice Holder path: the L2 token owner of `name` in the covering config's tree, proven against
+    ///         the verifier's latest context. Can't overwrite an active ENSv2-origin override.
     function setOverridesAsHolder(
         bytes calldata name,
         OverrideWrite[] calldata writes,
@@ -493,15 +504,16 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7
     }
 
     /// @notice What the app asks the gateway to prove for the holder path (prove it against the
-    ///         verifier's latest context).
+    ///         verifier's latest context). The request embeds the current L1 time; a proof for it stays
+    ///         usable as long as the walk's storage reads are the same at the time of the write.
     function holderRequest(bytes calldata name)
         external
         view
         returns (IGatewayVerifier verifier, GatewayRequest memory req, string[] memory urls)
     {
-        (bytes32 configNode, , Config memory cfg, ) = _requireCovered(name);
+        (bytes32 configNode, uint256 configOffset, Config memory cfg, ) = _requireCovered(name);
         verifier = effectiveVerifier(cfg);
-        req = DurinRequests.forOwner(cfg.l2Registry, NameCoder.namehash(name, 0));
+        req = EnsV2Requests.forHolder(cfg.rootRegistry, _labelsBelow(name, configOffset), uint64(block.timestamp));
         urls = _gatewayURLs[configNode];
         if (urls.length == 0) urls = verifier.gatewayURLs();
     }
@@ -521,8 +533,9 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7
         }
     }
 
-    /// @dev Proves msg.sender owns `name`'s token in the covering config's L2Registry, using the
-    ///      verifier's latest context (never a caller-supplied one).
+    /// @dev Proves msg.sender holds `name`'s token in the covering config's tree at the current L1 time
+    ///      (`EnsV2Requests.forHolder`), using the verifier's latest context (never a caller-supplied one).
+    ///      The configured name itself has no holder (no token in its own tree).
     /// @return node `namehash(name)`.
     /// @return scope Override scope of `name` under its covering config.
     function _authHolder(bytes calldata name, bytes calldata proof)
@@ -533,13 +546,21 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7
         (bytes32 configNode, uint256 configOffset, Config memory cfg, ) = _requireCovered(name);
         node = NameCoder.namehash(name, 0);
         scope = _scope(name, configOffset, configNode);
-        IGatewayVerifier verifier = effectiveVerifier(cfg);
-        (bytes[] memory values, ) = verifier.getStorageValues(
-            verifier.getLatestContext(), DurinRequests.forOwner(cfg.l2Registry, node), proof
-        );
-        _checkBaseNode(name, configOffset, _word(values[0]));
-        address owner = address(uint160(uint256(_word(values[1]))));
+        address owner = _provenHolder(cfg, _labelsBelow(name, configOffset), proof);
         if (owner != msg.sender) revert NotHolder(owner);
+    }
+
+    function _provenHolder(Config memory cfg, bytes memory labels, bytes calldata proof)
+        internal
+        view
+        returns (address)
+    {
+        IGatewayVerifier verifier = effectiveVerifier(cfg);
+        uint64 l1Now = uint64(block.timestamp);
+        (bytes[] memory values, ) = verifier.getStorageValues(
+            verifier.getLatestContext(), EnsV2Requests.forHolder(cfg.rootRegistry, labels, l1Now), proof
+        );
+        return EnsV2Requests.decodeHolder(values, l1Now);
     }
 
     function _lockedForHolder(bytes memory name, bytes32 node, bytes32 key, Scope memory scope)
@@ -589,7 +610,7 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7
         key = _validRecordKey(w.record);
         // addr(bytes32) reads coin 60 as an address: only empty or 20 bytes are meaningful
         if (
-            w.record.kind == RecordKind.ADDR && w.record.coinType == DurinRequests.COIN_TYPE_ETH
+            w.record.kind == RecordKind.ADDR && w.record.coinType == EnsV2Requests.COIN_TYPE_ETH
                 && w.value.length != 0 && w.value.length != 20
         ) revert InvalidOverrideValue();
     }
@@ -614,11 +635,6 @@ contract UnruggableDurinResolver is GatewayFetchTarget, IExtendedResolver, IERC7
         if (origin == Origin.NONE) return;
         delete _overrides[node][key];
         emit OverrideCleared(node, key, origin, msg.sender);
-    }
-
-    /// @dev First 32 bytes of a verifier output word (zero-padded if shorter).
-    function _word(bytes memory v) internal pure returns (bytes32) {
-        return bytes32(v);
     }
 
     function _auth(bytes calldata name) internal view {

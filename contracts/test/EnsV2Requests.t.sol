@@ -580,6 +580,42 @@ contract EnsV2RequestsTest is Test {
         return EnsV2Requests.decodeRecords(values, qs, uint64(block.timestamp));
     }
 
+    // ------------------------------------------------------------------ fixed resolver
+
+    /// @dev Records of a given resolver + node (no walk): same outputs and decoder as a zero-label walk.
+    function test_forResolverRecords_matchesResolver() public view {
+        Query[] memory qs = _all();
+        uint64 t = uint64(block.timestamp);
+        address apex = address(nc.apexResolver());
+        bytes32 node = _node("app");
+        bytes[] memory got = EnsV2Requests.decodeRecords(_eval(EnsV2Requests.forResolverRecords(apex, node, qs, t)), qs, t);
+        _assertSame(got, _reference("app", qs), "apex");
+        assertEq(string(EnsV2Requests.decodeRecords(
+            _eval(EnsV2Requests.forResolverRecords(apex, node, _one(_text("k")), t)), _one(_text("k")), t
+        )[0]), "apex-k");
+        // alice's records read from her resolver directly
+        (FixedPermissionedResolver aliceRes,,) = nc.nameOf("alice");
+        got = EnsV2Requests.decodeRecords(
+            _eval(EnsV2Requests.forResolverRecords(address(aliceRes), _node("alice.app"), qs, t)), qs, t
+        );
+        _assertSame(got, _reference("alice.app", qs), "alice");
+        // the zero resolver reads nothing
+        got = EnsV2Requests.decodeRecords(_eval(EnsV2Requests.forResolverRecords(address(0), node, qs, t)), qs, t);
+        for (uint256 i; i < qs.length; ++i) {
+            assertEq(got[i], qs[i].kind == Kind.ABI ? abi.encode(uint256(0), bytes("")) : bytes(""));
+        }
+    }
+
+    function test_forResolverRecords_abiAbove8Reverts() public {
+        Query[] memory qs = _one(Query(Kind.ABI, 0, "", 16));
+        vm.expectRevert(abi.encodeWithSelector(UnsupportedContentType.selector, 16));
+        this.buildFixed(qs);
+    }
+
+    function buildFixed(Query[] memory qs) external view returns (GatewayRequest memory) {
+        return EnsV2Requests.forResolverRecords(address(x), _node("inh"), qs, uint64(block.timestamp));
+    }
+
     // ------------------------------------------------------------------ holder
 
     function test_holder() public view {

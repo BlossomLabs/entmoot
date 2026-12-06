@@ -6,11 +6,11 @@ import {VmSafe} from "forge-std/Vm.sol";
 import {stdJson} from "forge-std/StdJson.sol";
 import {IRegistry} from "@ensv2/registry/interfaces/IRegistry.sol";
 import {IGatewayVerifier} from "@unruggable/gateways/IGatewayVerifier.sol";
-import {UnruggableDurinResolver} from "../src/UnruggableDurinResolver.sol";
+import {UnruggableEnsResolver} from "../src/UnruggableEnsResolver.sol";
 import {Chain as ResolverChain} from "../src/ResolverTypes.sol";
 import {ChainsConfig} from "./ChainsConfig.sol";
 
-/// @notice Deploys UnruggableDurinResolver for one L1 using verifiers from deployments/<l1>.json
+/// @notice Deploys UnruggableEnsResolver for one L1 using verifiers from deployments/<l1>.json
 ///         (written by DeployVerifiers) and the root registry and enabled L2s from script/chains.json.
 ///         chainKey i = i-th enabled L2. The chain table is immutable: enabling another L2 later
 ///         means a new resolver deployment.
@@ -24,7 +24,7 @@ contract DeployResolver is Script {
         string memory path = _deploymentPath(l1);
         address[] memory v = vm.readFile(path).readAddressArray(".verifiers");
         vm.startBroadcast();
-        UnruggableDurinResolver r = deploy(l1, v);
+        UnruggableEnsResolver r = deploy(l1, v);
         vm.stopBroadcast();
 
         string memory o = "deployment";
@@ -32,14 +32,14 @@ contract DeployResolver is Script {
         vm.writeJson(vm.serializeAddress(o, "resolver", address(r)), path);
     }
 
-    function deploy(string memory l1, address[] memory v) public returns (UnruggableDurinResolver) {
+    function deploy(string memory l1, address[] memory v) public returns (UnruggableEnsResolver) {
         return deploy(l1, v, "/script/chains.json");
     }
 
     /// @dev Same as deploy(l1, v), reading parameters from `chainsPath` (relative to the project root).
     function deploy(string memory l1, address[] memory v, string memory chainsPath)
         public
-        returns (UnruggableDurinResolver)
+        returns (UnruggableEnsResolver)
     {
         string memory json = vm.readFile(string.concat(vm.projectRoot(), chainsPath));
         string memory base = string.concat("$.", l1);
@@ -57,7 +57,7 @@ contract DeployResolver is Script {
                 verifier: IGatewayVerifier(v[i])
             });
         }
-        return new UnruggableDurinResolver(IRegistry(root), chains);
+        return new UnruggableEnsResolver(IRegistry(root), chains);
     }
 
     /// @dev deployments/<l1>.json only for a real broadcast; dry runs write deployments/<l1>.dryrun.json
