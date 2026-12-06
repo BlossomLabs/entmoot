@@ -5,7 +5,7 @@
 // Any failure shows "Couldn't verify" with the failed step's detail, drops every positive label and offers no
 // download. Facts from Entmoot's index (which tag points here) are labelled as such.
 import { useQuery } from '@tanstack/react-query';
-import { Link, useParams } from 'react-router';
+import { Link, useParams, useSearchParams } from 'react-router';
 import GetRelease from '../components/packages/GetRelease';
 import SecurityBanner from '../components/packages/SecurityBanner';
 import TagBadge from '../components/packages/TagBadge';
@@ -26,9 +26,7 @@ const PENDING: VerifyStep[] = [
   { id: 'ipfs', status: 'pending' },
 ];
 
-/** A path segment starting with a digit is a version (`3.0.29`, `1.0.0-rc.1`); anything else a tag (`latest`). */
-const kindOf = (v: string): ReleaseKind => (/^\d/.test(v) ? 'version' : 'tag');
-
+const PLAIN_VERSION = /^\d+\.\d+\.\d+$/;
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export default function Version() {
@@ -36,7 +34,10 @@ export default function Version() {
   const ns = params.ns;
   const name = params.name ?? '';
   const version = params.version ?? '';
-  const kind = kindOf(version);
+  // versionName's own inference (only x.y.z is a version, so a tag like `2024` stays a tag); links to
+  // indexed versions that are not plain x.y.z carry ?kind=version (see versionPath).
+  const [search] = useSearchParams();
+  const kind: ReleaseKind | undefined = search.get('kind') === 'version' ? 'version' : undefined;
 
   let ensName: string | undefined;
   let nameError: string | undefined;
@@ -47,10 +48,11 @@ export default function Version() {
     nameError = message(e);
   }
   const valid = ensName !== undefined;
+  const isTag = kind !== 'version' && !PLAIN_VERSION.test(version);
 
   const release = useQuery({
     queryKey: ['release', ns, name, version, kind] as const,
-    queryFn: ({ signal }) => resolveRelease(ns as Ns, name, version, { kind, signal }),
+    queryFn: ({ signal }) => resolveRelease(ns as Ns, name, version, kind ? { kind, signal } : { signal }),
     enabled: valid,
     retry: false,
     staleTime: 60_000,
@@ -89,7 +91,9 @@ export default function Version() {
   const ok = (id: VerifyStep['id']) => steps.find((s) => s.id === id)?.status === 'ok';
   const verified = !failed && ok('colibri') && ok('proof');
   const contentChecked = verified && ok('ipfs');
-  const texts = verified ? release.data!.texts : {};
+  // Text records are part of the verified answer: shown once colibri and proof pass, whatever the ipfs step does.
+  const recordsVerified = release.isSuccess && ok('colibri') && ok('proof');
+  const texts = recordsVerified ? release.data!.texts : {};
   const m = contentChecked ? manifest.data : undefined;
 
   const title = `${name} ${version}`;
@@ -108,7 +112,7 @@ export default function Version() {
         <div className="flex flex-wrap items-center gap-2">
           {verified && <TrustLabel kind="verified" />}
           {contentChecked && <TrustLabel kind="content-checked" />}
-          {kind === 'tag' && verified && texts.version && <TagBadge tag={version} version={texts.version} />}
+          {isTag && verified && texts.version && <TagBadge tag={version} version={texts.version} />}
           {!failed && !verified && (
             <span role="status" className="text-sm text-muted">
               Checking on Ethereum…

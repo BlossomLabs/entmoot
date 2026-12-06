@@ -1,4 +1,5 @@
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { Link } from 'react-router';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { deferred, renderRoutes } from '../../test/app/render';
 import type { PackageDetail } from '../lib/index-api';
@@ -73,7 +74,8 @@ describe('Version', () => {
     for (const id of ['colibri', 'proof', 'ipfs']) expect(status(id).getByText('Checking…')).toBeInTheDocument();
     expect(screen.queryByText('Verified')).toBeNull();
     await waitFor(() => expect(resolveRelease).toHaveBeenCalled());
-    expect(resolveRelease).toHaveBeenCalledWith('dnp', 'prysm', '3.0.29', expect.objectContaining({ kind: 'version', signal: expect.any(AbortSignal) }));
+    expect(resolveRelease).toHaveBeenCalledWith('dnp', 'prysm', '3.0.29', expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect((resolveRelease.mock.calls[0][3] as { kind?: string }).kind).toBeUndefined();
 
     await act(async () => r.resolve(release()));
     await waitFor(() => expect(status('colibri').getByText('Passed')).toBeInTheDocument());
@@ -122,7 +124,8 @@ describe('Version', () => {
   it('a bad version in the URL is an error, not a lookup', async () => {
     resolveRelease.mockRejectedValue(new InvalidNameError('invalid version "3..x"'));
     renderRoutes('/packages/dnp/prysm/3..x', routes);
-    expect(await screen.findByRole('alert')).toHaveTextContent(/invalid version/);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/invalid/);
+    expect(resolveRelease).not.toHaveBeenCalled();
     expect(screen.queryByText('Verified')).toBeNull();
   });
 
@@ -164,11 +167,61 @@ describe('Version', () => {
     expect(screen.queryByText('Security notice')).toBeNull();
   });
 
-  it('resolves a tag as a tag', async () => {
+  it('resolves a tag by name inference (no kind)', async () => {
     renderRoutes('/packages/dnp/prysm/quickbeam', routes);
     await waitFor(() => expect(resolveRelease).toHaveBeenCalled());
-    expect(resolveRelease).toHaveBeenCalledWith('dnp', 'prysm', 'quickbeam', expect.objectContaining({ kind: 'tag' }));
+    expect(resolveRelease.mock.calls[0].slice(0, 3)).toEqual(['dnp', 'prysm', 'quickbeam']);
+    expect((resolveRelease.mock.calls[0][3] as { kind?: string }).kind).toBeUndefined();
     expect(screen.getByText('npx entmoot pull quickbeam.prysm.dnp.dappnode.blossomlabs.eth')).toBeInTheDocument();
+  });
+
+  it('resolves a tag that starts with a digit (2024) as a tag', async () => {
+    renderRoutes('/packages/dnp/prysm/2024', routes);
+    await waitFor(() => expect(resolveRelease).toHaveBeenCalled());
+    expect(resolveRelease.mock.calls[0].slice(0, 3)).toEqual(['dnp', 'prysm', '2024']);
+    expect((resolveRelease.mock.calls[0][3] as { kind?: string }).kind).toBeUndefined();
+    expect(screen.getByText('npx entmoot pull 2024.prysm.dnp.dappnode.blossomlabs.eth')).toBeInTheDocument();
+  });
+
+  it('resolves a non-plain version as a version with ?kind=version', async () => {
+    renderRoutes('/packages/dnp/prysm/1.0.0-rc.1?kind=version', routes);
+    await waitFor(() => expect(resolveRelease).toHaveBeenCalled());
+    expect(resolveRelease).toHaveBeenCalledWith('dnp', 'prysm', '1.0.0-rc.1', expect.objectContaining({ kind: 'version' }));
+    expect(screen.getByText('npx entmoot pull v1-0-0-rc-1.prysm.dnp.dappnode.blossomlabs.eth')).toBeInTheDocument();
+  });
+
+  it('shows the verified security record even when the IPFS check fails, without the Verified label', async () => {
+    resolveRelease.mockResolvedValue(release({ version: '3.0.29', security: 'CVE-2026-1: update to 3.0.30' }));
+    releaseFiles.mockRejectedValue(new Error('block bafy does not match its CID'));
+    renderRoutes('/packages/dnp/prysm/3.0.29', routes);
+    expect(await screen.findByRole('alert')).toHaveTextContent('block bafy does not match its CID');
+    expect(screen.getByRole('note')).toHaveTextContent('CVE-2026-1: update to 3.0.30');
+    expect(screen.queryByText('Verified')).toBeNull();
+  });
+
+  it('navigating from a verified version to another shows no Verified until the new one passes', async () => {
+    const b = deferred<Release>();
+    resolveRelease.mockImplementation((_ns: string, _n: string, v: string) =>
+      v === '3.0.29' ? Promise.resolve(release()) : b.promise,
+    );
+    renderRoutes('/packages/dnp/prysm/3.0.29', [
+      {
+        path: '/packages/:ns/:name/:version',
+        element: (
+          <>
+            <Version />
+            <Link to="/packages/dnp/prysm/3.0.30">next version</Link>
+          </>
+        ),
+      },
+    ]);
+    expect(await screen.findByText('Verified')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('link', { name: 'next version' }));
+    await waitFor(() => expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('prysm 3.0.30'));
+    expect(screen.queryByText('Verified')).toBeNull();
+    expect(status('colibri').getByText('Checking…')).toBeInTheDocument();
+    await act(async () => b.resolve({ ...release({ version: '3.0.30' }), cid: 'bafyother' }));
+    expect(await screen.findByText('Verified')).toBeInTheDocument();
   });
 
   it('aborts the check when it unmounts', async () => {

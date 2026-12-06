@@ -11,7 +11,7 @@ import { PackageAvatar } from '../components/packages/PackageCard';
 import TagBadge from '../components/packages/TagBadge';
 import TrustLabel from '../components/packages/TrustLabel';
 import { CouldNotVerify, failureOf } from '../components/packages/VerifySteps';
-import VersionList from '../components/packages/VersionList';
+import VersionList, { versionPath } from '../components/packages/VersionList';
 import { type Ns, type PackageDetail, IndexError, avatarUrl, fetchPackage, isNs } from '../lib/index-api';
 import { ReleaseError, checkPackageName, resolveRelease, versionName } from '../lib/packages';
 import { type DappnodeManifest, type ReleaseFile, downloadFile, releaseFiles, releaseManifest } from '../lib/release';
@@ -52,6 +52,15 @@ function useObjectUrl(blob: Blob | undefined): string | undefined {
   return url;
 }
 
+function isHttpUrl(href: string): boolean {
+  try {
+    const u = new URL(href);
+    return u.protocol === 'https:' || u.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 const validName = (name: string | undefined): name is string => {
   try {
     checkPackageName(name ?? '');
@@ -63,7 +72,8 @@ const validName = (name: string | undefined): name is string => {
 
 function About({ manifest }: { manifest: DappnodeManifest }) {
   const runs = manifest.upstreamVersion ?? manifest.upstream?.map((u) => (u.repo ? `${u.repo} ${u.version}` : u.version)).join(', ');
-  const links = Object.entries(manifest.links ?? {});
+  // parseManifest already keeps only http(s) URLs; checked again here because these become hrefs.
+  const links = Object.entries(manifest.links ?? {}).filter(([, href]) => isHttpUrl(href));
   return (
     <div className="flex flex-col gap-3 rounded-2xl border border-border bg-surface p-5">
       <span className="flex flex-wrap items-center gap-2">
@@ -247,7 +257,7 @@ export default function Package() {
         </div>
         {checkVersion && (
           <Link
-            to={`/packages/${ns}/${name}/${encodeURIComponent(checkVersion)}`}
+            to={versionPath(ns, name, checkVersion)}
             className="inline-flex min-h-11 items-center justify-center rounded-lg bg-primary px-5 text-[15px] font-semibold text-white no-underline hover:bg-primary-hover hover:text-white"
           >
             Check latest release

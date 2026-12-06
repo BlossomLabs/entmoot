@@ -21,6 +21,15 @@ export function contenthashCid(ch: Hex): string | undefined {
   }
 }
 
+/**
+ * The Version page path of an indexed version. Plain x.y.z versions are read as versions by name inference;
+ * others (e.g. `1.0.0-rc.1`) carry `?kind=version`, so a tag like `2024` is never mistaken for a version.
+ */
+export function versionPath(ns: Ns, name: string, version: string): string {
+  const path = `/packages/${ns}/${name}/${encodeURIComponent(version)}`;
+  return /^\d+\.\d+\.\d+$/.test(version) ? path : `${path}?kind=version`;
+}
+
 const short = (s: string) => (s.length > 18 ? `${s.slice(0, 10)}…${s.slice(-6)}` : s);
 const label = (v: string) => {
   try {
@@ -80,7 +89,7 @@ export default function VersionList({
                 return (
                   <tr key={v.index} className="border-b border-border/60 text-sm last:border-b-0">
                     <td className="px-4 py-3.5">
-                      <Link to={`/packages/${ns}/${name}/${encodeURIComponent(v.version)}`} className="font-semibold no-underline">
+                      <Link to={versionPath(ns, name, v.version)} className="font-semibold no-underline">
                         {v.version}
                       </Link>
                     </td>

@@ -169,6 +169,29 @@ describe('Package', () => {
     expect(screen.getByRole('link', { name: '1.0.0' })).toBeInTheDocument();
   });
 
+  it('links a non-plain indexed version with ?kind=version, plain ones as-is', async () => {
+    fetchPackage.mockResolvedValue(
+      detail({ versionsList: [...detail().versionsList, { version: '3.2.0-rc.1', contenthash: CH as `0x${string}`, index: 3 }] }),
+    );
+    renderRoutes('/packages/dnp/prysm', routes);
+    expect(await screen.findByRole('link', { name: '3.2.0-rc.1' })).toHaveAttribute('href', '/packages/dnp/prysm/3.2.0-rc.1?kind=version');
+    expect(screen.getByRole('link', { name: '3.0.28' })).toHaveAttribute('href', '/packages/dnp/prysm/3.0.28');
+  });
+
+  it('refuses an invalid package name without any lookup', () => {
+    renderRoutes('/packages/dnp/Bad_Name', routes);
+    expect(screen.getByRole('alert')).toHaveTextContent('is not a package name');
+    expect(resolveRelease).not.toHaveBeenCalled();
+    expect(fetchPackage).not.toHaveBeenCalled();
+  });
+
+  it('drops manifest links that are not http(s) at render time', async () => {
+    releaseManifest.mockResolvedValue({ ...manifest, links: { homepage: 'https://prysm.example/', evil: 'javascript:alert(1)' } });
+    renderRoutes('/packages/dnp/prysm', routes);
+    expect(await screen.findByRole('link', { name: 'homepage' })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'evil' })).toBeNull();
+  });
+
   it('says when the package is not in the index', async () => {
     fetchPackage.mockRejectedValue(new IndexError('not found', 404));
     resolveRelease.mockReturnValue(new Promise(() => {}));
