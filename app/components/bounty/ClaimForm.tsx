@@ -327,7 +327,8 @@ function ClaimPanel({ contenthash, stale }: { contenthash: Hex; stale: boolean }
   const fileInput = useRef<HTMLInputElement>(null);
 
   const coveredReviews = reviews.data ? vettedReviews(reviews.data).filter((r) => r.covered) : [];
-  /** The index answered and says no review is covered: a hint, but the claim would revert, so submit is off. */
+  /** The index answered and says no review is covered: only a warning. The index may lag the chain, so filing stays
+   *  open and is gated on the simulation instead (a NotCovered revert there stops it before the wallet). */
   const notCovered = reviews.isSuccess && !reviews.data.pending && coveredReviews.length === 0;
   const coveredUntil = coveredReviews.reduce<number | undefined>((m, r) => (r.coveredUntil && (!m || r.coveredUntil > m) ? r.coveredUntil : m), undefined);
   const names = coveredReviews.map((r) => reviewerName(reviewers.data?.find((x) => x.agentId === r.agentId), r.agentId));
@@ -337,7 +338,7 @@ function ClaimPanel({ contenthash, stale }: { contenthash: Hex; stale: boolean }
   const working = phase.k === 'simulating' || phase.k === 'wallet';
   const fileSource = report.source === 'file';
   const ready = !!report.hash && !!report.salt;
-  const canFile = !!pool && ready && onArbitrum && !notCovered && !stale && !working && phase.k !== 'sent';
+  const canFile = !!pool && ready && onArbitrum && !stale && !working && phase.k !== 'sent';
   /** The commitment for the account connected now (recomputed at send time from the live account). */
   const preview = ready && w.address ? commitmentOfReportHash(w.address, report.salt!, report.hash!) : undefined;
 
@@ -437,7 +438,13 @@ function ClaimPanel({ contenthash, stale }: { contenthash: Hex; stale: boolean }
         ) : reviews.data.pending ? (
           <span className="text-muted">Entmoot's index hasn't read this release's reviews yet. The pool decides when you file.</span>
         ) : notCovered ? (
-          <strong className={errorText}>Not covered — a claim would revert</strong>
+          <span role="note" className="flex flex-col gap-0.5 rounded-lg bg-[#FFF6DE] px-3 py-2 text-[#002C41]">
+            <strong>Probably not covered</strong>
+            <span>
+              Entmoot's index shows no covered review of this release, so the pool would likely refuse the claim (NotCovered). The index can lag
+              the chain: filing first simulates the claim, and nothing is sent if it would revert.
+            </span>
+          </span>
         ) : (
           <span>
             {coveredUntil ? `Covered until ${isoDay(coveredUntil)}` : 'Covered'} · reviewed by {names.join(', ')}

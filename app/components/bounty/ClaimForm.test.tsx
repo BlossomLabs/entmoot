@@ -335,13 +335,35 @@ describe('ClaimForm', () => {
     expect(await filed()).toBeDisabled();
   });
 
-  it('a release with no covered review shows "Not covered — a claim would revert" and disables submit', async () => {
+  it("the index's \"not covered\" is a warning, not a gate: filing stays possible and still goes through the simulation (M6)", async () => {
     fetchReviews.mockResolvedValue(notCovered);
     open();
     await writeReport();
-    expect(await screen.findByText('Not covered — a claim would revert')).toBeInTheDocument();
-    expect(await filed()).toBeDisabled();
-    expect(simulate).not.toHaveBeenCalled();
+    const warning = await screen.findByText(/Entmoot's index shows no covered review/);
+    expect(warning.closest('[role="note"]')).not.toBeNull();
+    expect(await filed()).toBeEnabled();
+    fireEvent.click(await filed());
+    await waitFor(() => expect(send).toHaveBeenCalled());
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(simulate.mock.invocationCallOrder[0]).toBeLessThan(send.mock.invocationCallOrder[0]);
+  });
+
+  it('not covered on the index and the simulation reverts: nothing is sent (M6)', async () => {
+    fetchReviews.mockResolvedValue(notCovered);
+    const data = encodeErrorResult({ abi: bountyPoolAbi, errorName: 'NotCovered', args: [keccak256(CH)] });
+    simulate.mockRejectedValue(
+      new ContractFunctionExecutionError(new ContractFunctionRevertedError({ abi: bountyPoolAbi, data, functionName: 'claim' }), {
+        abi: bountyPoolAbi,
+        functionName: 'claim',
+        args: [keccak256(CH), keccak256(toBytes(REPORT))],
+        contractAddress: POOL,
+      }),
+    );
+    open();
+    await writeReport();
+    fireEvent.click(await filed());
+    expect(await screen.findByRole('alert')).toHaveTextContent(/NotCovered/);
+    expect(send).not.toHaveBeenCalled();
   });
 
   it('shows the revert reason when the simulation fails, and sends nothing', async () => {
