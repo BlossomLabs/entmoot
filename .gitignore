@@ -6,3 +6,5 @@ contracts/cache
 contracts/broadcast
 mirror/out/
 agents/hunter/out/
+build/
+.react-router/

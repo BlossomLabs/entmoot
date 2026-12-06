@@ -11,6 +11,8 @@
     "test:reviews": "forge build --root contracts && vitest run --config vitest.reviews.config.ts",
     "test:agents": "forge build --root contracts && vitest run --config vitest.agents.config.ts",
     "test:gateway": "vitest run --config vitest.gateway.config.ts",
+    "test:api": "vitest run --config vitest.api.config.ts",
+    "test:app": "vitest run --config vitest.app.config.ts",
     "reviewer": "bun --env-file=.env agents/reviewer/main.ts",
     "mirror:import": "bun --env-file=.env mirror/cli.ts"
   },
@@ -21,6 +23,11 @@
     "@ipld/car": "^6.2.1",
     "@ipld/dag-pb": "^4.2.0",
     "@namestone/ezccip": "^0.1.2",
+    "@react-router/dev": "^8.5.3",
+    "@testing-library/jest-dom": "^8.0.0",
+    "@testing-library/react": "^16.3.3",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
     "@unruggable/gateways": "1.3.5",
     "@x402/core": "^2.33.0",
     "@x402/evm": "^2.33.0",
@@ -29,12 +36,24 @@
     "ipfs-unixfs": "^14.0.0",
     "ipfs-unixfs-exporter": "^16.2.7",
     "ipfs-unixfs-importer": "^17.1.1",
+    "jsdom": "^31.0.1",
     "multiformats": "^14.0.8",
     "prool": "^0.3.0",
     "tar": "^7.5.0",
+    "typescript": "^7.0.2",
     "viem": "^2.58.10",
+    "vite": "^8.4.1",
     "vitest": "^5.1.2",
     "yaml": "^2.9.1"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "@fontsource/poppins": "5.3.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "isbot": "^5.2.5",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router": "^8.5.3",
+    "tailwindcss": "^4.3.5"
+  }
 }

@@ -1,0 +1,62 @@
+@import "@fontsource/poppins/400.css";
+@import "@fontsource/poppins/500.css";
+@import "@fontsource/poppins/600.css";
+@import "@fontsource/poppins/700.css";
+@import "tailwindcss";
+
+:root {
+  --blue-1: #06d4e7;
+  --blue-2: #00b1f4;
+  --blue-3: #007dfc;
+  --purple: #9333ea;
+  --purple-dark: #7a27d3;
+  --pink: #e60af6;
+  --navy: #002c41;
+  --yellow: #ffb900;
+  --bg: #f8f8f8;
+  --surface: #ffffff;
+  --border: #dddddd;
+  --text: #002c41;
+  --muted: #3d3d3d;
+  --link: #0062c7;
+  --primary: #006bd6;
+  --primary-hover: #0056ad;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #121212;
+    --surface: #1c1c1c;
+    --border: #333333;
+    --text: #f2f6f8;
+    --muted: #b8c2c8;
+    --link: #5ab4ff;
+  }
+}
+
+@theme inline {
+  --font-sans: "Poppins", sans-serif;
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-border: var(--border);
+  --color-ink: var(--text);
+  --color-muted: var(--muted);
+  --color-link: var(--link);
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-navy: var(--navy);
+  --color-purple: var(--purple);
+  --color-pink: var(--pink);
+  --color-yellow: var(--yellow);
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Poppins", sans-serif;
+}
+
+a {
+  color: var(--link);
+}
