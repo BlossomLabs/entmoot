@@ -39,10 +39,10 @@ import { serve } from '@namestone/ezccip/serve';
 import { Gateway, UncheckedRollup } from '@unruggable/gateways';
 import {
   BATCH_GATEWAY,
-  CODE_SIZE_LIMIT,
   type L2Ops,
   abis,
   artifact,
+  deployEnsResolver,
   deployL2Factory,
   dnsEncode,
   freePort,
@@ -122,8 +122,7 @@ export async function startNode(forkUrl: string, chain: Chain, extra: Partial<Pa
  * UnruggableEnsResolver (chainKey 0 = Arbitrum One). On L2: the L2NamesFactory.
  */
 export async function startForks() {
-  // UnruggableEnsResolver is above EIP-170 (see CODE_SIZE_LIMIT in test/e2e/setup.ts)
-  const l1 = await startNode(RPC_L1!, mainnet, { codeSizeLimit: CODE_SIZE_LIMIT });
+  const l1 = await startNode(RPC_L1!, mainnet);
   const l2 = await startNode(RPC_L2!, arbitrum, { hardfork: 'Cancun' }); // controllers use EIP-1153
 
   const provider = new JsonRpcProvider(l2.rpcUrl, arbitrum.id, { staticNetwork: true });
@@ -135,7 +134,7 @@ export async function startForks() {
   const verifier = await l1.deploy('UncheckedVerifier', [[ccip.endpoint], UNCHECKED_WINDOW, hooks], {
     GatewayVM: await l1.deploy('GatewayVM'),
   });
-  const resolver = await l1.deploy('UnruggableEnsResolver', [ENS.root, [{ chainId: BigInt(arbitrum.id), verifier }]]);
+  const resolver = await deployEnsResolver(l1.deploy, ENS.root, [{ chainId: BigInt(arbitrum.id), verifier }]);
   const factory = await deployL2Factory(l2.ops);
 
   /**

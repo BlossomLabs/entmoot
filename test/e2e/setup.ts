@@ -36,12 +36,6 @@ export const OWNER_TOKEN_ROLES =
 const TTL = 365n * 24n * 3600n;
 const ROLE_REGISTRAR = 1n;
 const MAX_EXPIRY = 2n ** 64n - 1n; // L2 names never expire
-/**
- * Code size limit for the anvil nodes. TODO(blocker): UnruggableEnsResolver is 26,948 bytes of runtime
- * code (forge build --sizes), above EIP-170's 24,576, so it can't be deployed on Ethereum as is; drop this
- * override once it fits.
- */
-export const CODE_SIZE_LIMIT = 0x8000;
 export const BATCH_GATEWAY = 'x-batch-gateway:true';
 
 type Artifact = {
@@ -121,9 +115,6 @@ export async function launch() {
     host: '127.0.0.1',
     binary: process.env.ANVIL_BIN ?? 'anvil',
     hardfork: 'Cancun', // the L2 controllers use transient storage (EIP-1153)
-    // UnruggableEnsResolver's runtime code is above the EIP-170 limit (24,576 bytes); lifted here so its
-    // behaviour can be tested. See CODE_SIZE_LIMIT.
-    codeSizeLimit: CODE_SIZE_LIMIT,
   });
   await anvil.start();
   const rpcUrl = `http://127.0.0.1:${port}`;
@@ -198,7 +189,7 @@ export async function launch() {
     account: deployer,
   });
 
-  const resolver = await deploy('UnruggableEnsResolver', [root, [{ chainId: BigInt(foundry.id), verifier }]]);
+  const resolver = await deployEnsResolver(deploy, root, [{ chainId: BigInt(foundry.id), verifier }]);
 
   /** Registers `label.eth` to `owner` with `resolver` and its own user registry. */
   async function registerEth(label: string, owner: Address, resolverAddr: Address = resolver) {
@@ -293,6 +284,19 @@ export async function launch() {
     newPackageTree,
     shutdown,
   };
+}
+
+/**
+ * Deploys the external library `EnsV2RequestsLinked` and `UnruggableEnsResolver` linked to it (as
+ * contracts/script/DeployResolver.s.sol does).
+ */
+export async function deployEnsResolver(
+  deploy: (name: string, args?: unknown[], libs?: Record<string, Address>) => Promise<Address>,
+  root: Address,
+  chains: { chainId: bigint; verifier: Address }[],
+): Promise<Address> {
+  const EnsV2RequestsLinked = await deploy('EnsV2RequestsLinked');
+  return deploy('UnruggableEnsResolver', [root, chains], { EnsV2RequestsLinked });
 }
 
 // ------------------------------------------------------------------ L2 tree builders

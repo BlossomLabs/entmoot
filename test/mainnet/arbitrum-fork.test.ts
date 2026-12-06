@@ -27,7 +27,7 @@ import { arbitrum, mainnet } from 'viem/chains';
 import { labelhash, namehash } from 'viem/ens';
 import { serve } from '@hono/node-server';
 import { createApp } from '../../gateway/app';
-import { BATCH_GATEWAY, CODE_SIZE_LIMIT, type NamesTree, abis, dnsEncode, deployNamesTree, expectRevert, freePort, issueName } from '../e2e/setup';
+import { BATCH_GATEWAY, type NamesTree, abis, deployEnsResolver, dnsEncode, deployNamesTree, expectRevert, freePort, issueName } from '../e2e/setup';
 import { ARB, ENS, RPC_L1, RPC_L2, forkDescribe, profiles, startForks, startNode } from './forks';
 
 const LABEL = 'moistbandz';
@@ -83,7 +83,7 @@ forkDescribe('mainnet fork + live Arbitrum One (real BoLD proofs)', () => {
   }
 
   beforeAll(async () => {
-    l1 = await startNode(RPC_L1!, mainnet, { codeSizeLimit: CODE_SIZE_LIMIT });
+    l1 = await startNode(RPC_L1!, mainnet);
 
     // gateway: the deployed Hono app (gateway/app.ts), L1 = the fork, L2 = live Arbitrum One.
     // TEST_GATEWAY_URL=<origin> uses a hosted gateway instead (it reads real mainnet, which matches the
@@ -115,7 +115,7 @@ forkDescribe('mainnet fork + live Arbitrum One (real BoLD proofs)', () => {
       [[`${origin}/arb`], BigInt(ARB.window), hooks, ARB.rollupAddress, BigInt(ARB.minAge), true],
       libs,
     );
-    resolver = await l1.deploy('UnruggableEnsResolver', [ENS.root, [{ chainId: BigInt(arbitrum.id), verifier }]]);
+    resolver = await deployEnsResolver(l1.deploy, ENS.root, [{ chainId: BigInt(arbitrum.id), verifier }]);
 
     // the real ENSv2 owner points the name at our resolver and configures it (wildcard)
     const tokenId = await l1.client.readContract({ address: ENS.ethRegistry, abi: ethRegistryAbi, functionName: 'getTokenId', args: [BigInt(labelhash(LABEL))] });
