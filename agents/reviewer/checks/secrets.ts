@@ -245,7 +245,7 @@ async function scanArchive(a: ImageArchive, work: string, o: ScanOptions, out: F
   const decompressBudget = new Budget(o.maxUnpackedBytes);
   const budget = new Budget(o.maxUnpackedBytes);
   const outer = join(work, 'outer');
-  const plain = await toPlainTar(a.path, join(work, 'plain.tar'), decompressBudget, o.decompressXz);
+  const plain = await toPlainTar(a.path, join(work, 'plain.tar'), decompressBudget, o.decompressXz, o.signal);
   const outerRes = await unpackTar(plain, outer, budget);
   reportUnpack(a, a.name, outerRes, out);
   let n = 0;
@@ -266,7 +266,7 @@ async function scanArchive(a: ImageArchive, work: string, o: ScanOptions, out: F
     // A layer: unpack it (gunzip first when compressed) and scan its files. One level only.
     const layerTar = kind === 'gzip' ? join(work, `layer-${n}.tar`) : p;
     if (kind === 'gzip') {
-      await gunzipTo(p, layerTar, decompressBudget);
+      await gunzipTo(p, layerTar, decompressBudget, o.signal);
       const inner = await sniff(layerTar);
       if (inner === 'unsupported') {
         out.push(unscannable(a, 'a gzip blob wraps a format this tool cannot open.', label));

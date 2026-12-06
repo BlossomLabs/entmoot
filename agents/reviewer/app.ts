@@ -55,7 +55,7 @@ export function createApp(cfg: AppConfig) {
   const { client, account, agentId, reviewRegistry, x402, store, secrets } = cfg;
   if (!/^\d+(\.\d{1,6})?$/.test(cfg.priceUsdc) || Number(cfg.priceUsdc) <= 0) throw new Error('PRICE_USDC must be a positive USDC amount');
   const log = cfg.log ?? (() => {});
-  const chain = { client, account, agentId, reviewRegistry, secrets, serialTx: serial(), receiptTimeoutMs: cfg.receiptTimeoutMs, watchIntervalMs: cfg.watchIntervalMs };
+  const chain = { client, account, agentId, reviewRegistry, secrets, serialTx: serial(), receiptTimeoutMs: cfg.receiptTimeoutMs, watchIntervalMs: cfg.watchIntervalMs, log };
   const runner = new JobRunner(store, (id) => runJob(store, id, cfg.job, chain), cfg.maxConcurrentJobs ?? 1);
   runner.resume();
   /** Paid requests being verified and settled, per release: a second one waits instead of paying twice. */

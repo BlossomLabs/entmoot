@@ -23,9 +23,10 @@ export const OSV_URL = 'https://api.osv.dev/v1/vulns/';
 export const defaultRun: VulnDeps['run'] = async (cmd, args, signal) => (await execFileP(cmd, args, { maxBuffer: 512 * 1024 * 1024, timeout: TOOL_TIMEOUT_MS, signal })).stdout;
 
 /** OSV record for an advisory id, or undefined when OSV does not know it. */
-async function osvRecord(id: string, deps: VulnDeps, cache: Map<string, any>): Promise<any | undefined> {
+async function osvRecord(id: string, deps: VulnDeps, cache: Map<string, any>, signal?: AbortSignal): Promise<any | undefined> {
   if (cache.has(id)) return cache.get(id);
-  const res = await deps.fetch(OSV_URL + encodeURIComponent(id), { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+  const res = await deps.fetch(OSV_URL + encodeURIComponent(id), { signal: signal ? AbortSignal.any([timeout, signal]) : timeout });
   if (res.status === 404) {
     cache.set(id, undefined);
     return undefined;
@@ -54,7 +55,7 @@ async function scanImage(a: ImageArchive, at: Date, deps: VulnDeps, cache: Map<s
   const work = await mkdtemp(join(tmpdir(), 'review-vulns-'));
   try {
     const budget = new Budget(deps.maxUnpackedBytes ?? DEFAULT_MAX_UNPACKED_BYTES);
-    const tar = await toPlainTar(a.path, join(work, 'image.tar'), budget, deps.decompressXz ?? decompressXzWithBinary);
+    const tar = await toPlainTar(a.path, join(work, 'image.tar'), budget, deps.decompressXz ?? decompressXzWithBinary, signal);
     const sbom = join(work, 'sbom.json');
     await writeFile(sbom, await deps.run('syft', [`docker-archive:${tar}`, '-o', 'syft-json', '-q'], signal));
     const grype = JSON.parse(await deps.run('grype', [`sbom:${sbom}`, '-o', 'json', '-q'], signal));
@@ -67,7 +68,7 @@ async function scanImage(a: ImageArchive, at: Date, deps: VulnDeps, cache: Map<s
       seen.add(`${id}\0${pkg}`);
       const ids = [id, ...(m.relatedVulnerabilities ?? []).map((v: any) => v.id)];
       let rec: any;
-      for (const i of ids) if ((rec = await osvRecord(i, deps, cache))) break;
+      for (const i of ids) if ((rec = await osvRecord(i, deps, cache, signal))) break;
       const grypeFix: string[] = m.vulnerability?.fix?.state === 'fixed' ? (m.vulnerability.fix.versions ?? []) : [];
       if (!rec) {
         if (grypeFix.length) out.push({ check: 'vulns', severity: 'info', title: `${id} in ${pkg}: publication date unverified`, detail: `OSV has no record of ${ids.join(', ')}, so it cannot be shown to predate the review. Fixed in ${grypeFix.join(', ')}.`, file: a.name });

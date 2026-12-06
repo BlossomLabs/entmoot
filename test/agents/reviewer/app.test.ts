@@ -805,6 +805,53 @@ describe('job failures never attest', () => {
       const m = await timedOut('slowmodel', (m) => m.review.mockImplementation(never));
       expect(m.checks).toHaveBeenCalled();
     });
+    it('passes the deadline signal to the checks and the model', async () => {
+      const m = await timedOut('signals', (m) => m.review.mockImplementation(never));
+      const signal: AbortSignal = m.checks.mock.calls[0][2];
+      expect(signal).toBeInstanceOf(AbortSignal);
+      expect(signal.aborted).toBe(true);
+      expect(m.review.mock.calls[0][0].signal.aborted).toBe(true);
+    });
+    it('a stage that resolves after the abort cannot attest', async () => {
+      let late!: () => void;
+      const settled = new Promise<void>((r) => (late = r));
+      const m = await timedOut('latemodel', (m) =>
+        m.review.mockImplementation(async () => {
+          await new Promise((r) => setTimeout(r, 700)); // past the 400 ms deadline, ignoring the signal
+          late();
+          return { summary: 'late pass', findings: [] };
+        }),
+      );
+      await settled;
+      await new Promise((r) => setTimeout(r, 300));
+      expect(m.pin).not.toHaveBeenCalled();
+    });
+    it('after a timeout the job slot is held until the timed-out pipeline settles', async () => {
+      let release!: () => void;
+      const stuck = new Promise<void>((r) => (release = r));
+      const m = mocks();
+      // ignores its abort signal: the slot must stay taken until it returns
+      m.checks.mockImplementationOnce(async () => (await stuck, []));
+      const { app } = await makeApp({ m, timeoutMs: 300, concurrency: 1 });
+      const ids: string[] = [];
+      const cars: Car[] = [];
+      for (const tag of ['slotA', 'slotB']) {
+        const dir = variant('clean', bumpDescription(tag));
+        const car = await carOf(dir, releaseFiles(dir));
+        host(car);
+        cars.push(car);
+        const res = await post(app, { contenthash: car.contenthash }, await pay(await post(app, { contenthash: car.contenthash })));
+        ids.push((await res.json()).jobId);
+      }
+      expect((await waitJob(app, ids[0], 5_000)).status).toBe('failed');
+      await new Promise((r) => setTimeout(r, 600));
+      expect(m.checks).toHaveBeenCalledTimes(1); // the second job has not started
+      expect((await (await app.request(`http://reviewer.test/review/${ids[1]}`)).json()).status).toBe('queued');
+      release();
+      expect((await waitJob(app, ids[1], 10_000)).status).toBe('done');
+      expect(m.checks).toHaveBeenCalledTimes(2);
+      expect((await attestation(cars[0].contenthash)).timestamp).toBe(0n);
+    });
   });
 });
 

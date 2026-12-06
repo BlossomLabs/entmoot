@@ -8,7 +8,7 @@ import { checkCompose } from '../../../agents/reviewer/checks/compose.ts';
 import { checkManifest } from '../../../agents/reviewer/checks/manifest.ts';
 import { buildReport, type Finding } from '../../../agents/reviewer/checks/report.ts';
 import { checkSecrets, pemHits } from '../../../agents/reviewer/checks/secrets.ts';
-import { checkVulns, type VulnDeps } from '../../../agents/reviewer/checks/vulns.ts';
+import { checkVulns, defaultRun, type VulnDeps } from '../../../agents/reviewer/checks/vulns.ts';
 import { defaultChecks } from '../../../agents/reviewer/jobs.ts';
 import { loadRelease } from '../../../agents/reviewer/release.ts';
 
@@ -726,6 +726,31 @@ describe('secrets scan deadline', () => {
     const vuln: VulnDeps = { run: async (cmd) => (cmd === 'syft' ? '{"artifacts":[]}' : '{"matches":[]}'), fetch };
     await expect(defaultChecks(vuln, { secretsTimeoutMs: 1 })(r, new Date())).rejects.toThrow(/secrets scan timed out after 1 ms/);
     expect(await defaultChecks(vuln, { secretsTimeoutMs: 60_000 })(r, new Date())).toBeInstanceOf(Array);
+  });
+});
+
+describe('scanner processes on abort', () => {
+  it('an abort kills the running syft child process', async () => {
+    const bin = scratch();
+    const pidFile = join(bin, 'pid');
+    // a stand-in syft that records its pid and sleeps (exec: the sleep keeps that pid)
+    writeFileSync(join(bin, 'syft'), `#!/bin/sh\necho $$ > ${pidFile}\nexec sleep 30\n`, { mode: 0o755 });
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    try {
+      const r = await loadRelease(join(FIX, 'oldcve'));
+      const ac = new AbortController();
+      const run = checkVulns({ ...r, archives: r.archives.slice(0, 1) }, new Date(), { run: defaultRun, fetch }, ac.signal);
+      for (let i = 0; i < 100 && !existsSync(pidFile); i++) await new Promise((res) => setTimeout(res, 50));
+      const pid = Number(readFileSync(pidFile, 'utf8').trim());
+      expect(() => process.kill(pid, 0)).not.toThrow();
+      ac.abort(new Error('deadline'));
+      await expect(run).rejects.toThrow();
+      await new Promise((res) => setTimeout(res, 200));
+      expect(() => process.kill(pid, 0)).toThrow();
+    } finally {
+      process.env.PATH = path;
+    }
   });
 });
 
