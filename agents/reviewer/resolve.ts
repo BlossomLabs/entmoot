@@ -8,10 +8,15 @@ export const NAMESPACES = ['dnp', 'public'] as const;
 export type Namespace = (typeof NAMESPACES)[number];
 export type PackageRegistries = Partial<Record<Namespace, Address>>;
 
-/** What a review is about. `previous` is the version published just before it in the same repo, if any. */
+/**
+ * What a review is about. Request time resolves only the contenthash (a few reads, unpaid); the version string and
+ * the previous version are looked up in the job, after payment, with `releaseHistory(repo)`.
+ */
 export type Subject = {
   contenthash: Hex;
   name?: string;
+  /** PackageRepo the name resolved through. */
+  repo?: Address;
   version?: string;
   previous?: { version: string; contenthash: Hex };
 };
@@ -79,17 +84,16 @@ export async function resolveName(c: Client, registries: PackageRegistries, name
     [version, contenthash] = await readContract(c, { address: repo, abi: REPO_ABI, functionName: 'getTag', args: [parsed.label] }).catch(revertAs<readonly [string, Hex]>(['', '0x']));
   }
   if (!contenthash || contenthash === '0x') throw new NotFound(`unknown version ${parsed.label} of ${parsed.pkg}`);
-  const h = await history(c, repo, contenthash);
   return {
     contenthash: contenthash.toLowerCase() as Hex,
     name: `${parsed.label}.${parsed.pkg}.${parsed.namespace}${NAME_SUFFIX}`,
-    version: h.version ?? version,
-    previous: h.previous,
+    repo,
+    version: version || undefined,
   };
 }
 
-/** The published version string of `contenthash` and the version right before it, scanning back from the newest. */
-async function history(c: Client, repo: Address, contenthash: Hex): Promise<{ version?: string; previous?: Subject['previous'] }> {
+/** Up to 258 reads, so only called from a paid job. The published version string of `contenthash` and the version right before it, scanning back from the newest. */
+export async function releaseHistory(c: Client, repo: Address, contenthash: Hex): Promise<{ version?: string; previous?: Subject['previous'] }> {
   const count = await readContract(c, { address: repo, abi: REPO_ABI, functionName: 'getVersionsCount' });
   const stop = count > BigInt(MAX_HISTORY) ? count - BigInt(MAX_HISTORY) : 0n;
   for (let i = count - 1n; i >= stop && i >= 0n; i--) {

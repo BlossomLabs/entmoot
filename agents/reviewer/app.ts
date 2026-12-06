@@ -6,9 +6,12 @@ import { SettleError } from '@x402/core/types';
 import { decodePaymentSignatureHeader, encodePaymentRequiredHeader, encodePaymentResponseHeader } from '@x402/core/http';
 import type { x402ResourceServer } from '@x402/core/server';
 import { type Context, Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import { type Account, type Address, type Client, type Hex, getAddress, keccak256 } from 'viem';
+import { getBalance } from 'viem/actions';
 import { redact } from '../../gateway/app.ts';
-import { type JobDeps, JobRunner, JobStore, attestationOf, runJob } from './jobs.ts';
+import { type JobDeps, JobRunner, type JobStore, attestationOf, runJob, serial } from './jobs.ts';
+import { releaseCid } from './ipfs.ts';
 import { NotFound, type PackageRegistries, type Subject, parseContenthash, resolveName } from './resolve.ts';
 
 export const NETWORK = 'eip155:42161';
@@ -31,8 +34,12 @@ export type AppConfig = {
   /** Values that must never appear in a response (RPC URLs, API keys). */
   secrets: string[];
   maxConcurrentJobs?: number;
+  /** Below this agent-wallet balance (wei) no payment is taken (503): a paid job could not attest. */
+  minGasBalanceWei?: bigint;
   log?: (msg: string) => void;
 };
+
+const MAX_BODY_BYTES = 4096;
 
 /** The EIP-3009 authorization a payment carries, as `payer:nonce`; undefined for other payload kinds. */
 function paymentKey(p: PaymentPayload): string | undefined {
@@ -45,7 +52,7 @@ export function createApp(cfg: AppConfig) {
   const { client, account, agentId, reviewRegistry, x402, store, secrets } = cfg;
   if (!/^\d+(\.\d{1,6})?$/.test(cfg.priceUsdc) || Number(cfg.priceUsdc) <= 0) throw new Error('PRICE_USDC must be a positive USDC amount');
   const log = cfg.log ?? (() => {});
-  const chain = { client, account, agentId, reviewRegistry, secrets };
+  const chain = { client, account, agentId, reviewRegistry, secrets, serialTx: serial() };
   const runner = new JobRunner(store, (id) => runJob(store, id, cfg.job, chain), cfg.maxConcurrentJobs ?? 1);
   runner.resume();
   /** Paid requests being verified and settled, per release: a second one waits instead of paying twice. */
@@ -73,7 +80,7 @@ export function createApp(cfg: AppConfig) {
     c.json({ service: 'unruggable reviewer', agentId: agentId.toString(), network: NETWORK, priceUsdc: cfg.priceUsdc, reviewRegistry, payTo: getAddress(account.address) }),
   );
 
-  app.post('/review', async (c) => {
+  app.post('/review', bodyLimit({ maxSize: MAX_BODY_BYTES, onError: (c) => c.json({ message: 'body too large' }, 413) }), async (c) => {
     let body: any;
     try {
       body = await c.req.json();
@@ -91,9 +98,10 @@ export function createApp(cfg: AppConfig) {
       }
     } else if (body?.contenthash !== undefined && body.name === undefined) {
       const ch = parseContenthash(body.contenthash);
-      if (!ch) return c.json({ message: 'contenthash must be a raw ENSIP-7 IPFS contenthash (0xe301…)' }, 400);
+      if (!ch || !releaseCid(ch)) return c.json({ message: 'contenthash must be a raw ENSIP-7 IPFS contenthash (0xe301…)' }, 400);
       subject = { contenthash: ch };
     } else return c.json({ message: 'expected JSON { name } or { contenthash }' }, 400);
+    if (!releaseCid(subject.contenthash)) return c.json({ message: 'the release contenthash is not an IPFS UnixFS directory' }, 422);
     const releaseHash = keccak256(subject.contenthash);
 
     for (;;) {
@@ -106,12 +114,22 @@ export function createApp(cfg: AppConfig) {
         return c.json({ message: 'chain read failed' }, 502);
       }
       if (existing) return c.json({ attestation: existing }, 200);
-      const active = store.active(releaseHash);
-      if (active) return c.json({ jobId: active.id }, 202);
+      const current = store.current(releaseHash);
+      if (current) return c.json({ jobId: current.id }, 202);
       const pending = inflight.get(releaseHash);
       if (pending) {
         await pending;
         continue;
+      }
+
+      try {
+        if ((await getBalance(client, { address: account.address })) < (cfg.minGasBalanceWei ?? 0n)) {
+          log('agent wallet balance below MIN_GAS_WEI: refusing payments');
+          return c.json({ message: 'the reviewer cannot attest right now (agent wallet out of gas); try later' }, 503);
+        }
+      } catch (e: any) {
+        log(`balance read: ${safe(String(e?.message ?? e))}`);
+        return c.json({ message: 'chain read failed' }, 502);
       }
 
       const requirements = await x402.buildPaymentRequirements({ scheme: 'exact', payTo: account.address, price: `$${cfg.priceUsdc}`, network: NETWORK, extra: { releaseHash } });
@@ -123,13 +141,15 @@ export function createApp(cfg: AppConfig) {
       } catch {
         return paymentRequired(c, requirements, 'invalid PAYMENT-SIGNATURE header');
       }
+      // v1 payloads carry no `accepted` requirements, so the release binding (extra.releaseHash) would not be checked
+      if (payload.x402Version !== 2) return paymentRequired(c, requirements, 'unsupported x402 version (2 required)');
       const matched = x402.findMatchingRequirements(requirements, payload);
       if (!matched) return paymentRequired(c, requirements, "payment does not match this release's requirements");
       const key = paymentKey(payload);
       if (!key) return paymentRequired(c, requirements, 'unsupported payment payload');
       if (store.paymentUsed(key)) return paymentRequired(c, requirements, 'payment already used');
       // Another paid request may have started while requirements were built: re-check synchronously, then lock.
-      if (inflight.has(releaseHash) || store.active(releaseHash)) continue;
+      if (inflight.has(releaseHash) || store.current(releaseHash)) continue;
       let unlock!: () => void;
       inflight.set(releaseHash, new Promise<void>((r) => (unlock = r)));
       store.reservePayment(key, releaseHash);
@@ -139,22 +159,25 @@ export function createApp(cfg: AppConfig) {
           store.releasePayment(key);
           return paymentRequired(c, requirements, `payment invalid: ${safe(String(verified.invalidReason ?? 'unknown'))}`);
         }
+        // Settlement is "refused" (nothing moved, the payment may be retried) only when the facilitator says so
+        // without a transaction. A pending settlement or one with a broadcast transaction may have moved funds.
+        const unknown = (payer?: string, tx?: string, why = 'unknown') => {
+          store.notePayment(key, { outcome: 'unknown', payer, tx: tx || undefined });
+          log(`settle ${key} outcome unknown (${safe(why)})${tx ? ` tx ${tx}` : ''}`);
+          return c.json({ message: 'settlement outcome unknown; the payment cannot be reused, contact the operator', ...(tx ? { transaction: tx } : {}) }, 502);
+        };
+        const refusedOrUnknown = (r: { errorReason?: string; transaction?: string; payer?: string }) =>
+          r.transaction || r.errorReason === 'settlement_pending' ? unknown(r.payer, r.transaction, r.errorReason) : (store.releasePayment(key), paymentRequired(c, requirements, 'settlement failed'));
         let settled;
         try {
           settled = await x402.settlePayment(payload, matched);
         } catch (e: any) {
-          if (e instanceof SettleError) {
-            store.releasePayment(key);
-            return paymentRequired(c, requirements, 'settlement failed');
-          }
-          // The facilitator may or may not have moved the funds: keep the payment marked used.
-          log(`settle ${key} outcome unknown: ${safe(String(e?.message ?? e))}`);
-          return c.json({ message: 'settlement outcome unknown; the payment cannot be reused, contact the operator' }, 502);
+          if (e instanceof SettleError) return refusedOrUnknown(e as any);
+          return unknown(undefined, undefined, String(e?.message ?? e));
         }
-        if (!settled.success) {
-          store.releasePayment(key);
-          return paymentRequired(c, requirements, 'settlement failed');
-        }
+        if (!settled.success) return refusedOrUnknown(settled);
+        // persisted before the job exists: a crash right here still leaves payer and tx for a refund
+        store.notePayment(key, { outcome: 'settled', payer: settled.payer, tx: settled.transaction });
         const job = store.create(subject, { key, payer: settled.payer, tx: settled.transaction });
         runner.enqueue(job.id);
         c.header('PAYMENT-RESPONSE', encodePaymentResponseHeader(settled));

@@ -16,7 +16,11 @@ const SEVERITIES = ['critical', 'high', 'medium', 'info'] as const;
 /** Line diffs above this many cells (lines × lines) fall back to showing the previous file whole. */
 const DIFF_MAX_CELLS = 4_000_000;
 
-export type PreviousVersion = { version?: string; files: Partial<Record<string, string>> } | { unavailable: string };
+export type PreviousVersion = { version?: string; files: Partial<Record<string, string>> } | { unavailable: true; version?: string };
+
+const VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]{1,32})?$/;
+/** A version string fit to appear outside a data block; anything else is replaced. */
+export const versionText = (v: string | undefined): string => (v === undefined ? '' : VERSION.test(v) ? v : '(invalid version string)');
 export type ModelInput = { release: Release; findings: Finding[]; previous?: PreviousVersion };
 export type ReviewModel = (input: ModelInput) => Promise<ModelReview>;
 
@@ -111,9 +115,9 @@ export function buildPrompt(input: ModelInput, nonce = randomBytes(12).toString(
     block('automated findings', JSON.stringify(findings.map(({ severity, title, file }) => ({ severity, title, file })), null, 1)),
   ];
   if (!previous) parts.push('There is no previous version to compare with.');
-  else if ('unavailable' in previous) parts.push(`The previous version could not be read (${previous.unavailable}); changes were not compared.`);
+  else if ('unavailable' in previous) parts.push('The previous version could not be read; changes were not compared.');
   else {
-    parts.push(`Changes since the previous version${previous.version ? ` (${previous.version})` : ''}, as line diffs ("-" previous, "+" this release):`);
+    parts.push(`Changes since the previous version${previous.version ? ` (${versionText(previous.version)})` : ''}, as line diffs ("-" previous, "+" this release):`);
     const now: Record<string, string | undefined> = {
       [MANIFEST_FILE]: JSON.stringify(release.manifest, null, 2),
       [COMPOSE_FILE]: release.compose.raw,

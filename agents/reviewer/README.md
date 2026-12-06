@@ -11,33 +11,40 @@ in `ReviewRegistry` from the agent wallet. See `docs/superpowers/specs/2026-12-0
 
 | Answer | When |
 |---|---|
-| `400` | malformed body, or a contenthash that is not a raw ENSIP-7 IPFS contenthash |
+| `400` | malformed body, or a contenthash that is not a raw ENSIP-7 IPFS contenthash of a sha2-256 dag-pb (UnixFS directory) CID |
+| `413` | body over 4 KiB |
 | `404` | unknown namespace, package, version or tag |
+| `422` | the name resolves to a contenthash that cannot be a release directory |
 | `200 { attestation }` | this agent already attested the release. No payment is asked. |
-| `202 { jobId }` | a job for the release is queued or running. No payment is asked and nothing is charged. |
+| `202 { jobId }` | a job for the release is queued, running or done. No payment is asked and nothing is charged. |
+| `503` | the agent wallet holds less than `MIN_GAS_WEI`, so a paid job could not attest. No payment is asked. |
 | `402` | no payment, or a payment that is refused. The `PAYMENT-REQUIRED` header and the JSON body hold the x402 v2 requirements: `exact` scheme, `network: eip155:42161`, native USDC `0xaf88…5831`, `amount` = `PRICE_USDC`, `payTo` = agent wallet, `extra.releaseHash`. |
 | `202 { jobId }` + `PAYMENT-RESPONSE` | the payment was verified and settled, and a job started |
-| `502` | the chain, or the facilitator during settlement, failed. The body says only what failed and never carries URLs or keys. |
+| `502` | the chain, or the facilitator during settlement, failed. When settlement is pending or its outcome is unknown, the body carries the settlement `transaction` if one exists. The body never carries URLs or keys. |
 
 Names are `<version label | tag>.<package>.<dnp|public>.dappnode.blossomlabs.eth`. The service resolves them on
 Arbitrum through `PackageRegistry.repoByLabel` and then `PackageRepo.getByVersion` (or `getTag` for tags such as
-`latest`). v1 reads Arbitrum directly. The spec's Colibri path arrives with the CLI in the web app plan. A raw
+`latest`). Before payment only `repoByLabel`, `getByVersion`/`getTag`, the attestation and the wallet balance are
+read; the version history (the previous version, up to 258 reads) is read by the paid job. v1 reads Arbitrum directly. The spec's Colibri path arrives with the CLI in the web app plan. A raw
 contenthash is reviewed as given, with no previous version to compare against.
 
 `GET /review/:jobId` returns `{ status: queued|running|done|failed, releaseHash, attestationTx?, reportURI?, verdict?, error? }`.
 
 ## Payments
 
-- **Bound to the release.** The requirements carry `extra.releaseHash`. A payment payload must match the
-  requirements built for the release in the request, so a payment made for release A is refused for release B.
+- **Bound to the release.** The requirements carry `extra.releaseHash`. A payment payload must be x402 version 2
+  (v1 payloads carry no accepted requirements, so they are refused) and match the requirements built for the
+  release in the request, so a payment made for release A is refused for release B.
 - **Used once.** Each EIP-3009 authorization is recorded as `payer:nonce` in the job store before it goes to the
   facilitator, and the store survives restarts. A second use is refused (`402 payment already used`) before the
   facilitator is called. On chain, USDC also refuses a reused nonce.
 - **Settled before the job.** The handler verifies the payment, settles it, and only then creates the job. If
-  verification fails or the facilitator refuses settlement, the reservation is released and nothing is charged. If
-  settlement fails in an unknown way (timeout, network), the payment stays marked as used and the client gets a `502`.
-  The operator settles those cases by hand.
-- **No double charge.** The service first checks for an existing attestation, then for a queued or running job, and
+  verification fails or the facilitator refuses settlement without a transaction, the reservation is released and
+  nothing is charged. A settlement that is pending (`settlement_pending`), carries a transaction, or fails in an
+  unknown way (timeout, network) may have moved funds: the payment stays used, its record (`outcome: unknown`, payer,
+  transaction) is kept for a manual refund, and the client gets a `502`. A settled payment's payer and transaction
+  are written to the store before the job is created, so a crash in between still leaves them.
+- **No double charge.** The service first checks for an existing attestation, then for a queued, running or done job, and
   only then reads the payment. Paid requests for the same release are serialised in the process. A second paid
   request that arrives while the first is being verified or settled waits for it, then gets the first job's id. Its
   own payment is never verified or settled and stays unused.
@@ -50,21 +57,29 @@ The facilitator is Coinbase's hosted one, with CDP API keys. Tests use a local s
 
 ## Job pipeline
 
+0. Every run is counted (`attempts`, persisted) before it starts. A job that has already been started twice without
+   finishing (it crashed or hung the process) is failed without a third run, so one release cannot crash-loop the service.
 1. If this agent already attested the release (for example after a restart), the job is marked `done`.
-2. Fetch `/ipfs/<cid>?format=car` from the gateway into a temporary file, with a byte cap. Each block is hashed
-   against its CID before use (`ipfs.ts`). A missing or mismatched block, an unsafe entry name, too many files or
-   too many bytes fail the job.
-3. `loadRelease` reads the release and records any shipped env files. A release-shipped `.env`, or an `env_file`
-   that compose names and the release ships, is a **medium** finding. Deploy-time compose loads it and it can change
-   interpolation, but the checks interpolate as if variables were unset.
+2. Fetch `/ipfs/<cid>?format=car` from the gateway into a temporary file, with a byte cap. The CAR is indexed in one
+   streaming pass that stops past 100,000 blocks; a walk may read at most twice that many blocks. Each block is
+   hashed against its CID before use (`ipfs.ts`). A missing or mismatched block, an unsafe entry name, more than
+   200 entries (files and directories together), a directory linked twice, or too many bytes fail the job.
+3. `loadRelease` reads the release and records env files. Every shipped file named `.env` or `*.env` (any
+   directory), and every shipped file a service names in `env_file` (paths normalised, so `a/../.env` is `.env`), is a
+   **medium** finding: deploy-time compose can load it and change interpolation, but the checks interpolate as if
+   variables were unset. An `env_file` that resolves outside the release (absolute or climbing out with `..`) is a
+   medium finding too. For a name, the version history is read now, after payment.
 4. The deterministic checks run: manifest, compose, secrets and vulns (syft and grype, with OSV publication dates).
    If any of them throws, the job fails.
 5. The model review sees compose, wizard, manifest, file list, the automated findings, and line diffs against the
    previous version. For the previous version, only these three files are fetched, and each is verified the same
    way. If the previous version cannot be read, the report gets an `info` finding.
+   The previous version string is shown to the model only if it matches `MAJOR.MINOR.PATCH[-suffix]`; failure
+   reasons are fixed text.
 6. `buildReport` builds the report. The pinned JSON is the report plus its Markdown, the subject (contenthash,
    releaseHash, name), the reviewer (agentId, model) and `reviewedAt`.
-7. `ReviewRegistry.attest(contenthash, agentId, verdict, reportURI)` is sent and its receipt awaited.
+7. `ReviewRegistry.attest(contenthash, agentId, verdict, reportURI)` is sent and its receipt awaited. Agent-wallet
+   transactions are sent one at a time, so concurrent jobs never race for a nonce.
 
 Any failure in steps 2–7 marks the job `failed`, and nothing is attested. A `Pass` is written only when the full
 report exists and is pinned.
@@ -95,6 +110,7 @@ a truncated reply or invalid JSON fails the job. No fallback model is used, beca
 | `IPFS_GATEWAY` | trustless gateway, default `https://gateway.ipfs.dappnode.io` |
 | `MAX_RELEASE_BYTES` | download cap, default 1 GiB (the unpacked size has the same cap) |
 | `MAX_CONCURRENT_JOBS` | default 1 |
+| `MIN_GAS_WEI` | agent-wallet balance below which payments are refused (`503`), default `500000000000000` (0.0005 ETH); checked at startup (warning) and on every request that would ask for payment |
 | `DATA_DIR` | where `reviewer-jobs.json` (jobs and used payments) lives, default `.` |
 | `PORT` | default 8080 |
 

@@ -9,12 +9,14 @@
         "@coinbase/x402": "^2.1.0",
         "@hono/node-server": "^2.1.11",
         "@ipld/car": "^6.2.1",
+        "@ipld/dag-pb": "^4.2.0",
         "@namestone/ezccip": "^0.1.2",
         "@unruggable/gateways": "1.3.5",
         "@x402/core": "^2.33.0",
         "@x402/evm": "^2.33.0",
         "ethers": "^6.17.0",
         "hono": "^4.13.23",
+        "ipfs-unixfs": "^14.0.0",
         "ipfs-unixfs-exporter": "^16.2.7",
         "ipfs-unixfs-importer": "^17.1.1",
         "multiformats": "^14.0.8",
@@ -371,7 +373,7 @@
 
     "interface-store": ["interface-store@8.0.0", "", { "dependencies": { "abort-error": "^1.0.2" } }, "sha512-e2+s3EEROzM+Wlas4hU3zveTUscvVMf1BOvdsJfpzFm19SoEXLVadpACjWOnM491HqGpvtfFnevyiaN8W+I6Eg=="],
 
-    "ipfs-unixfs": ["ipfs-unixfs@13.1.4", "", { "dependencies": { "protons-runtime": "^8.0.1", "uint8arraylist": "^3.0.2", "uint8arrays": "^6.1.1" } }, "sha512-k+sgITgqLEitTN22BWHGrg3CQYbBl4sdTsmWuVemEmmxzoWItg1FSqoRhzS9wO+qJSLfrS4BaI2WX395O6+WDw=="],
+    "ipfs-unixfs": ["ipfs-unixfs@14.0.0", "", { "dependencies": { "protons-runtime": "^8.0.1", "uint8arraylist": "^3.0.2", "uint8arrays": "^6.1.1" } }, "sha512-92GTMAo+P5cKEZpShALexhCmXfR8KqGy2X5/2o2BKioIes0cvQqBnsTX7kAml7cDm/RiXg8I4hN9oH5CXNAhGA=="],
 
     "ipfs-unixfs-exporter": ["ipfs-unixfs-exporter@16.2.7", "", { "dependencies": { "@ipld/dag-cbor": "^11.0.0", "@ipld/dag-json": "^12.0.0", "@ipld/dag-pb": "^4.2.0", "@multiformats/murmur3": "^2.2.5", "hamt-sharding": "^3.0.8", "interface-blockstore": "^7.0.1", "ipfs-unixfs": "^13.0.0", "it-last": "^3.0.11", "it-parallel": "^3.0.15", "it-to-buffer": "^5.0.0", "multiformats": "^14.0.0", "progress-events": "^1.1.0" } }, "sha512-Gv/I4L7lWAY9pbKjYt9Mlg8VU0YHABFi0fj5CdX5m//LBBmWHRIsIBSg8E/3MF5mo91DY9y5swaD3gPhtvtfvw=="],
 
@@ -610,6 +612,10 @@
     "@solana/rpc-transport-http/undici-types": ["undici-types@8.14.1", "", {}, "sha512-yzyRonQ9qjBl2nyeY0t5/7K6j54Liqfi7zPRCn+GH1a+sIAUG+PMatjpIeKyZKgphmKmvtl5nX7xa3J6RJMqgQ=="],
 
     "http-proxy/eventemitter3": ["eventemitter3@4.0.7", "", {}, "sha512-8guHBZCwKnFhYdHr2ysuRWErTwhoN2X8XELRlrRwpmfeY2jjuUN4taQMsULKUVo1K4DvZl+0pgfyoysHxvmvEw=="],
+
+    "ipfs-unixfs-exporter/ipfs-unixfs": ["ipfs-unixfs@13.1.4", "", { "dependencies": { "protons-runtime": "^8.0.1", "uint8arraylist": "^3.0.2", "uint8arrays": "^6.1.1" } }, "sha512-k+sgITgqLEitTN22BWHGrg3CQYbBl4sdTsmWuVemEmmxzoWItg1FSqoRhzS9wO+qJSLfrS4BaI2WX395O6+WDw=="],
+
+    "ipfs-unixfs-importer/ipfs-unixfs": ["ipfs-unixfs@13.1.4", "", { "dependencies": { "protons-runtime": "^8.0.1", "uint8arraylist": "^3.0.2", "uint8arrays": "^6.1.1" } }, "sha512-k+sgITgqLEitTN22BWHGrg3CQYbBl4sdTsmWuVemEmmxzoWItg1FSqoRhzS9wO+qJSLfrS4BaI2WX395O6+WDw=="],
 
     "npm-run-path/path-key": ["path-key@4.0.0", "", {}, "sha512-haREypq7xkM7ErfgIyA0z+Bj4AGKlMSdlQE2jvJo6huWD1EdkKYV+G/T4nq0YEF2vgTT8kqMFKo1uHn950r4SQ=="],
 

@@ -1,5 +1,5 @@
 import { lstat, readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 
 export type Platform = `${string}/${string}`;
@@ -21,10 +21,13 @@ export type Release = {
    */
   disclosure: string[];
   /**
-   * Env files deploy-time compose would load: a root `.env` (interpolation) and every shipped file a service names
-   * in `env_file`. The checks interpolate as if variables were unset, so a shipped env file is reported separately.
+   * Shipped env files deploy-time compose may load: every file named `.env` or `*.env` (any directory) and every
+   * shipped file a service names in `env_file` (path-normalised). The checks interpolate as if variables were unset,
+   * so these are reported separately.
    */
   envFiles: string[];
+  /** `env_file` references that resolve outside the release directory (absolute or climbing out with `..`). */
+  envFileEscapes: string[];
 };
 
 export const MANIFEST_FILE = 'dappnode_package.json';
@@ -69,7 +72,7 @@ function envFileRefs(services: Record<string, any>): string[] {
     const v = svc?.env_file;
     for (const x of Array.isArray(v) ? v : v === undefined ? [] : [v]) {
       const p = typeof x === 'string' ? x : typeof x?.path === 'string' ? x.path : undefined;
-      if (p) out.push(p.replace(/^\.\//, ''));
+      if (p) out.push(p);
     }
   }
   return out;
@@ -92,7 +95,11 @@ export async function loadRelease(dir: string): Promise<Release> {
       return { name, path: join(dir, name), platform: m ? (`linux/${m[1].toLowerCase()}` as Platform) : undefined };
     });
   const shipped = new Set(files);
-  const envFiles = [...new Set(['.env', ...envFileRefs(services)])].filter((f) => shipped.has(f)).sort();
+  const refs = envFileRefs(services).map((p) => posix.normalize(p.replace(/\\/g, '/')));
+  const outside = (n: string) => posix.isAbsolute(n) || n === '..' || n.startsWith('../');
+  const envFileEscapes = [...new Set(refs.filter(outside))];
+  const named = files.filter((f) => /(^|\/)[^/]*\.env$/.test(f));
+  const envFiles = [...new Set([...named, ...refs.filter((n) => !outside(n) && shipped.has(n))])].sort();
   const disclosure = leaves(manifest.warnings).flatMap(sentences).map((x) => x.toLowerCase());
   return {
     dir,
@@ -103,5 +110,6 @@ export async function loadRelease(dir: string): Promise<Release> {
     archives,
     disclosure,
     envFiles,
+    envFileEscapes,
   };
 }

@@ -47,6 +47,8 @@ function agentKey(path: string): Hex {
   return key as Hex;
 }
 
+/** 0.0005 ETH: many attest transactions on Arbitrum One. */
+const DEFAULT_MIN_GAS_WEI = 500_000_000_000_000n;
 const SECRET_KEYS = ['RPC_URL_ARB', 'ANTHROPIC_API_KEY', 'PINATA_JWT', 'CDP_API_KEY_ID', 'CDP_API_KEY_SECRET'];
 const secrets = SECRET_KEYS.map((k) => env[k]).filter((x): x is string => !!x);
 
@@ -67,6 +69,9 @@ async function main() {
     args: [account.address, agentId],
   });
   if (!authorized) throw new Error(`the agent wallet ${account.address} is not owner or operator of agent ${agentId}`);
+  const minGasBalanceWei = BigInt(env.MIN_GAS_WEI ?? DEFAULT_MIN_GAS_WEI);
+  const balance = await client.getBalance({ address: account.address });
+  if (balance < minGasBalanceWei) console.error(`warning: agent wallet balance ${balance} wei is below MIN_GAS_WEI; payments are refused until it is funded`);
 
   const cdp = createFacilitatorConfig(need('CDP_API_KEY_ID'), need('CDP_API_KEY_SECRET'));
   const facilitator = new HTTPFacilitatorClient({ ...cdp, ...(env.X402_FACILITATOR_URL ? { url: env.X402_FACILITATOR_URL } : {}) });
@@ -91,6 +96,7 @@ async function main() {
     },
     secrets,
     maxConcurrentJobs: positiveInt('MAX_CONCURRENT_JOBS', 1),
+    minGasBalanceWei,
     log: (m) => console.error(redact(m, secrets)),
   });
   const port = positiveInt('PORT', 8080);

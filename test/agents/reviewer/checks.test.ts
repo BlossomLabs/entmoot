@@ -845,3 +845,17 @@ describe('buildReport', () => {
     expect(JSON.stringify(a.json)).toBe(JSON.stringify(b.json));
   });
 });
+
+describe('loadRelease env files', () => {
+  it('normalises env_file references and lists every shipped *.env', async () => {
+    const d = copyFixture('clean');
+    const p = join(d, 'docker-compose.yml');
+    writeFileSync(p, readFileSync(p, 'utf8').replace('  validator:\n', '  validator:\n    env_file:\n      - path: a/./../.env\n      - ../outside.env\n'));
+    writeFileSync(join(d, '.env'), 'X=1\n');
+    mkdirSync(join(d, 'deep'));
+    writeFileSync(join(d, 'deep', 'other.env'), 'Y=1\n');
+    const r = await loadRelease(d);
+    expect(r.envFiles).toEqual(['.env', 'deep/other.env']);
+    expect(r.envFileEscapes).toEqual(['../outside.env']);
+  });
+});
