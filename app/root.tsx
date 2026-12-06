@@ -1,7 +1,9 @@
+import { useEffect } from 'react';
 import { isRouteErrorResponse, Links, Meta, Outlet, Scripts, ScrollRestoration } from 'react-router';
 import type { Route } from './+types/root';
 import Footer from '~/components/layout/Footer';
 import Header from '~/components/layout/Header';
+import { warnIfStaleCheckpoint } from '~/lib/checkpoint';
 import './app.css';
 
 export const links: Route.LinksFunction = () => [{ rel: 'icon', href: '/entmoot-logo.svg' }];
@@ -29,6 +31,7 @@ export function HydrateFallback() {
 }
 
 export default function App() {
+  useEffect(warnIfStaleCheckpoint, []);
   return (
     <div className="flex min-h-screen flex-col">
       <Header />

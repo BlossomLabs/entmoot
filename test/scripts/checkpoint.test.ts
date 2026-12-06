@@ -32,6 +32,14 @@ describe('fetchCheckpoint', () => {
     expect(String(f.mock.calls[0]![0])).toBe('https://beacon.test/eth/v1/beacon/states/head/finality_checkpoints');
   });
 
+  it('keeps the query string of the beacon URL (M1)', async () => {
+    const f = beacon(finality);
+    await fetchCheckpoint('https://beacon.test/base?key=secret', f);
+    expect(String(f.mock.calls[0]![0])).toBe('https://beacon.test/base/eth/v1/beacon/states/head/finality_checkpoints?key=secret');
+    await fetchCheckpoint('https://beacon.test/base/?key=secret', f);
+    expect(String(f.mock.calls[1]![0])).toBe('https://beacon.test/base/eth/v1/beacon/states/head/finality_checkpoints?key=secret');
+  });
+
   it('rejects an HTTP error without echoing the URL', async () => {
     const err = await fetchCheckpoint('https://beacon.test/?key=secret', beacon({}, 503)).catch((e: Error) => e);
     expect(err).toBeInstanceOf(Error);

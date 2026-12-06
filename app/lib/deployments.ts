@@ -6,7 +6,6 @@
 // Each file is a flat JSON object. A file that does not exist yet (no live deployment) does not break the
 // build; asking for its profile throws an error that names the profile and the file.
 import { getAddress, isAddress, type Address } from 'viem';
-import { mainnet } from 'viem/chains';
 
 export type Profile = 'local' | 'mainnet';
 
@@ -56,8 +55,8 @@ export function loadDeployment(profile: Profile, files: DeploymentFiles): Deploy
     if (typeof f !== 'object' || f === null) throw new Error(`contracts/deployments/${name}.json is not a JSON object`);
     return f as Record<string, unknown>;
   };
-  const address = (name: string, key: string, fallback?: Address): Address => {
-    const v = file(name)[key] ?? fallback;
+  const address = (name: string, key: string): Address => {
+    const v = file(name)[key];
     if (typeof v !== 'string' || !isAddress(v, { strict: false }))
       throw new Error(`contracts/deployments/${name}.json: "${key}" is missing or not an address (profile "${profile}")`);
     return getAddress(v);
@@ -71,7 +70,7 @@ export function loadDeployment(profile: Profile, files: DeploymentFiles): Deploy
 
   return {
     l1: {
-      universalResolver: address(l1f, 'universalResolver', mainnet.contracts.ensUniversalResolver.address),
+      universalResolver: address(l1f, 'universalResolver'),
       ensResolver: address(l1f, 'ensResolver'),
     },
     l2: {

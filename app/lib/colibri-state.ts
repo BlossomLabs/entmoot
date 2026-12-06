@@ -66,21 +66,27 @@ export function cacheStateStore(caches: CacheStorage): StateStore {
           if (res) mem.set(req.url.slice(URL_PREFIX.length), new Uint8Array(await res.arrayBuffer()));
         }),
       );
-      // A failed background write only costs a slower cold start next time.
-      const ignore = () => {};
+      // Writes run in the background; clear() waits for them so none lands after it.
+      // A failed write only costs a slower cold start next time.
+      const pending = new Set<Promise<unknown>>();
+      const track = (p: Promise<unknown>) => {
+        const settled = p.catch(() => {}).finally(() => pending.delete(settled));
+        pending.add(settled);
+      };
       return {
         get: (k) => mem.get(k) ?? null,
         set: (k, v) => {
           const copy = new Uint8Array(v);
           mem.set(k, copy);
-          cache.put(URL_PREFIX + k, new Response(copy)).catch(ignore);
+          track(cache.put(URL_PREFIX + k, new Response(copy)));
         },
         del: (k) => {
           mem.delete(k);
-          cache.delete(URL_PREFIX + k).catch(ignore);
+          track(cache.delete(URL_PREFIX + k));
         },
         clear: async () => {
           mem.clear();
+          while (pending.size) await Promise.all([...pending]);
           await Promise.all((await cache.keys()).map((req) => cache.delete(req)));
         },
       };

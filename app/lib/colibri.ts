@@ -14,7 +14,7 @@
 import Colibri, { MethodType, Strategy } from '@corpus-core/colibri-stateless';
 import { BaseError, createPublicClient, custom, type Hex, type PublicClient, type Transport } from 'viem';
 import { mainnet } from 'viem/chains';
-import { bakedCheckpoint } from './checkpoint.ts';
+import { bakedCheckpoint, isCheckpointRoot } from './checkpoint.ts';
 import { defaultStateStore, stateNamespace, type StateNamespace, type StateStore } from './colibri-state.ts';
 
 export class UnverifiedError extends BaseError {
@@ -27,12 +27,29 @@ export class UnverifiedError extends BaseError {
   }
 }
 
-/** Methods whose block tag is rewritten, with the index of the block parameter. */
-const BLOCK_PARAM: Record<string, number> = { eth_call: 1, eth_getStorageAt: 2, eth_getBalance: 1 };
-/** Tags that mean "the head"; `finalized`, `earliest` and explicit numbers are left alone. */
-const HEAD_TAGS = new Set<unknown>([undefined, 'latest', 'pending', 'safe']);
+/** Methods with a block parameter pinned to the verified head, with that parameter's index. */
+const BLOCK_PARAM: Record<string, number> = {
+  eth_call: 1,
+  eth_getStorageAt: 2,
+  eth_getBalance: 1,
+  eth_getCode: 1,
+  eth_getTransactionCount: 1,
+  eth_getProof: 2,
+  eth_getBlockByNumber: 0,
+  eth_getBlockHeader: 0,
+};
+/** Methods taking a log filter whose fromBlock/toBlock are pinned. */
+const FILTER_METHODS = new Set(['eth_getLogs', 'eth_newFilter']);
+/** Tags pinned to the verified head (a missing block parameter means "latest"). */
+const PINNED_TAGS = new Set<unknown>([undefined, 'latest', 'pending', 'safe']);
+/** Head tags anywhere else, and `finalized` everywhere, are refused rather than sent unpinned. */
+const HEAD_TAGS = new Set<unknown>(['latest', 'pending', 'safe', 'finalized']);
 /** One slot: a verified head is reused for this long. */
 const HEAD_TTL_MS = 12_000;
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
 
 function isRevert(e: unknown): boolean {
   const { code, data } = (e ?? {}) as { code?: unknown; data?: unknown };
@@ -43,6 +60,8 @@ function isRevert(e: unknown): boolean {
 let registered: StateNamespace | undefined;
 
 export function colibriTransport(opts: { checkpoint: Hex; prover?: string; store?: StateStore }): Transport {
+  // Without a trust anchor Colibri would pick its own (the prover operator's): refuse instead.
+  if (!isCheckpointRoot(opts.checkpoint)) throw new Error('colibriTransport: checkpoint must be a 32-byte non-zero beacon block root');
   const client = new Colibri({
     chainId: mainnet.id,
     proofStrategy: Strategy.VerifiedOnly,
@@ -112,7 +131,20 @@ export function colibriTransport(opts: { checkpoint: Hex; prover?: string; store
   const request = async ({ method, params }: { method: string; params?: unknown }): Promise<unknown> => {
     const args = Array.isArray(params) ? [...params] : params === undefined ? [] : [params];
     const at = BLOCK_PARAM[method];
-    if (at !== undefined && HEAD_TAGS.has(args[at])) args[at] = await verifiedHead();
+    const filter = FILTER_METHODS.has(method) && isObject(args[0]) ? { ...args[0] } : undefined;
+    const pinFilter = filter !== undefined && filter.blockHash === undefined;
+    // A head tag that will not be pinned is refused before anything is sent.
+    const unpinned = [
+      ...args.filter((a, i) => !(i === at && PINNED_TAGS.has(a))),
+      ...(filter ? [filter.fromBlock, filter.toBlock].filter((b) => !(pinFilter && PINNED_TAGS.has(b))) : []),
+    ];
+    if (unpinned.some((a) => HEAD_TAGS.has(a))) throw new UnverifiedError(method);
+
+    if (at !== undefined && PINNED_TAGS.has(args[at])) args[at] = await verifiedHead();
+    if (filter) {
+      if (pinFilter) for (const key of ['fromBlock', 'toBlock']) if (PINNED_TAGS.has(filter[key])) filter[key] = await verifiedHead();
+      args[0] = filter;
+    }
     return send(method, args);
   };
 

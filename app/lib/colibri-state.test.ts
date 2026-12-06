@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { cacheStateStore, stateNamespace } from './colibri-state';
 
 // Minimal in-memory CacheStorage: enough of the Cache API for the store.
-function fakeCaches() {
+function fakeCaches(putGate?: Promise<void>) {
   const all = new Map<string, Map<string, Uint8Array>>();
   const cacheFor = (name: string) => {
     const m = all.get(name)!;
@@ -16,6 +16,7 @@ function fakeCaches() {
         return v ? new Response(v as BodyInit) : undefined;
       },
       async put(r: RequestInfo, res: Response) {
+        if (putGate) await putGate;
         m.set(typeof r === 'string' ? r : r.url, new Uint8Array(await res.arrayBuffer()));
       },
       async delete(r: RequestInfo) {
@@ -74,5 +75,24 @@ describe('cacheStateStore', () => {
     await s.clear();
     expect(s.get('states_1')).toBeNull();
     expect((await cacheStateStore(caches).open(ns)).get('sync_1_2')).toBeNull();
+  });
+});
+
+describe('cacheStateStore.clear (M3)', () => {
+  it('waits for writes still in flight, so nothing survives the clear', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const { caches } = fakeCaches(gate);
+    const ns = 'colibri-0123456789abcdef';
+    const s = await cacheStateStore(caches).open(ns);
+    s.set('states_1', new Uint8Array([1]));
+    let cleared = false;
+    const done = s.clear().then(() => (cleared = true));
+    await flush();
+    expect(cleared).toBe(false);
+    release();
+    await done;
+    await flush();
+    expect((await cacheStateStore(caches).open(ns)).get('states_1')).toBeNull();
   });
 });

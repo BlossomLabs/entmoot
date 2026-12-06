@@ -43,9 +43,9 @@ describe('loadDeployment', () => {
     expect(d.l2.usdc).toBe(a(9));
   });
 
-  it('defaults the Universal Resolver to the ENS one', () => {
+  it('has no default Universal Resolver: a missing one is an error naming the profile', () => {
     const { universalResolver: _, ...rest } = local;
-    expect(loadDeployment('local', { local: rest }).l1.universalResolver).toBe('0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe');
+    expect(() => loadDeployment('local', { local: rest })).toThrow(/universalResolver.*profile "local"/);
   });
 
   it('names the profile and the missing file when a deployment does not exist yet', () => {

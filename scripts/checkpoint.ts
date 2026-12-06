@@ -24,7 +24,14 @@ export async function fetchCheckpoint(
   fetchFn: typeof fetch = fetch,
   now: () => Date = () => new Date(),
 ): Promise<Checkpoint> {
-  const url = new URL('eth/v1/beacon/states/head/finality_checkpoints', beaconUrl.endsWith('/') ? beaconUrl : beaconUrl + '/');
+  // Append to the path and keep the query string: a provider key may live there.
+  let url: URL;
+  try {
+    url = new URL(beaconUrl);
+  } catch {
+    throw new Error('checkpoint: the beacon API URL is not a valid URL'); // some runtimes echo the input
+  }
+  url.pathname = url.pathname.replace(/\/+$/, '') + '/eth/v1/beacon/states/head/finality_checkpoints';
   let res: Response;
   try {
     res = await fetchFn(url.toString(), { headers: { accept: 'application/json' } });

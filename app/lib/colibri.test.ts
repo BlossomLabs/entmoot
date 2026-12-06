@@ -58,7 +58,8 @@ vi.mock('@corpus-core/colibri-stateless', () => ({
 }));
 
 const BAKED_ROOT = '0x4232db57354ddacec40adda0a502f7732ede19ba0687482a1e15ad20e5e7d1e7';
-vi.mock('./checkpoint.ts', () => ({
+vi.mock('./checkpoint.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./checkpoint')>()),
   bakedCheckpoint: () => ({ root: BAKED_ROOT, slot: 123, fetchedAt: '2026-12-06T00:00:00.000Z' }),
 }));
 
@@ -293,5 +294,61 @@ describe('saved light-client state', () => {
     expect(colibri.state.requests.map((r) => r.method)).toEqual(['eth_blockNumber', 'eth_call']);
     expect(colibri.state.resets).toBe(0);
     expect((await store.open(stateNamespace(CHECKPOINT))).get('states_1')).toEqual(STALE);
+  });
+});
+
+describe('fails closed without a valid checkpoint (I1)', () => {
+  it.each([
+    ['empty', ''],
+    ['malformed', '0x1234'],
+    ['not hex', '0x' + 'zz'.repeat(32)],
+    ['zero', '0x' + '00'.repeat(32)],
+  ])('refuses a %s checkpoint and never constructs Colibri', (_n, checkpoint) => {
+    expect(() => colibriTransport({ checkpoint: checkpoint as Hex })).toThrow(/checkpoint/i);
+    expect(colibri.state.instances).toHaveLength(0);
+  });
+});
+
+describe('every block parameter is pinned or refused (I2)', () => {
+  const transport = () => colibriTransport({ checkpoint: CHECKPOINT, store: memoryStateStore() })({ chain: mainnet });
+  beforeEach(() => {
+    colibri.state.handler = async (req) => (req.method === 'eth_blockNumber' ? VERIFIED_HEAD : '0x0');
+  });
+  const sent = (m: string) => colibri.state.requests.find((r) => r.method === m)!.params!;
+
+  it.each([
+    ['eth_getCode', [TO, 'latest'], 1],
+    ['eth_getTransactionCount', [TO, 'pending'], 1],
+    ['eth_getProof', [TO, [], 'safe'], 2],
+    ['eth_getBlockByNumber', ['latest', false], 0],
+    ['eth_getBlockHeader', ['latest'], 0],
+  ] as const)('%s is pinned to the verified head', async (method, params, at) => {
+    await transport().request({ method, params: [...params] } as never);
+    expect(sent(method)[at]).toBe(VERIFIED_HEAD);
+  });
+
+  it.each(['eth_getLogs', 'eth_newFilter'])('%s pins head tags in fromBlock and toBlock', async (method) => {
+    await transport().request({ method, params: [{ address: TO, fromBlock: '0x10', toBlock: 'latest' }] } as never);
+    expect(sent(method)[0]).toEqual({ address: TO, fromBlock: '0x10', toBlock: VERIFIED_HEAD });
+    colibri.state.requests = [];
+    await transport().request({ method, params: [{ address: TO }] } as never);
+    expect(sent(method)[0]).toEqual({ address: TO, fromBlock: VERIFIED_HEAD, toBlock: VERIFIED_HEAD });
+  });
+
+  it('leaves a blockHash filter alone', async () => {
+    const filter = { address: TO, blockHash: '0x' + '11'.repeat(32) };
+    await transport().request({ method: 'eth_getLogs', params: [filter] } as never);
+    expect(sent('eth_getLogs')[0]).toEqual(filter);
+  });
+
+  it.each([
+    ['eth_getBlockTransactionCountByNumber', ['latest']],
+    ['eth_feeHistory', ['0x4', 'pending', []]],
+    ['eth_getUncleCountByBlockNumber', ['safe']],
+    ['eth_call', [{ to: TO, data: '0x' }, 'finalized']],
+    ['eth_getLogs', [{ address: TO, toBlock: 'finalized' }]],
+  ])('refuses %s with a head tag it cannot pin', async (method, params) => {
+    await expect(transport().request({ method, params } as never)).rejects.toBeInstanceOf(UnverifiedError);
+    expect(colibri.state.requests).toHaveLength(0);
   });
 });
