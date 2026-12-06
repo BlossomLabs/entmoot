@@ -230,7 +230,7 @@ async function scanArchive(a: ImageArchive, work: string, o: Required<SecretOpti
 
 function reportUnpack(a: ImageArchive, label: string, r: UnpackResult, out: Finding[]): void {
   const show = (xs: string[]) => xs.slice(0, 5).map((e) => JSON.stringify(e.slice(0, 120))).join(', ');
-  if (r.escapes.length) out.push({ check: 'secrets', severity: 'high', title: 'Archive entry escapes extraction directory', detail: `${label} has ${r.escapes.length} entries with paths outside the archive root, e.g. ${show(r.escapes)}. They were not unpacked.`, file: label, incomplete: true });
+  if (r.escapes.length) out.push({ check: 'secrets', severity: 'high', title: 'Archive entry escapes extraction directory', detail: `${label} has ${r.escapes.length} entries with paths outside the archive root, e.g. ${show(r.escapes)}. They were not unpacked.`, file: label });
   if (r.conflicts.length) out.push(unscannable(a, `${r.conflicts.length} entries conflict with other entries (file against directory), e.g. ${show(r.conflicts)}. They were not unpacked.`, label));
 }
 

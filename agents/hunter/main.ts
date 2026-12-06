@@ -15,7 +15,7 @@ import { checkSecrets } from '../reviewer/checks/secrets.ts';
 import { checkVulns, defaultRun } from '../reviewer/checks/vulns.ts';
 import { DEFAULT_GATEWAY, DEFAULT_MAX_BYTES, fetchRelease } from '../reviewer/ipfs.ts';
 import { type Release, loadRelease } from '../reviewer/release.ts';
-import { type ScanDeps, scanOnce } from './scan.ts';
+import { type ScanDeps, newScanState, scanOnce } from './scan.ts';
 
 type Env = Record<string, string | undefined>;
 
@@ -55,6 +55,7 @@ export async function runHunter(argv: string[], env: Env, o: RunOverrides = {}):
   log(`hunter ${live ? 'LIVE' : 'dry-run'}${claimer ? ` as ${claimer.address}` : ''}; reports in ${outDir}`);
 
   const deps: ScanDeps = {
+    state: newScanState(),
     client,
     addresses,
     loadRelease:

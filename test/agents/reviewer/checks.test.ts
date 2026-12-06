@@ -624,7 +624,7 @@ describe('checkSecrets', () => {
     const r = await loadRelease(d);
     const fs = await checkSecrets({ ...r, archives: r.archives.filter((a) => a.name.startsWith('evil')) });
     expect(fs.map((f) => [f.severity, f.title])).toEqual([['high', 'Archive entry escapes extraction directory']]);
-    expect(fs.every((x) => x.incomplete === true)).toBe(true);
+    expect(fs.some((x) => x.incomplete)).toBe(false);
   });
   it('caps total unpacked bytes', async () => {
     const d = copyFixture('clean');

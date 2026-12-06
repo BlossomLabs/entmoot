@@ -234,8 +234,7 @@ describe('hunter', () => {
     ['Archive too large to scan', 'medium'],
     ['Unscannable archive', 'medium'],
     ['File partially scanned', 'medium'],
-    ['Archive entry escapes extraction directory', 'high'],
-  ] as const)('treats incomplete finding "%s" as scan-failed, never a claim, even with a paying cap', async (title, severity) => {
+  ] as const)('an incomplete secrets finding "%s" never claims (terminal incomplete, even with a paying cap)', async (title, severity) => {
     const { contenthash, block } = await attested(APPROVED);
     await send(pool, 'BountyPool', 'setCap', [SEVERITY.medium, 3_000_000n]);
     try {
@@ -243,14 +242,54 @@ describe('hunter', () => {
       const before = await claimCount();
       const res = await scanOnce(deps({ live: true, checkSecrets: async () => [f] }).d, block);
       expect(await claimCount()).toBe(before);
-      expect(res.find((r) => r.releaseHash === releaseHash(contenthash))?.action).toBe('scan-failed');
+      expect(res.find((r) => r.releaseHash === releaseHash(contenthash))?.action).toBe('incomplete');
     } finally {
       await send(pool, 'BountyPool', 'setCap', [SEVERITY.medium, 0n]);
     }
   });
 
-  it('logs claim-reverted with the tx hash when the claim reverts, not claimed', async () => {
+  it('a hostile-archive escape finding (complete, high) is claimable', async () => {
+    const { block } = await attested(APPROVED);
+    const f: Finding = { check: 'secrets', severity: 'high', title: 'Archive entry escapes extraction directory', detail: 'x', file: 'a.tar' };
+    const before = await claimCount();
+    await scanOnce(deps({ live: true, checkSecrets: async () => [f] }).d, block);
+    expect(await claimCount()).toBe(before + 1);
+  });
+
+  it('an incomplete secrets finding does not suppress a claim on an old CVE (claim covers the CVE only)', async () => {
     const { contenthash, at, block } = await attested(APPROVED);
+    await send(pool, 'BountyPool', 'setCap', [SEVERITY.medium, 3_000_000n]);
+    try {
+      const big: Finding = { check: 'secrets', severity: 'medium', title: 'Archive too large to scan', detail: 'x', file: 'big.tar', incomplete: true };
+      const sib: Finding = { check: 'secrets', severity: 'critical', title: 'Private key', detail: 'x', file: 'big.tar!/etc/key' };
+      const { d, out } = deps({ live: true, checkVulns: vulnsPublished(at - 86400), checkSecrets: async () => [big, sib] });
+      const before = await claimCount();
+      await scanOnce(d, block);
+      expect(await claimCount()).toBe(before + 1);
+      const report = readFileSync(join(out, `${releaseHash(contenthash)}.md`), 'utf8');
+      expect(report).toContain('CVE-2020-0001');
+      expect(report).not.toContain('Archive too large');
+      expect(report).not.toContain('Private key');
+    } finally {
+      await send(pool, 'BountyPool', 'setCap', [SEVERITY.medium, 0n]);
+    }
+  });
+
+  it('a transient failure is retried up to 5 attempts, then gave-up without holding work', async () => {
+    const { contenthash, block } = await attested(APPROVED);
+    const state = { attempts: new Map(), terminal: new Map() };
+    let calls = 0;
+    const { d } = deps({ state, checkVulns: async () => { calls++; throw new Error('osv down'); } });
+    const rh = releaseHash(contenthash);
+    const actions: string[] = [];
+    for (let i = 0; i < 7; i++) actions.push((await scanOnce(d, block)).find((r) => r.releaseHash === rh)!.action);
+    expect(actions.slice(0, 4)).toEqual(['scan-failed', 'scan-failed', 'scan-failed', 'scan-failed']);
+    expect(actions.slice(4)).toEqual(['gave-up', 'gave-up', 'gave-up']);
+    expect(calls).toBe(5);
+  });
+
+  it('simulates the claim first: a revert is logged as claim-would-revert with the reason, nothing is sent', async () => {
+    const { contenthash, block } = await attested(APPROVED);
     // coverage ends between the scan's coverage read and the claim: jump past the 90-day window while checks run
     const { d, logs } = deps({
       live: true,
@@ -261,13 +300,14 @@ describe('hunter', () => {
       },
     });
     const before = await claimCount();
+    const nonce = await chain.getTransactionCount({ address: hunter.address });
     const res = await scanOnce(d, block);
     const r = res.find((x) => x.releaseHash === releaseHash(contenthash))!;
+    expect(r.action).toBe('claim-would-revert');
+    expect(r.txHash).toBeUndefined();
+    expect(await chain.getTransactionCount({ address: hunter.address })).toBe(nonce);
     expect(await claimCount()).toBe(before);
-    expect(r.action).toBe('claim-reverted');
-    expect(r.txHash).toMatch(/^0x[0-9a-f]{64}$/);
-    expect(logs.join('\n')).toContain(r.txHash!);
-    expect(at).toBeGreaterThan(0);
+    expect(logs.join('\n')).toMatch(/claim-would-revert.*NotCovered/);
   });
 
   describe('main --once', () => {
@@ -281,6 +321,15 @@ describe('hunter', () => {
       const { from } = await runHunter(['--once'], envFor(block), { client: chain, outDir: out, log: (m) => logs.push(m), loadRelease: d.loadRelease, checkVulns: vulnsPublished(at - 86400), checkSecrets: async () => [] });
       expect(await claimCount()).toBe(before);
       expect(logs.join('\n')).toContain(`would claim ${releaseHash(contenthash)}`);
+      expect(from).toBe(head + 1n);
+    });
+
+    it('an incomplete release is terminal and does not hold the cursor', async () => {
+      const { block } = await attested(APPROVED);
+      const { logs, out } = deps();
+      const big: Finding = { check: 'secrets', severity: 'medium', title: 'Archive too large to scan', detail: 'x', file: 'a.tar', incomplete: true };
+      const head = await chain.getBlockNumber();
+      const { from } = await runHunter(['--once'], envFor(block), { client: chain, outDir: out, log: (m) => logs.push(m), loadRelease: async () => release, checkSecrets: async () => [big] });
       expect(from).toBe(head + 1n);
     });
 

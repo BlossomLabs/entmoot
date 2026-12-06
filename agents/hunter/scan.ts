@@ -2,21 +2,28 @@
 // caught, write the full report to a local file and file a claim carrying only keccak256(report).
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { type Account, type Client, type Hex, keccak256, zeroAddress } from 'viem';
-import { getBlock, getLogs, readContract, waitForTransactionReceipt, writeContract } from 'viem/actions';
+import { type Account, type Client, type Hex, keccak256, parseAbi, zeroAddress } from 'viem';
+import { getBlock, getLogs, readContract, simulateContract, waitForTransactionReceipt, writeContract } from 'viem/actions';
 import { redact } from '../../gateway/app.ts';
 import { ATTESTED_EVENT, POOL_ABI, REGISTRY_ABI, SEVERITY } from '../../reviews/abi.ts';
 import { type ReviewAddresses, getClaims, releaseHash } from '../../reviews/read.ts';
 import type { Finding } from '../reviewer/checks/report.ts';
 import type { Release } from '../reviewer/release.ts';
 
-const CLAIM_ABI = [{ type: 'function', name: 'claim', stateMutability: 'nonpayable', inputs: [{ name: 'releaseHash', type: 'bytes32' }, { name: 'evidenceHash', type: 'bytes32' }], outputs: [{ type: 'uint256' }] }] as const;
+const CLAIM_ABI = parseAbi(['function claim(bytes32 releaseHash, bytes32 evidenceHash) returns (uint256 claimId)', 'error NotCovered(bytes32 releaseHash)', 'error EmptyEvidence()']);
 const PASS = 0;
-/** Fixed gas skips estimation, so a claim that reverts on-chain (coverage ended) is mined and logged with its hash. */
-const CLAIM_GAS = 500_000n;
+
 const DEFAULT_CHUNK = 50_000n;
 
+/** Transient failures a release may have before the hunter gives up on it. */
+export const MAX_ATTEMPTS = 5;
+
+/** Per-process memory across scans: failed-attempt counts and releases that are terminally unscannable. */
+export type ScanState = { attempts: Map<Hex, number>; terminal: Map<Hex, ScanResult['action']> };
+export const newScanState = (): ScanState => ({ attempts: new Map(), terminal: new Map() });
+
 export type ScanDeps = {
+  state?: ScanState;
   client: Client;
   /** The hunter never reads the Reputation registry. */
   addresses: Omit<ReviewAddresses, 'reputation'>;
@@ -38,7 +45,7 @@ export type ScanDeps = {
 
 export type ScanResult = {
   releaseHash: Hex;
-  action: 'not-covered' | 'already-claimed' | 'clean' | 'scan-failed' | 'would-claim' | 'claimed' | 'claim-reverted';
+  action: 'not-covered' | 'already-claimed' | 'clean' | 'scan-failed' | 'would-claim' | 'claimed' | 'claim-reverted' | 'claim-would-revert' | 'incomplete' | 'gave-up';
   evidenceHash?: Hex;
   txHash?: Hex;
 };
@@ -82,13 +89,30 @@ export async function scanOnce(d: ScanDeps, fromBlock: bigint): Promise<ScanResu
     byRelease.set(l.args.releaseHash, e);
   }
 
+  const state = (d.state ??= newScanState());
   const results: ScanResult[] = [];
   for (const [rh, { contenthash, agents }] of byRelease) {
+    const done = state.terminal.get(rh);
+    if (done) {
+      results.push({ releaseHash: rh, action: done });
+      continue;
+    }
     try {
-      results.push(await scanRelease(d, rh, contenthash, [...agents], now));
+      const r = await scanRelease(d, rh, contenthash, [...agents], now);
+      if (r.action === 'incomplete') state.terminal.set(rh, 'incomplete');
+      results.push(r);
     } catch (e) {
-      d.log(`${rh}: scan failed, no claim: ${errText(e)}`);
-      results.push({ releaseHash: rh, action: 'scan-failed' });
+      // Transient (RPC, OSV, network, scanner crash): retry on the next poll, a bounded number of times.
+      const n = (state.attempts.get(rh) ?? 0) + 1;
+      state.attempts.set(rh, n);
+      if (n >= MAX_ATTEMPTS) {
+        d.log(`${rh}: gave up after ${n} failed scans, no claim: ${errText(e)}`);
+        state.terminal.set(rh, 'gave-up');
+        results.push({ releaseHash: rh, action: 'gave-up' });
+      } else {
+        d.log(`${rh}: scan failed (attempt ${n}/${MAX_ATTEMPTS}), no claim: ${errText(e)}`);
+        results.push({ releaseHash: rh, action: 'scan-failed' });
+      }
     }
   }
   return results;
@@ -115,22 +139,28 @@ async function scanRelease(d: ScanDeps, rh: Hex, contenthash: Hex, agents: bigin
   const at = new Date(Number(covered.reduce((m, c) => (c.timestamp < m ? c.timestamp : m), covered[0].timestamp)) * 1000);
   const release = await d.loadRelease(contenthash);
   // checkVulns and checkSecrets throw on scanner/OSV/unpack failure. Either scan throwing aborts the whole release: a failed scan must never read as a finding.
-  let findings: Finding[];
+  let vulns: Finding[];
+  let secretFindings: Finding[];
   try {
-    findings = [...(await d.checkVulns(release, at)), ...(await d.checkSecrets(release))].filter((f) => f.severity !== 'info');
+    vulns = await d.checkVulns(release, at);
+    secretFindings = await d.checkSecrets(release);
   } finally {
     await d.disposeRelease?.(release).catch(() => {});
   }
-
-  // A check that could not examine part of the release says nothing about bugs in it: never claim on partial data.
-  if (findings.some((f) => f.incomplete)) throw new Error(`scan incomplete: ${findings.filter((f) => f.incomplete).map((f) => f.title).join('; ')}`);
+  // An incomplete secrets finding says part of an archive was not examined, which is the publisher's doing and
+  // deterministic. It must not suppress claims on the (complete) vulnerability findings, but nothing from that
+  // archive's secrets scan is trusted either, so those findings are dropped.
+  const incompleteFiles = secretFindings.filter((f) => f.incomplete).map((f) => f.file ?? '');
+  const hadIncomplete = incompleteFiles.length > 0;
+  const trusted = secretFindings.filter((f) => !f.incomplete && !incompleteFiles.some((x) => f.file === x || f.file?.startsWith(`${x}!`)));
+  const findings = [...vulns, ...trusted].filter((f) => f.severity !== 'info');
 
   const paying: Finding[] = [];
   for (const f of findings) {
     const cap = await readContract(client, { address: a.pool, abi: POOL_ABI, functionName: 'cap', args: [SEVERITY[f.severity as keyof typeof SEVERITY]] });
     if (cap > 0n) paying.push(f);
   }
-  if (!paying.length) return { releaseHash: rh, action: 'clean' };
+  if (!paying.length) return { releaseHash: rh, action: hadIncomplete ? 'incomplete' : 'clean' };
 
   const report = renderReport(rh, contenthash, covered.map((c) => c.agentId), at, paying);
   const evidenceHash = keccak256(new TextEncoder().encode(report));
@@ -143,7 +173,14 @@ async function scanRelease(d: ScanDeps, rh: Hex, contenthash: Hex, agents: bigin
     return { releaseHash: rh, action: 'would-claim', evidenceHash };
   }
   if (!d.claimer) throw new Error('live mode needs a claimer account');
-  const txHash = await writeContract(client, { address: a.pool, abi: CLAIM_ABI, functionName: 'claim', args: [rh, evidenceHash], account: d.claimer, chain: client.chain, gas: CLAIM_GAS } as any);
+  let request;
+  try {
+    ({ request } = await simulateContract(client, { address: a.pool, abi: CLAIM_ABI, functionName: 'claim', args: [rh, evidenceHash], account: d.claimer } as any));
+  } catch (e: any) {
+    d.log(`claim-would-revert for ${summary}: ${errText(e?.cause?.data?.errorName ? `${e.cause.data.errorName}: ${e.shortMessage}` : (e?.shortMessage ?? e))}`);
+    return { releaseHash: rh, action: 'claim-would-revert', evidenceHash };
+  }
+  const txHash = await writeContract(client, request as any);
   const receipt = await waitForTransactionReceipt(client, { hash: txHash });
   if (receipt.status !== 'success') {
     d.log(`claim reverted for ${summary} tx ${txHash}`);
