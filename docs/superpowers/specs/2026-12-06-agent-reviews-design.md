@@ -110,6 +110,8 @@ Severity: **critical** — funds or keys at risk, or malicious content; **high**
 
 The same text is published on Entmoot's bounty page and linked from every claim.
 
+Keys inside executables (reviewer policy): a complete PEM private key is `critical` wherever it is found, except inside a program or library, where libraries ship real self-test keys. It is listed as `info` (with its path) only when the file is a structurally valid ELF / Mach-O / PE, the key lies inside a non-executable data section (ELF `.rodata`/`.data`, Mach-O `__TEXT,__const`/`__cstring`/`__DATA`, PE initialised data), and the file plausibly is a program (execute bit in the image, a `.so`/`.dylib`/`.dll`/`.exe` name, or a `bin`/`sbin`/`lib`/`lib64` directory). Accepted residual: a hand-built valid executable wrapper with a key in a data section, at such a path, is downgraded to `info` and listed, not flagged; a careful reviewer reading the listed paths can still catch it, so it remains in scope for the bounty.
+
 ## 6. Disclosure
 
 Claims are filed on-chain but the details aren't: the claim carries only `evidenceHash`, the keccak256 of the full report, which the hunter sends privately to the pool owners through a contact listed on the bounty page (text record `security-contact` on `dappnode.blossomlabs.eth`). The hash proves later that the report existed when the claim was filed. No on-chain encryption in v1 (my call). After `accept`/`reject` the owner may publish the report.

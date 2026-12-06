@@ -1,13 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { Budget, BudgetError, unpackTar } from '../../../agents/reviewer/checks/archive.ts';
 import { checkCompose } from '../../../agents/reviewer/checks/compose.ts';
 import { checkManifest } from '../../../agents/reviewer/checks/manifest.ts';
 import { buildReport, type Finding } from '../../../agents/reviewer/checks/report.ts';
-import { checkSecrets } from '../../../agents/reviewer/checks/secrets.ts';
+import { checkSecrets, pemHits } from '../../../agents/reviewer/checks/secrets.ts';
 import { checkVulns, type VulnDeps } from '../../../agents/reviewer/checks/vulns.ts';
 import { loadRelease } from '../../../agents/reviewer/release.ts';
 
@@ -39,7 +39,7 @@ const composeWith = async (compose: string, tweakManifest?: (m: any) => void) =>
   return checkCompose(await loadRelease(d));
 };
 
-type RawEntry = { name: string; type?: string; data?: Buffer | string; link?: string };
+type RawEntry = { name: string; type?: string; data?: Buffer | string; link?: string; mode?: string };
 /** Hand-built tar so hostile entry names and types can be tested (GNU tar refuses to write them). */
 function rawTar(entries: RawEntry[]): Buffer {
   const blocks: Buffer[] = [];
@@ -47,7 +47,7 @@ function rawTar(entries: RawEntry[]): Buffer {
     const data = Buffer.from(e.data ?? '');
     const h = Buffer.alloc(512);
     h.write(e.name, 0, 100);
-    h.write('0000644\0', 100);
+    h.write((e.mode ?? '0000644') + '\0', 100);
     h.write('0000000\0', 108);
     h.write('0000000\0', 116);
     h.write(data.length.toString(8).padStart(11, '0') + '\0', 124);
@@ -79,7 +79,66 @@ const releaseWith = async (name: string, tarBytes: Buffer) => {
 /** A complete (fake) PEM private key with the given label, line break and optional header lines. */
 const pemKey = (label = 'PRIVATE KEY', nl = '\n', headers = '', lines = 5) =>
   `-----BEGIN ${label}-----${nl}${headers}${('MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7' + 'q'.repeat(12)).repeat(lines).match(/.{1,64}/g)!.join(nl)}${nl}-----END ${label}-----${nl}`;
-/** An ELF-like file: ELF magic, NULs, then `inner`. */
+/** A minimal valid ELF64 shared object: one section per entry (PROGBITS, executable or not), then the section table, then `tail`. */
+function elfFile(sections: { exec: boolean; data: Buffer | string }[], tail: Buffer | string = ''): Buffer {
+  const h = Buffer.alloc(64);
+  h.write('\x7fELF', 0, 'latin1');
+  [h[4], h[5], h[6]] = [2, 1, 1];
+  h.writeUInt16LE(3, 16); // ET_DYN
+  h.writeUInt16LE(0x3e, 18);
+  h.writeUInt32LE(1, 20);
+  let off = 64;
+  const bodies: Buffer[] = [];
+  const table: Buffer[] = [Buffer.alloc(64)];
+  for (const s of sections) {
+    const data = Buffer.from(s.data, 'latin1');
+    const e = Buffer.alloc(64);
+    e.writeUInt32LE(1, 4); // SHT_PROGBITS
+    e.writeBigUInt64LE(s.exec ? 6n : 2n, 8); // ALLOC|EXECINSTR or ALLOC
+    e.writeBigUInt64LE(BigInt(off), 0x18);
+    e.writeBigUInt64LE(BigInt(data.length), 0x20);
+    table.push(e);
+    bodies.push(data);
+    off += data.length;
+  }
+  h.writeBigUInt64LE(BigInt(off), 0x28);
+  h.writeUInt16LE(64, 0x34);
+  h.writeUInt16LE(64, 0x3a);
+  h.writeUInt16LE(table.length, 0x3c);
+  return Buffer.concat([h, ...bodies, ...table, Buffer.from(tail, 'latin1')]);
+}
+/** A minimal valid 64-bit little-endian Mach-O with one `__TEXT,<sect>` section holding `data`. */
+function machoFile(data: string, sect = '__const'): Buffer {
+  const h = Buffer.alloc(32);
+  h.writeUInt32LE(0xfeedfacf, 0);
+  h.writeUInt32LE(1, 16); // ncmds
+  h.writeUInt32LE(152, 20); // sizeofcmds
+  const cmd = Buffer.alloc(152);
+  cmd.writeUInt32LE(0x19, 0);
+  cmd.writeUInt32LE(152, 4);
+  cmd.write('__TEXT', 8, 'latin1');
+  cmd.writeUInt32LE(1, 64); // nsects
+  cmd.write(sect, 72, 'latin1');
+  cmd.write('__TEXT', 88, 'latin1');
+  cmd.writeBigUInt64LE(BigInt(data.length), 72 + 40);
+  cmd.writeUInt32LE(184, 72 + 48);
+  return Buffer.concat([h, cmd, Buffer.from(data, 'latin1')]);
+}
+/** A minimal valid PE with one section holding `data`; `ch` is its characteristics (default initialized read-only data). */
+function peFile(data: string, ch = 0x40000040): Buffer {
+  const h = Buffer.alloc(0x80);
+  h.write('MZ', 0, 'latin1');
+  h.writeUInt32LE(0x40, 0x3c);
+  h.write('PE\0\0', 0x40, 'latin1');
+  h.writeUInt16LE(0x8664, 0x44);
+  h.writeUInt16LE(1, 0x46); // sections
+  h.write('.rdata', 0x58, 'latin1');
+  h.writeUInt32LE(data.length, 0x58 + 16);
+  h.writeUInt32LE(0x80, 0x58 + 20);
+  h.writeUInt32LE(ch, 0x58 + 36);
+  return Buffer.concat([h, Buffer.from(data, 'latin1')]);
+}
+/** An ELF-like file: ELF magic, NULs, then `inner` (no valid headers). */
 const elf = (inner: string) => Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]), Buffer.alloc(64), Buffer.from(inner, 'latin1'), Buffer.alloc(16)]);
 const svc = (extra: string) => `services:\n  a:\n    image: a:1\n${extra}\n`;
 
@@ -316,13 +375,14 @@ describe('checkCompose', () => {
       expect(sev(await composeWith(few, warn('Exposes ports 8545 and 8546.')))).toEqual(['info', 'info']);
     });
     it('runtime state, root home and credential stores are never disclosable', async () => {
-      const paths = ['/var/lib/docker/volumes', '/var/lib/containerd', '/var/lib/containerd/io', '/var/lib/containers/storage', '/root', '/root/data', '/etc/shadow', '/etc/ssh', '/etc/ssh/ssh_host_ed25519_key', '~/.ssh', '/home/alice/.ssh', '/home/alice/.ssh/id_ed25519', '/home/alice', '/run/crio/crio.sock', '/var/run/crio/crio.sock'];
+      const paths = ['/var/lib/docker/volumes', '/var/lib/containerd', '/var/lib/containerd/io', '/var/lib/containers/storage', '/root', '/root/data', '/etc/shadow', '/etc/ssh', '/etc/ssh/ssh_host_ed25519_key', '~/.ssh', '/home/alice/.ssh', '/home/alice/.ssh/id_ed25519', '/home/alice', '/run/crio/crio.sock', '/var/run/crio/crio.sock', '/var/run/crio', '/run/crio', '/var/run/podman/podman.sock', '/run/podman/podman.sock', '/run/podman', '/run/user', '/run/user/1000', '/run/user/1000/podman', '/run/user/1000/podman/podman.sock', '/var/run/user/1000/podman/x', '/run/user/1000/docker.sock'];
       for (const p of paths) {
         const fs = await composeWith(svc(`    volumes:\n      - "${p}:/x"`), warn(`This package mounts ${p} on the host.`));
         expect(fs.map((f) => f.severity), p).toEqual(['high']);
       }
       expect(sev(await composeWith(svc('    volumes:\n      - /home/alice/chaindata:/x'), warn('Mounts /home/alice/chaindata.')))).toEqual(['info']);
       expect(sev(await composeWith(svc('    volumes:\n      - /etc/myapp:/x'), warn('Mounts /etc/myapp.')))).toEqual(['info']);
+      expect(sev(await composeWith(svc('    volumes:\n      - /srv/podman-data:/x'), warn('Mounts /srv/podman-data.')))).toEqual(['info']);
     });
     it('label:type:spc_t is flagged and disclosable by its exact value', async () => {
       for (const v of ['label:type:spc_t', 'label=type:spc_t']) {
@@ -418,35 +478,72 @@ describe('checkSecrets', () => {
   describe('PEM private keys', () => {
     const scan = async (name: string, content: string | Buffer) => {
       const d = copyFixture('clean');
+      mkdirSync(dirname(join(d, name)), { recursive: true });
       writeFileSync(join(d, name), content);
       return (await checkSecrets(await loadRelease(d))).map((f) => [f.severity, f.title, f.file]);
     };
+    const info = (file: string) => [['info', 'Private key (PEM) in executable', file]];
+    const crit = (file: string) => [['critical', 'Private key (PEM)', file]];
     it('a bare header constant inside an executable (TLS library) is ignored', async () => {
-      const lib = elf('\x00-----BEGIN PRIVATE KEY-----\x00-----BEGIN RSA PRIVATE KEY-----\x00-----BEGIN ENCRYPTED PRIVATE KEY-----\n\x00-----END PRIVATE KEY-----\x00');
-      expect(await scan('libgnutls.so.30', lib)).toEqual([]);
+      const consts = '\x00-----BEGIN PRIVATE KEY-----\x00-----BEGIN RSA PRIVATE KEY-----\x00-----BEGIN ENCRYPTED PRIVATE KEY-----\n\x00-----END PRIVATE KEY-----\x00';
+      expect(await scan('libgnutls.so.30', elf(consts))).toEqual([]);
+      expect(await scan('lib/libgnutls.so.30', elfFile([{ exec: true, data: 'code' }, { exec: false, data: consts }]))).toEqual([]);
     });
-    it('a bare header in a text file is not a key', async () => {
-      expect(await scan('notes.md', 'Paste your key starting with -----BEGIN PRIVATE KEY----- here.\n-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----\n')).toEqual([]);
+    it('a bare header in a text file is a possible key (medium); with a complete key only the key is reported', async () => {
+      const hdr = 'Paste your key starting with -----BEGIN PRIVATE KEY----- here.\n-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----\n';
+      expect(await scan('notes.md', hdr)).toEqual([['medium', 'Possible private key (incomplete)', 'notes.md']]);
+      expect(await scan('notes.md', hdr + pemKey())).toEqual(crit('notes.md'));
     });
-    it('a complete key inside an executable is info, listed with its path', async () => {
-      expect(await scan('libssl.so.3', elf('\x00' + pemKey('RSA PRIVATE KEY') + '\x00'))).toEqual([['info', 'Private key (PEM) in executable', 'libssl.so.3']]);
+    it('a key in .rodata of a valid ELF at lib/x.so is info, listed with its path', async () => {
+      expect(await scan('lib/x.so', elfFile([{ exec: true, data: 'code' }, { exec: false, data: '\x00' + pemKey('RSA PRIVATE KEY') + '\x00' }]))).toEqual(info('lib/x.so'));
     });
     it.each([
-      ['Mach-O', Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1])],
-      ['PE', (() => { const h = Buffer.alloc(0x88); h.write('MZ', 0, 'latin1'); h.writeUInt32LE(0x80, 0x3c); h.write('PE\0\0', 0x80, 'latin1'); return h; })()],
-    ])('a complete key inside a %s executable is info', async (_n, head) => {
-      expect(await scan('tool', Buffer.concat([head, Buffer.alloc(8), Buffer.from(pemKey(), 'latin1')]))).toEqual([['info', 'Private key (PEM) in executable', 'tool']]);
+      ['in a text/config file', 'config.yml', Buffer.from('\x7fELF\n' + pemKey('EC PRIVATE KEY'), 'latin1')],
+      ['at a library path', 'lib/libx.so', Buffer.from('\x7fELF\x00\x00\x00\n' + pemKey('EC PRIVATE KEY'), 'latin1')],
+      ['(Mach-O)', 'lib/x.dylib', Buffer.from('\xcf\xfa\xed\xfe\n' + pemKey(), 'latin1')],
+      ['(fat Mach-O)', 'lib/x.dylib', Buffer.from('\xca\xfe\xba\xbe' + pemKey(), 'latin1')],
+      ['(MZ without PE)', 'x.dll', Buffer.concat([Buffer.from('MZ'), Buffer.alloc(100), Buffer.from(pemKey(), 'latin1')])],
+    ])('magic bytes alone do not make an executable: key %s -> critical', async (_n, name, content) => {
+      expect(await scan(name, content)).toEqual(crit(name));
     });
-    it('MZ without a PE header is not an executable', async () => {
-      expect(await scan('x.dat', Buffer.concat([Buffer.from('MZ'), Buffer.alloc(100), Buffer.from(pemKey(), 'latin1')]))).toEqual([['critical', 'Private key (PEM)', 'x.dat']]);
+    it('a valid ELF with the key appended after the last section -> critical', async () => {
+      expect(await scan('lib/x.so', elfFile([{ exec: false, data: 'data' }], pemKey()))).toEqual(crit('lib/x.so'));
+    });
+    it('a key in an executable section (.text) -> critical', async () => {
+      expect(await scan('lib/x.so', elfFile([{ exec: true, data: '\x00' + pemKey() }]))).toEqual(crit('lib/x.so'));
+    });
+    it('a valid ELF that is not plausibly a program (name, path, mode) -> critical', async () => {
+      expect(await scan('keys/validator.key', elfFile([{ exec: false, data: '\x00' + pemKey() }]))).toEqual(crit('keys/validator.key'));
+    });
+    it('the tar execute bit makes a file plausibly a program', async () => {
+      const bin = elfFile([{ exec: false, data: '\x00' + pemKey() }]);
+      const run = async (mode: string) => (await checkSecrets(await releaseWith('m_linux-amd64.tar', rawTar([{ name: 'opt/app/tool', data: bin, mode }])))).map((f) => [f.severity, f.title, f.file]);
+      expect(await run('0000755')).toEqual(info('m_linux-amd64.tar!/opt/app/tool'));
+      expect(await run('0000644')).toEqual(crit('m_linux-amd64.tar!/opt/app/tool'));
+    });
+    it('a key in a Mach-O __TEXT,__const or a PE initialized-data section is info; in PE code -> critical', async () => {
+      expect(await scan('lib/x.dylib', machoFile('\x00' + pemKey()))).toEqual(info('lib/x.dylib'));
+      expect(await scan('lib/x.dylib', machoFile('\x00' + pemKey(), '__text'))).toEqual(crit('lib/x.dylib'));
+      expect(await scan('x.dll', peFile('\x00' + pemKey()))).toEqual(info('x.dll'));
+      expect(await scan('x.dll', peFile('\x00' + pemKey(), 0x60000020))).toEqual(crit('x.dll'));
+    });
+    it('headers pointing outside the file are not an executable', async () => {
+      const bad = elfFile([{ exec: false, data: '\x00' + pemKey() }]);
+      bad.writeBigUInt64LE(BigInt(bad.length * 4), 0x28); // e_shoff past the end
+      expect(await scan('lib/x.so', bad)).toEqual(crit('lib/x.so'));
+      const many = elfFile([{ exec: false, data: '\x00' + pemKey() }]);
+      many.writeUInt16LE(0xffff, 0x3c); // e_shnum over the cap
+      expect(await scan('lib/x.so', many)).toEqual(crit('lib/x.so'));
     });
     const enc = 'Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n\n';
+    const indent = (k: string, pad: string) => k.split('\n').map((l) => (l ? pad + l : l)).join('\n');
     it.each([
       ['EC', pemKey('EC PRIVATE KEY')],
       ['RSA', pemKey('RSA PRIVATE KEY')],
       ['PKCS#8', pemKey()],
       ['encrypted (DEK-Info)', pemKey('RSA PRIVATE KEY', '\n', enc)],
       ['OpenSSH', pemKey('OPENSSH PRIVATE KEY')],
+      ['PGP armor', pemKey('PGP PRIVATE KEY BLOCK', '\n', 'Version: GnuPG v2 (x)\nComment: a b c\n\n')],
       ['CRLF', pemKey('EC PRIVATE KEY', '\r\n')],
       ['CRLF encrypted', pemKey('RSA PRIVATE KEY', '\r\n', enc.replace(/\n/g, '\r\n'))],
       ['JSON-escaped', JSON.stringify({ key: pemKey('EC PRIVATE KEY') })],
@@ -454,31 +551,50 @@ describe('checkSecrets', () => {
       ['JSON-escaped encrypted', JSON.stringify({ key: pemKey('RSA PRIVATE KEY', '\n', enc) })],
       ['JSON-escaped with \\/', JSON.stringify({ key: pemKey('OPENSSH PRIVATE KEY') }).replace(/\//g, '\\/')],
       ['env, flattened to spaces', `KEY="${pemKey('PRIVATE KEY', ' ')}"`],
+      ['env, flattened with headers', `KEY="${pemKey('RSA PRIVATE KEY', ' ', 'Proc-Type: 4,ENCRYPTED DEK-Info: AES-128-CBC,0123ABCD ')}"`],
+      ['YAML block scalar (spaces)', 'tls:\n  key: |\n' + indent(pemKey('EC PRIVATE KEY'), '    ')],
+      ['YAML, tab indented', 'k:\n' + indent(pemKey('EC PRIVATE KEY'), '\t\t')],
     ])('a complete %s key in text -> critical', async (_n, text) => {
-      expect(await scan('cfg.txt', 'x\n' + text + '\n')).toEqual([['critical', 'Private key (PEM)', 'cfg.txt']]);
+      expect(await scan('cfg.txt', 'x\n' + text + '\n')).toEqual(crit('cfg.txt'));
     });
-    it('mismatched END label or a too-short body is not a key', async () => {
-      expect(await scan('a.txt', pemKey('RSA PRIVATE KEY').replace('END RSA', 'END EC'))).toEqual([]);
-      expect(await scan('b.txt', '-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n')).toEqual([]);
+    it('mismatched END label or a too-short body is only a possible key (medium)', async () => {
+      const medium = (f: string) => [['medium', 'Possible private key (incomplete)', f]];
+      expect(await scan('a.txt', pemKey('RSA PRIVATE KEY').replace('END RSA', 'END EC'))).toEqual(medium('a.txt'));
+      expect(await scan('b.txt', '-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n')).toEqual(medium('b.txt'));
     });
-    it('a ~6 KB key (8192-bit RSA) straddling a window edge is found', async () => {
-      const k = pemKey('RSA PRIVATE KEY', '\n', '', 95);
-      expect(k.length).toBeGreaterThan(6000);
-      for (const before of [1, Math.floor(k.length / 2), k.length - 40]) {
-        const pad = 4 * 1024 * 1024 - before;
-        expect(await scan('big.txt', 'x'.repeat(pad - 1) + '\n' + k), String(before)).toEqual([['critical', 'Private key (PEM)', 'big.txt']]);
+    it('keys up to the overlap length straddling a window edge are found', async () => {
+      const keys = [pemKey('RSA PRIVATE KEY', '\n', '', 95), indent(pemKey('RSA PRIVATE KEY', '\n', '', 130), ' '.repeat(48))];
+      expect(keys[0].length).toBeGreaterThan(6000);
+      expect(keys[1].length).toBeGreaterThan(14_000);
+      expect(keys[1].length).toBeLessThan(16 * 1024);
+      for (const k of keys) {
+        for (const before of [1, Math.floor(k.length / 2), k.length - 40]) {
+          const pad = 4 * 1024 * 1024 - before;
+          expect(await scan('big.txt', 'x'.repeat(pad - 1) + '\n' + k), `${k.length}/${before}`).toEqual(crit('big.txt'));
+        }
       }
     });
-    it('hostile near-matches stay linear', async () => {
-      const t0 = Date.now();
+    it('hostile near-matches are linear: under 150 ms per 4 MiB window', () => {
+      const W = 4 * 1024 * 1024;
       const hostile = [
+        ('-----BEGIN PRIVATE KEY-----\nX: ' + 'A '.repeat(99) + '\n' + 'A'.repeat(11900) + '\n').repeat(330),
+        ('-----BEGIN PRIVATE KEY-----' + ('\nX: ' + 'A '.repeat(99)).repeat(8) + '\n' + 'A'.repeat(10000) + '\n').repeat(330),
+        ('-----BEGIN PRIVATE KEY-----' + ' X:A'.repeat(8) + ' ' + 'A '.repeat(6000)).repeat(330),
         ('-----BEGIN PRIVATE KEY----- ' + 'A'.repeat(11990) + ' ').repeat(340),
         '-----BEGIN PRIVATE KEY-----\n'.repeat(150_000),
         ('-----BEGIN A B C D PRIVATE KEY-----' + ' a: a: a: a: a: a: a:'.repeat(20) + ' ' + 'A '.repeat(5000)).repeat(80),
         ('-----BEGIN PRIVATE KEY-----' + '\\n'.repeat(8) + 'A\\r\\n'.repeat(11000) + '-----END PRIVATE KEX-----').repeat(90),
+        '-----BEGIN PRIVATE KEY-----' + 'A'.repeat(W),
       ];
-      for (const h of hostile) expect(await scan('h.txt', h)).toEqual([]);
-      expect(Date.now() - t0).toBeLessThan(5000);
+      for (const h of hostile) {
+        const text = h.slice(0, W);
+        const t0 = performance.now();
+        expect([...pemHits(text)].some((x) => x.complete)).toBe(false);
+        expect(performance.now() - t0, h.slice(0, 40)).toBeLessThan(150);
+      }
+    });
+    it('hostile files end to end give only the incomplete-key finding', async () => {
+      expect(await scan('h.txt', '-----BEGIN PRIVATE KEY-----\n'.repeat(150_000))).toEqual([['medium', 'Possible private key (incomplete)', 'h.txt']]);
     });
   });
   it('an unrelated 64-hex value is not a key', async () => {

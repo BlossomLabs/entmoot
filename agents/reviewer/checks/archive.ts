@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createReadStream, createWriteStream, lstatSync, mkdirSync, openSync, type WriteStream } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { dirname, resolve, sep } from 'node:path';
+import { dirname, relative, resolve, sep } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
@@ -98,6 +98,8 @@ export type UnpackResult = {
   escapes: string[];
   /** Entries not unpacked because they conflict with something already unpacked (file vs directory). */
   conflicts: string[];
+  /** Unpacked files (relative, `/`-separated) whose tar mode has an execute bit. Files are written without it. */
+  executables: Set<string>;
 };
 
 /**
@@ -109,7 +111,7 @@ export type UnpackResult = {
 export async function unpackTar(tarPath: string, dest: string, budget: Budget): Promise<UnpackResult> {
   const root = resolve(dest);
   mkdirSync(root, { recursive: true });
-  const result: UnpackResult = { escapes: [], conflicts: [] };
+  const result: UnpackResult = { escapes: [], conflicts: [], executables: new Set() };
   const open = new Set<WriteStream>();
   const closed: Promise<void>[] = [];
   const written = new Set<string>();
@@ -162,6 +164,7 @@ export async function unpackTar(tarPath: string, dest: string, budget: Budget): 
         return void entry.resume();
       }
       written.add(target);
+      if ((entry.mode ?? 0) & 0o111) result.executables.add(relative(root, target).split(sep).join('/'));
       // Create the file now (not when the stream opens) so a later entry sees it and conflicts instead of racing.
       const ws = createWriteStream(target, { fd });
       open.add(ws);

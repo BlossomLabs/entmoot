@@ -18,6 +18,7 @@ const NEVER_ANCESTORS = [
   '/run/docker.sock',
   '/var/run/containerd/containerd.sock',
   '/run/containerd/containerd.sock',
+  ...['/var/run/crio/crio.sock', '/run/crio/crio.sock', '/var/run/podman/podman.sock', '/run/podman/podman.sock'],
   ...['/var/lib/docker', '/var/lib/containerd', '/var/lib/containers', '/etc/shadow', '/etc/ssh'],
   ...['/root', '/home', '/etc', '/boot', '/usr', '/bin', '/lib', '/proc', '/sys', '/dev'],
 ];
@@ -26,6 +27,8 @@ const NEVER_PREFIXES = ['/proc', '/sys', '/dev', '/var/lib/docker', '/var/lib/co
 const NEVER_BASENAMES = new Set(['docker.sock', 'containerd.sock', 'podman.sock', 'crio.sock']);
 /** `/home/<user>/.ssh` and anything under it (and so `/home/<user>` itself, an ancestor). `~` paths are never disclosable anyway. */
 const USER_SSH = /^\/home\/[^/]+(?:\/\.ssh(?:\/.*)?)?$/;
+/** Rootless runtimes: `/run/user/<uid>/podman/...` and `/run/user/<uid>/docker.sock`, and their ancestors. */
+const USER_RUNTIME = /^\/(?:var\/)?run\/user(?:\/[^/]+(?:\/podman(?:\/.*)?|\/docker\.sock)?)?$/;
 
 /** Canonical spelling of a path: `.`/`..`/`//` resolved, no trailing slash, lower case. `~` paths are left as written. */
 function canon(p: string): string {
@@ -47,6 +50,7 @@ function neverMount(p: string): boolean {
     c === '/' ||
     NEVER_ANCESTORS.some((x) => x.startsWith(`${c}/`)) ||
     USER_SSH.test(c) ||
+    USER_RUNTIME.test(c) ||
     NEVER_BASENAMES.has(posix.basename(c))
   );
 }

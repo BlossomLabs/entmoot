@@ -16,6 +16,7 @@ import {
   unpackTar,
   type UnpackResult,
 } from './archive.ts';
+import { dataSections, programPath, type Range } from './executable.ts';
 import type { Finding } from './report.ts';
 
 export type SecretOptions = {
@@ -28,14 +29,21 @@ export type SecretOptions = {
 };
 
 const WINDOW = 4 * 1024 * 1024;
-/** Overlap between windows: line secrets and PEM keys up to ~6 KB (8192-bit RSA) at a window edge fit inside it. */
-const OVERLAP = 8 * 1024;
+/** Overlap between windows: line secrets and the longest PEM block recognised (PEM_MAX_SPAN) fit inside it. */
+const OVERLAP = 16 * 1024;
 const DEFAULT_MAX_SCAN_FILE_BYTES = 512 * 1024 * 1024;
 
-function countNewlines(s: string, end: number): number {
-  let n = 0;
-  for (let i = s.indexOf('\n'); i !== -1 && i < end; i = s.indexOf('\n', i + 1)) n++;
-  return n;
+/** Line numbers of increasing offsets in one text, counted incrementally (linear over all calls). */
+function lineCounter(s: string, first: number): (offset: number) => number {
+  let at = 0;
+  let line = first;
+  return (offset) => {
+    for (let i = s.indexOf('\n', at); i !== -1 && i < offset; i = s.indexOf('\n', i + 1)) {
+      line++;
+      at = i + 1;
+    }
+    return line;
+  };
 }
 
 /** Line rules. `binary`: also applied to binary files (decoded as latin1), where keys can be embedded. */
@@ -51,76 +59,108 @@ const RULES: Rule[] = [
   },
 ];
 
-/** A line break inside a PEM block: real (`\n`, `\r\n`), JSON/env-escaped (`\n`, `\r\n` as text), or flattened to a space/tab. */
-const PEM_NL = String.raw`(?:\r?\n|(?:\\r)?\\n|[ \t])`;
-/** A newline only (header lines with free-text values must end at one). */
-const PEM_HNL = String.raw`(?:\r?\n|(?:\\r)?\\n)`;
-/** A base64 character; `\/` is JSON's optional escape of `/`. */
-const PEM_B64 = String.raw`(?:[A-Za-z0-9+/=]|\\/)`;
-/** RFC 1421 / armor header lines (`Proc-Type: 4,ENCRYPTED`, `DEK-Info: ...`, `Version: ...`): free text up to a newline, or a token after a space. */
-const PEM_HEADER = String.raw`(?:${PEM_HNL}[ \t]{0,8}[A-Za-z][A-Za-z-]{0,31}:[^\r\n\\]{0,200}|[ \t]{1,8}[A-Za-z][A-Za-z-]{0,31}:[ \t]{0,8}[A-Za-z0-9,._+/=-]{1,200})`;
-/** Longest body (base64 characters) matched; a 8192-bit RSA key is ~6.4 KB. */
-const PEM_MAX_BODY = 12_000;
-/**
- * A complete PEM private key: BEGIN line, optional header lines, at least 64 base64 characters and the END line with
- * the same label. A header constant alone (TLS libraries carry them) is not a key. Every repetition is bounded and the
- * pieces are disjoint (a header needs `:`, the body cannot contain `:` or `-`), so matching stays linear.
- */
-const PEM_KEY = new RegExp(
-  String.raw`-----BEGIN ((?:[A-Z0-9]{1,16} ){0,4}PRIVATE KEY(?: BLOCK)?)-----${PEM_HEADER}{0,8}${PEM_NL}{1,8}(?:${PEM_B64}${PEM_NL}{0,4}){64,${PEM_MAX_BODY}}-----END \1-----`,
-);
+/** BEGIN line of a PEM private key; the label must come back in the END line. */
+const PEM_BEGIN = /-----BEGIN ((?:[A-Z0-9]{1,16} ){0,4}PRIVATE KEY(?: BLOCK)?)-----/g;
+/** Longest PEM block (BEGIN to END, indentation included) recognised: the window overlap (16 KiB), so a key at a window edge is always whole in some window. An 8192-bit RSA key is ~6.5 KB. */
+const PEM_MAX_SPAN = OVERLAP;
+/** A line break inside a PEM block: real, or JSON/env-escaped (`\n`, `\r\n` as text). */
+const PEM_LINE_BREAK = /\r?\n|(?:\\r)?\\n/;
+/** RFC 1421 / armor header (`Proc-Type:`, `DEK-Info:`, `Version:`, `Comment:`). */
+const PEM_HEADER = /^[A-Za-z][A-Za-z-]{0,31}:/;
+/** Body text: base64, JSON's `\/`, spaces and tabs. Single-character alternatives: linear. */
+const PEM_BODY = /^(?:[A-Za-z0-9+/=\t ]|\\\/)*$/;
+const MAX_PEM_HEADERS = 8;
 
-/** ELF, Mach-O (thin and fat) or PE: programs and libraries, which often embed self-test keys. */
-async function isExecutable(fh: Awaited<ReturnType<typeof open>>, size: number): Promise<boolean> {
-  const head = Buffer.alloc(Math.min(64, size));
-  await fh.read(head, 0, head.length, 0);
-  if (head.length < 4) return false;
-  const magic = head.readUInt32BE(0);
-  if (magic === 0x7f454c46) return true; // \x7fELF
-  if ([0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, 0xcafebabe, 0xcafebabf].includes(magic)) return true; // Mach-O (also fat)
-  if (head[0] !== 0x4d || head[1] !== 0x5a || head.length < 64) return false; // MZ
-  const pe = head.readUInt32LE(0x3c);
-  if (pe + 4 > size) return false;
-  const sig = Buffer.alloc(4);
-  await fh.read(sig, 0, 4, pe);
-  return sig.equals(Buffer.from('PE\0\0', 'latin1'));
+/**
+ * Whether the text between a BEGIN and an END line is a key body: up to 8 header lines, then only base64 (at least
+ * 64 characters), with real/escaped line breaks, any indentation, or (one-line form) spaces between the pieces.
+ */
+function pemBody(mid: string): boolean {
+  let rest: string[];
+  if (PEM_LINE_BREAK.test(mid)) {
+    const lines = mid.split(PEM_LINE_BREAK).map((l) => l.trim());
+    let i = 0;
+    while (i < lines.length && lines[i] === '') i++;
+    for (let h = 0; h < MAX_PEM_HEADERS && i < lines.length && PEM_HEADER.test(lines[i]); h++) i++;
+    rest = lines.slice(i);
+  } else {
+    // Flattened to one line: `Name: value` header pairs separated by spaces, then the body.
+    const tokens = mid.split(/[ \t]+/).filter(Boolean);
+    let i = 0;
+    for (let h = 0; h < MAX_PEM_HEADERS && i < tokens.length && PEM_HEADER.test(tokens[i]); h++) i += tokens[i].endsWith(':') ? 2 : 1;
+    rest = tokens.slice(i);
+  }
+  return rest.every((l) => PEM_BODY.test(l)) && rest.join('').replace(/[^A-Za-z0-9+/=]/g, '').length >= 64;
 }
+
+type PemHit = { start: number; end: number; complete: boolean };
+/**
+ * PEM private keys in `text`: a complete one has BEGIN, a valid body and the matching END within PEM_MAX_SPAN; a
+ * BEGIN line without that is incomplete. No backtracking: the END is the first `-----` after the BEGIN line (a body
+ * cannot contain `-----`), so each search stops at the next marker and the whole scan is linear.
+ */
+export function* pemHits(text: string): Generator<PemHit> {
+  for (const m of text.matchAll(PEM_BEGIN)) {
+    const start = m.index;
+    const bodyStart = start + m[0].length;
+    const stop = text.indexOf('-----', bodyStart);
+    const endLine = `-----END ${m[1]}-----`;
+    const end = stop + endLine.length;
+    const complete = stop !== -1 && end - start <= PEM_MAX_SPAN && text.startsWith(endLine, stop) && pemBody(text.slice(bodyStart, stop));
+    yield complete ? { start, end, complete } : { start, end: bodyStart, complete };
+  }
+}
+
+/** What is known about a file's origin: its path inside the release or layer, and whether its tar mode is executable. */
+type FileHint = { path: string; exec: boolean };
 
 /**
  * Scans text for secrets in overlapping windows, so big files and long lines are covered. Findings name the file
  * and line only: the secret itself is never echoed. A file longer than `maxBytes` is scanned up to that limit and
  * reported as partially scanned.
  */
-async function scanFile(path: string, label: string, out: Finding[], seen: Set<string>, maxBytes: number): Promise<void> {
+async function scanFile(path: string, label: string, out: Finding[], seen: Set<string>, maxBytes: number, hint: FileHint): Promise<void> {
   const st = await stat(path);
   if (!st.isFile()) return;
   const limit = Math.min(st.size, maxBytes);
   const fh = await open(path, 'r');
+  let completeKey = false;
+  let incompleteAt: number | undefined;
+  const add = (title: string, severity: Finding['severity'], detail: string) => {
+    const key = `${label}\0${title}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ check: 'secrets', severity, title, detail, file: label });
+  };
   try {
     let binary = false;
-    let executable = false;
+    /** Data sections of a structurally valid executable that plausibly is a program; undefined otherwise. */
+    let data: Range[] | undefined;
     let line = 1; // number of the first line of the current window
-    const add = (title: string, severity: Finding['severity'], detail: string) => {
-      const key = `${label}\0${title}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      out.push({ check: 'secrets', severity, title, detail, file: label });
-    };
     for (let pos = 0; pos < limit; pos += WINDOW) {
       const len = Math.min(WINDOW + OVERLAP, limit - pos);
       const buf = Buffer.alloc(len);
       const { bytesRead } = await fh.read(buf, 0, len, pos);
-      const data = buf.subarray(0, bytesRead);
+      const bytes = buf.subarray(0, bytesRead);
       if (pos === 0) {
-        binary = data.subarray(0, 8000).includes(0);
-        executable = await isExecutable(fh, st.size);
+        binary = bytes.subarray(0, 8000).includes(0);
+        if (binary && (hint.exec || programPath(hint.path))) data = await dataSections(fh, st.size);
       }
-      const text = data.toString(binary ? 'latin1' : 'utf8');
-      // Keys span lines, so the PEM rule runs on the whole window (the overlap covers keys at window edges).
-      const pem = PEM_KEY.exec(text);
-      if (pem) {
-        const at = line + countNewlines(text, pem.index);
-        if (executable) add('Private key (PEM) in executable', 'info', `A complete private key is embedded in this executable at line ${at} (value not shown). Libraries often ship self-test keys; check it is not used by this package.`);
+      // latin1 keeps string offsets equal to byte offsets (binary files are matched against section ranges).
+      const text = bytes.toString(binary ? 'latin1' : 'utf8');
+      const last = pos + WINDOW >= limit;
+      // Keys span lines, so PEM blocks are found on the whole window. Hits starting in the overlap are left to the next window, where they are whole.
+      const lineAt = lineCounter(text, line);
+      for (const hit of pemHits(text)) {
+        if (!last && hit.start >= WINDOW) break;
+        if (!hit.complete) {
+          incompleteAt ??= lineAt(hit.start);
+          continue;
+        }
+        const at = lineAt(hit.start);
+        completeKey = true;
+        const inData = data?.some(([a, b]) => pos + hit.start >= a && pos + hit.end <= b);
+        if (inData) add('Private key (PEM) in executable', 'info', `A complete private key is embedded in a data section of this executable at line ${at} (value not shown). Libraries often ship self-test keys; check it is not used by this package.`);
         else add('Private key (PEM)', 'critical', `Found at line ${at} (value not shown).`);
       }
       text.split('\n').forEach((l, i) => {
@@ -129,18 +169,19 @@ async function scanFile(path: string, label: string, out: Finding[], seen: Set<s
           if (!seen.has(`${label}\0${rule.title}`) && rule.re.test(l)) add(rule.title, rule.severity, `Found at line ${line + i} (value not shown).`);
         }
       });
-      line += data.subarray(0, Math.min(WINDOW, bytesRead)).reduce((n, c) => n + (c === 10 ? 1 : 0), 0);
+      line += bytes.subarray(0, Math.min(WINDOW, bytesRead)).reduce((n, c) => n + (c === 10 ? 1 : 0), 0);
     }
+    // A BEGIN line with no complete key in a text file: maybe a key in a form not recognised. Never for binaries.
+    if (!binary && !completeKey && incompleteAt !== undefined) add('Possible private key (incomplete)', 'medium', `A private key BEGIN line at line ${incompleteAt} has no complete key after it (value not shown).`);
   } finally {
     await fh.close();
   }
   if (st.size > limit) out.push({ check: 'secrets', severity: 'medium', title: 'File partially scanned', detail: `${label} is ${st.size} bytes; only the first ${limit} were scanned.`, file: label });
 }
 
-async function scanTree(dir: string, label: string, out: Finding[], seen: Set<string>, maxBytes: number): Promise<void> {
-  for (const f of await walkFiles(dir, MAX_UNPACKED_FILES)) await scanFile(join(dir, f), `${label}${f}`, out, seen, maxBytes);
+async function scanTree(dir: string, label: string, out: Finding[], seen: Set<string>, maxBytes: number, executables: Set<string>): Promise<void> {
+  for (const f of await walkFiles(dir, MAX_UNPACKED_FILES)) await scanFile(join(dir, f), `${label}${f}`, out, seen, maxBytes, { path: f, exec: executables.has(f) });
 }
-
 /** Fail closed: an archive that could not be scanned is a problem, not a pass. */
 const unscannable = (a: ImageArchive, why: string, file = a.name): Finding => ({ check: 'secrets', severity: 'medium', title: 'Unscannable archive', detail: `${file} was not scanned for secrets: ${why}`, file });
 
@@ -150,14 +191,16 @@ async function scanArchive(a: ImageArchive, work: string, o: Required<SecretOpti
   const budget = new Budget(o.maxUnpackedBytes);
   const outer = join(work, 'outer');
   const plain = await toPlainTar(a.path, join(work, 'plain.tar'), decompressBudget, o.decompressXz);
-  reportUnpack(a, a.name, await unpackTar(plain, outer, budget), out);
+  const outerRes = await unpackTar(plain, outer, budget);
+  reportUnpack(a, a.name, outerRes, out);
   let n = 0;
   for (const f of await walkFiles(outer, MAX_UNPACKED_FILES)) {
     const p = join(outer, f);
     const label = `${a.name}!/${f}`;
     const kind = await sniff(p);
+    const hint: FileHint = { path: f, exec: outerRes.executables.has(f) };
     if (kind === 'other') {
-      await scanFile(p, label, out, seen, o.maxScanFileBytes);
+      await scanFile(p, label, out, seen, o.maxScanFileBytes, hint);
       continue;
     }
     if (kind === 'unsupported') {
@@ -174,13 +217,14 @@ async function scanArchive(a: ImageArchive, work: string, o: Required<SecretOpti
         continue;
       }
       if (inner !== 'tar') {
-        await scanFile(layerTar, label, out, seen, o.maxScanFileBytes);
+        await scanFile(layerTar, label, out, seen, o.maxScanFileBytes, hint);
         continue;
       }
     }
     const dest = join(work, `layer-${n++}`);
-    reportUnpack(a, label, await unpackTar(layerTar, dest, budget), out);
-    await scanTree(dest, `${label}!/`, out, seen, o.maxScanFileBytes);
+    const layerRes = await unpackTar(layerTar, dest, budget);
+    reportUnpack(a, label, layerRes, out);
+    await scanTree(dest, `${label}!/`, out, seen, o.maxScanFileBytes, layerRes.executables);
   }
 }
 
@@ -196,7 +240,7 @@ export async function checkSecrets(r: Release, opts: SecretOptions = {}): Promis
   const out: Finding[] = [];
   const seen = new Set<string>();
   const archiveNames = new Set(r.archives.map((a) => a.name));
-  for (const f of r.files) if (!archiveNames.has(f)) await scanFile(join(r.dir, f), f, out, seen, o.maxScanFileBytes);
+  for (const f of r.files) if (!archiveNames.has(f)) await scanFile(join(r.dir, f), f, out, seen, o.maxScanFileBytes, { path: f, exec: false });
   for (const a of r.archives) {
     const work = await mkdtemp(join(tmpdir(), 'review-unpack-'));
     try {
