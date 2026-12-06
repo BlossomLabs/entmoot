@@ -15,6 +15,12 @@ import {ChainsConfig} from "./ChainsConfig.sol";
 ///         chainKey i = i-th enabled L2. The chain table is immutable: enabling another L2 later
 ///         means a new resolver deployment.
 ///
+///         The resolver links the external library `EnsV2RequestsLinked` (stateless, no owner; it keeps the
+///         resolver under EIP-170). forge deploys it in the same run: one CREATE2 transaction through the
+///         deterministic deployment proxy (so its address is the same on every chain), before the resolver,
+///         whose bytecode it links. The simulation lists both; `libraries` in broadcast/…/run-latest.json
+///         records the linked address.
+///
 ///   L1=sepolia forge script script/DeployResolver.s.sol --rpc-url $RPC --account <keystore> --broadcast
 contract DeployResolver is Script {
     using stdJson for string;

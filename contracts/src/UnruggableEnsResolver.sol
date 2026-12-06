@@ -17,6 +17,7 @@ import {IABIResolver} from "@ens/contracts/resolvers/profiles/IABIResolver.sol";
 import {IMulticallable} from "@ens/contracts/resolvers/IMulticallable.sol";
 import {ENSv2Auth} from "./ENSv2Auth.sol";
 import {EnsV2Requests} from "./EnsV2Requests.sol";
+import {EnsV2RequestsLinked} from "./EnsV2RequestsLinked.sol";
 import {
     Chain,
     Config,
@@ -252,8 +253,8 @@ contract UnruggableEnsResolver is GatewayFetchTarget, IExtendedResolver, IERC799
         uint64 l1Now
     ) internal pure returns (GatewayRequest memory) {
         bytes32 l2Node = _l2Node(name, configOffset, cfg);
-        if (configOffset == 0) return EnsV2Requests.forResolverRecords(cfg.apexResolver, l2Node, pending, l1Now);
-        return EnsV2Requests.forRecords(cfg.rootRegistry, _labelsBelow(name, configOffset), l2Node, pending, l1Now);
+        if (configOffset == 0) return EnsV2RequestsLinked.forResolverRecords(cfg.apexResolver, l2Node, pending, l1Now);
+        return EnsV2RequestsLinked.forRecords(cfg.rootRegistry, _labelsBelow(name, configOffset), l2Node, pending, l1Now);
     }
 
     /// @dev `overridden` with every non-overridden query answered empty.
@@ -336,7 +337,7 @@ contract UnruggableEnsResolver is GatewayFetchTarget, IExtendedResolver, IERC799
             revert LookupTimeOutOfRange(l1Now);
         }
         (bool multi, Query[] memory qs) = _decodeQueries(data);
-        bytes[] memory answers = EnsV2Requests.decodeRecords(values, _pending(qs, overridden), l1Now);
+        bytes[] memory answers = EnsV2RequestsLinked.decodeRecords(values, _pending(qs, overridden), l1Now);
         bytes[] memory results = new bytes[](qs.length);
         uint256 pos;
         for (uint256 i; i < qs.length; ++i) {
@@ -356,7 +357,7 @@ contract UnruggableEnsResolver is GatewayFetchTarget, IExtendedResolver, IERC799
         for (uint256 i; i < qs.length; ++i) {
             if (overridden[i].length == 0) p[n++] = qs[i];
         }
-        if (EnsV2Requests.outputCount(p) > MAX_RECORD_OUTPUTS) revert TooManyRecords();
+        if (EnsV2RequestsLinked.outputCount(p) > MAX_RECORD_OUTPUTS) revert TooManyRecords();
     }
 
     /// @dev Profile-encodes one record. `value`: raw record bytes (see `EnsV2Requests.decodeRecords`),
@@ -522,7 +523,7 @@ contract UnruggableEnsResolver is GatewayFetchTarget, IExtendedResolver, IERC799
     {
         (bytes32 configNode, uint256 configOffset, Config memory cfg, ) = _requireCovered(name);
         verifier = effectiveVerifier(cfg);
-        req = EnsV2Requests.forHolder(cfg.rootRegistry, _labelsBelow(name, configOffset), uint64(block.timestamp));
+        req = EnsV2RequestsLinked.forHolder(cfg.rootRegistry, _labelsBelow(name, configOffset), uint64(block.timestamp));
         urls = _gatewayURLs[configNode];
         if (urls.length == 0) urls = verifier.gatewayURLs();
     }
@@ -567,9 +568,9 @@ contract UnruggableEnsResolver is GatewayFetchTarget, IExtendedResolver, IERC799
         IGatewayVerifier verifier = effectiveVerifier(cfg);
         uint64 l1Now = uint64(block.timestamp);
         (bytes[] memory values, ) = verifier.getStorageValues(
-            verifier.getLatestContext(), EnsV2Requests.forHolder(cfg.rootRegistry, labels, l1Now), proof
+            verifier.getLatestContext(), EnsV2RequestsLinked.forHolder(cfg.rootRegistry, labels, l1Now), proof
         );
-        return EnsV2Requests.decodeHolder(values, l1Now);
+        return EnsV2RequestsLinked.decodeHolder(values, l1Now);
     }
 
     function _lockedForHolder(bytes memory name, bytes32 node, bytes32 key, Scope memory scope)

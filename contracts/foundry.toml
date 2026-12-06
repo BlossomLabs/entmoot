@@ -13,6 +13,7 @@ fs_permissions = [
   { access = "read", path = "./script" },
   { access = "read", path = "./test/fixtures" },
   { access = "read", path = "./src/l2" },
+  { access = "read", path = "./out" },
   { access = "read", path = "./lib/contracts-v2/contracts/src/resolver/PermissionedResolver.sol" },
   { access = "read-write", path = "./deployments" },
 ]
