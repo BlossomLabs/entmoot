@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { Instance } from 'prool';
-import { type Abi, type Address, type Hex, createClient, createTestClient, custom, http, publicActions, walletActions } from 'viem';
+import { type Abi, type Address, type Hex, createClient, createTestClient, custom, http, publicActions, toFunctionSelector, walletActions } from 'viem';
 import { foundry } from 'viem/chains';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getClaims, getPool, getReviewer, getReviews, releaseHash, reviewsLine } from '../../reviews/read.ts';
@@ -100,8 +100,8 @@ describe('reviews read module', () => {
   });
 
   it('empty state: no reviews, no claims', async () => {
-    expect(await getReviews(client, addrs, ch1)).toHaveLength(0);
-    expect(reviewsLine([])).toBe('no reviews');
+    expect((await getReviews(client, addrs, ch1)).reviews).toHaveLength(0);
+    expect(reviewsLine({ reviews: [], unvetted: 0, skipped: 0 })).toBe('no reviews');
     expect(await getClaims(client, addrs, ch1)).toEqual([]);
   });
 
@@ -111,17 +111,18 @@ describe('reviews read module', () => {
     await send(reg, 'ReviewRegistry', 'attest', [ch1, AGENT_C, 0, 'ipfs://report-c']);
     await send(reg, 'ReviewRegistry', 'attest', [ch1, AGENT_D, 0, 'ipfs://report-d']);
 
-    const reviews = await getReviews(client, addrs, ch1);
+    const list1 = await getReviews(client, addrs, ch1);
+    const reviews = list1.reviews;
     // D was never approved by the pool: not a review, only counted as unvetted
     expect(reviews.map((r) => r.agentId)).toEqual([AGENT_A, AGENT_B, AGENT_C]);
-    expect(reviews.unvetted).toBe(1);
+    expect(list1.unvetted).toBe(1);
     const [a, b] = reviews;
     expect(a).toMatchObject({ verdict: 'pass', reportURI: 'ipfs://report-a', covered: true, missed: false, closed: false });
     expect(a.coveredUntil).toBe(a.timestamp + 90 * DAY);
     expect(b).toMatchObject({ verdict: 'problems', covered: false, coveredUntil: null });
-    const line = reviewsLine(reviews);
+    const line = reviewsLine(list1);
     expect(line).toMatch(/^3 reviews, covered until \d{4}-\d{2}-\d{2}, 1 reporting problem, \+1 unvetted$/);
-    expect(await getReviews(client, addrs, ch2)).toHaveLength(0);
+    expect((await getReviews(client, addrs, ch2)).reviews).toHaveLength(0);
 
     // claim, accept naming A and C (C blocks its own feedback)
     await send(pool, 'BountyPool', 'claim', [releaseHash(ch1), `0x${'11'.repeat(32)}`]);
@@ -132,9 +133,10 @@ describe('reviews read module', () => {
 
     await send(pool, 'BountyPool', 'accept', [0n, 2, USDC(20), [AGENT_A, AGENT_C]]);
     expect((await getClaims(client, addrs, ch1))[0].status).toBe('accepted');
-    const after = await getReviews(client, addrs, ch1);
+    const afterList = await getReviews(client, addrs, ch1);
+    const after = afterList.reviews;
     expect(after.filter((r) => r.missed).map((r) => r.agentId)).toEqual([AGENT_A, AGENT_C]);
-    expect(reviewsLine(after)).toContain('2 missed an accepted claim');
+    expect(reviewsLine(afterList)).toContain('2 missed an accepted claim');
   });
 
   it('reports the reviewer with ERC-8004 summary and the pool record', async () => {
@@ -155,10 +157,11 @@ describe('reviews read module', () => {
 
   it('shows an expired review as no longer covered but still with its window', async () => {
     await warp(91 * DAY);
-    const reviews = await getReviews(client, addrs, ch1);
+    const expired = await getReviews(client, addrs, ch1);
+    const reviews = expired.reviews;
     expect(reviews[0].covered).toBe(false);
     expect(reviews[0].coveredUntil).toBe(reviews[0].timestamp + 90 * DAY);
-    expect(reviewsLine(reviews)).not.toContain('covered until');
+    expect(reviewsLine(expired)).not.toContain('covered until');
   });
 
   it('reads pool balance and caps', async () => {
@@ -211,9 +214,24 @@ describe('reviews read module', () => {
     await send(reg, 'ReviewRegistry', 'attest', [ch3, AGENT_A, 0, 'ipfs://a3']);
     await send(reg, 'ReviewRegistry', 'attest', [ch3, AGENT_B, 0, 'ipfs://b3']);
     const list = await getReviews(client, addrs, ch3);
-    expect(list.map((r) => r.agentId)).toEqual([AGENT_A, AGENT_B]);
+    expect(list.reviews.map((r) => r.agentId)).toEqual([AGENT_A, AGENT_B]);
     expect(list.unvetted).toBe(60);
     expect(reviewsLine(list)).toMatch(/^2 reviews, covered until \d{4}-\d{2}-\d{2}, \+60 unvetted$/);
+
+    // reviewersOf (attacker-growable) is never called
+    const seen: string[] = [];
+    const spy = createClient({
+      chain: foundry,
+      transport: custom({
+        request: async (r: any) => {
+          seen.push(r.params?.[0]?.data ?? '');
+          return client.request(r);
+        },
+      }),
+    });
+    await getReviews(spy, addrs, ch3);
+    expect(seen.some((d) => d.startsWith(toFunctionSelector('reviewersOf(bytes32)')))).toBe(false);
+    expect(seen.length).toBeGreaterThan(0);
 
     // transport that fails the attestation read of agent 2 only
     const flaky = createClient({
@@ -227,12 +245,55 @@ describe('reviews read module', () => {
       }),
     });
     const partial = await getReviews(flaky, addrs, ch3);
-    expect(partial.map((r) => r.agentId)).toEqual([AGENT_A]);
+    expect(partial.reviews.map((r) => r.agentId)).toEqual([AGENT_A]);
     expect(partial.skipped).toBe(1);
     expect(reviewsLine(partial)).toContain('1 unreadable');
 
     const capped = await getReviews(client, { ...addrs, maxReviewers: 1 }, ch3);
-    expect(capped).toHaveLength(1);
-    expect(capped.skipped).toBe(1);
+    expect(capped.reviews).toHaveLength(1);
+    expect(capped.skipped).toBe(2);
+  });
+
+  it('vets by approval at attestation time, not ever-approved', async () => {
+    const ch4: Hex = '0xe30101701220' + 'dd'.repeat(32);
+    const [E, F, G] = [5n, 6n, 7n];
+    for (const id of [E, F, G]) await send(ident, 'MockIdentity', 'setAgent', [id, deployer]);
+    await warp(2);
+    await send(reg, 'ReviewRegistry', 'attest', [ch4, E, 0, 'e']); // before approval
+    await warp(2);
+    await send(pool, 'BountyPool', 'approveReviewer', [E, true]);
+    await send(pool, 'BountyPool', 'approveReviewer', [F, true]);
+    await send(pool, 'BountyPool', 'approveReviewer', [G, true]);
+    await warp(2);
+    await send(reg, 'ReviewRegistry', 'attest', [ch4, F, 0, 'f']); // during approval
+    await warp(2);
+    await send(pool, 'BountyPool', 'approveReviewer', [G, false]);
+    await warp(2);
+    await send(reg, 'ReviewRegistry', 'attest', [ch4, G, 0, 'g']); // after revocation
+    await send(pool, 'BountyPool', 'approveReviewer', [F, false]); // revoking is not retroactive
+    const list = await getReviews(client, addrs, ch4);
+    const flag = Object.fromEntries(list.reviews.map((r) => [r.agentId, r.approvedAtAttestation]));
+    expect(flag).toEqual({ 5: false, 6: true, 7: false });
+    expect(reviewsLine(list)).toMatch(/^1 review, covered until [\d-]+, \+2 not approved when reviewing$/);
+  });
+
+  it('works through Multicall3 when deployed', async () => {
+    const tmp = await deploy('MockMulticall3');
+    const runtime = await client.getCode({ address: tmp });
+    await client.setCode({ address: '0xcA11bde05977b3631167028862bE2a173976CA11', bytecode: runtime });
+    const mc = createClient({ chain: foundry, transport: custom({ request: (r: any) => client.request(r) }) });
+    const seen: string[] = [];
+    const spy = createClient({
+      chain: foundry,
+      transport: custom({
+        request: async (r: any) => {
+          seen.push(String(r.params?.[0]?.to).toLowerCase());
+          return mc.request(r);
+        },
+      }),
+    });
+    const list = await getReviews(spy, addrs, ch1);
+    expect(list.reviews.length).toBeGreaterThan(0);
+    expect(seen).toContain('0xca11bde05977b3631167028862be2a173976ca11');
   });
 });

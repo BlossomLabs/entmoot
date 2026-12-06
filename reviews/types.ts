@@ -15,17 +15,20 @@ export type ReviewAddresses = {
 };
 
 /**
- * Reviews by pool-approved reviewers only. Anyone can register an agent and attest, so the rest is
- * only counted: `unvetted` = attesters the pool never approved; `skipped` = vetted reviewers left out
- * (over `maxReviewers` or an individual read failed).
+ * Reviews by agents the pool has ever approved. Anyone can register an agent and attest, so only
+ * `approvedAtAttestation` reviews are vetted; the rest are reported separately. `unvetted` counts
+ * attesters the pool never approved (null if the log scan failed); `skipped` counts candidate reviewers
+ * left out (over `maxReviewers` or an individual read failed).
  */
-export type ReviewList = Review[] & { unvetted: number; skipped: number };
+export type ReviewList = { reviews: Review[]; unvetted: number | null; skipped: number };
 
 export type Review = {
   agentId: bigint;
   verdict: 'pass' | 'problems';
   timestamp: number;
   reportURI: string;
+  /** The reviewer was approved by the pool when it attested (BountyPool `_wasApprovedAt` semantics). */
+  approvedAtAttestation: boolean;
   /** Pool covers this review right now (Pass, approved when attested, inside the 90-day window). */
   covered: boolean;
   /** End of the coverage window (unix seconds) if the review ever qualified for cover, else null. */

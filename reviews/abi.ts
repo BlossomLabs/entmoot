@@ -3,7 +3,6 @@ import { parseAbi, parseAbiItem } from 'viem';
 export const REGISTRY_ABI = parseAbi([
   'function identity() view returns (address)',
   'function attestation(bytes32 releaseHash, uint256 agentId) view returns ((uint256 agentId, uint8 verdict, uint64 timestamp, string reportURI))',
-  'function reviewersOf(bytes32 releaseHash) view returns (uint256[])',
   'event Attested(bytes32 indexed releaseHash, uint256 indexed agentId, uint8 verdict, string reportURI, bytes contenthash)',
 ]);
 

@@ -82,62 +82,84 @@ async function logsChunked(c: Client, a: ReviewAddresses, address: Address, even
   return out;
 }
 
-/** Every agent the pool owner ever approved (owner-controlled, hence bounded). */
-async function everApproved(c: Client, a: ReviewAddresses): Promise<Set<bigint>> {
+type Interval = { from: number; to: number | null };
+
+/** Approval intervals per agent, replayed from ReviewerApproval logs in chain order ([from, to) like the pool). */
+async function approvalIntervals(c: Client, a: ReviewAddresses): Promise<Map<bigint, Interval[]>> {
   const logs = await logsChunked(c, a, a.pool, REVIEWER_APPROVAL_EVENT, {});
-  return new Set(logs.filter((l) => l.args.approved).map((l) => l.args.agentId as bigint));
+  logs.sort((x, y) => Number(x.blockNumber - y.blockNumber) || x.logIndex - y.logIndex);
+  const stamps = new Map<bigint, number>();
+  for (const bn of new Set<bigint>(logs.map((l) => l.blockNumber))) {
+    stamps.set(bn, Number((await getBlock(c, { blockNumber: bn })).timestamp));
+  }
+  const out = new Map<bigint, Interval[]>();
+  for (const l of logs) {
+    const list = out.get(l.args.agentId) ?? [];
+    const t = stamps.get(l.blockNumber)!;
+    if (l.args.approved) list.push({ from: t, to: null });
+    else if (list.length) list[list.length - 1].to = t;
+    out.set(l.args.agentId, list);
+  }
+  return out;
 }
 
+const approvedAt = (list: Interval[], t: number) => list.some((i) => t >= i.from && (i.to === null || t < i.to));
+
+/**
+ * Reads the attestations of the pool's (owner-bounded) approved-agent set instead of the attacker-growable
+ * `reviewersOf` list.
+ */
 export function getReviews(c: Client, a: ReviewAddresses, contenthash: Hex): Promise<ReviewList> {
   return safe(async () => {
     await scanStart(c, a);
     const rh = releaseHash(contenthash);
     const reg = { address: a.registry, abi: REGISTRY_ABI } as const;
     const pool = { address: a.pool, abi: POOL_ABI } as const;
-    const [attesters, coverage, block, approvedEver] = await Promise.all([
-      readContract(c, { ...reg, functionName: 'reviewersOf', args: [rh] }),
+    const [coverage, block, intervals, attestedLogs] = await Promise.all([
       readContract(c, { ...pool, functionName: 'COVERAGE' }),
       getBlock(c),
-      everApproved(c, a),
+      approvalIntervals(c, a),
+      // spam attesters can bloat this scan; the count is best-effort
+      logsChunked(c, a, a.registry, ATTESTED_EVENT, { releaseHash: rh }).catch(() => null),
     ]);
-    const vetted = attesters.filter((id) => approvedEver.has(id));
-    const max = a.maxReviewers ?? DEFAULT_MAX_REVIEWERS;
-    const chosen = vetted.slice(0, max);
+    const candidates = [...intervals.keys()];
+    const chosen = candidates.slice(0, a.maxReviewers ?? DEFAULT_MAX_REVIEWERS);
+    let skipped = candidates.length - chosen.length;
+    const atts = await batch(c, chosen.map((id) => ({ ...reg, functionName: 'attestation', args: [rh, id] })));
+    const live = chosen.flatMap((agentId, i) => {
+      const r = atts[i];
+      if (r.status !== 'success') return skipped++, [];
+      return r.result.timestamp === 0n ? [] : [{ agentId, att: r.result }];
+    });
     const t = block.timestamp;
     const res = await batch(
       c,
-      chosen.flatMap((id) => [
-        { ...reg, functionName: 'attestation', args: [rh, id] },
-        { ...pool, functionName: 'isCovered', args: [rh, id, t] },
-        { ...pool, functionName: 'missed', args: [rh, id] },
-        { ...pool, functionName: 'closed', args: [rh, id] },
+      live.flatMap(({ agentId, att }) => [
+        { ...pool, functionName: 'isCovered', args: [rh, agentId, t] },
+        { ...pool, functionName: 'isCovered', args: [rh, agentId, att.timestamp] },
+        { ...pool, functionName: 'missed', args: [rh, agentId] },
+        { ...pool, functionName: 'closed', args: [rh, agentId] },
       ]),
     );
-    // coverage eligibility is judged at each attestation's own timestamp (needs the attestation first)
-    const atts = chosen.map((_, i) => (res[i * 4].status === 'success' ? res[i * 4].result : null));
-    const elig = await batch(
-      c,
-      chosen.map((id, i) => ({ ...pool, functionName: 'isCovered', args: [rh, id, atts[i]?.timestamp ?? 0n] })),
-    );
-    const list: Review[] = [];
-    let skipped = vetted.length - chosen.length;
-    chosen.forEach((agentId, i) => {
+    const reviews: Review[] = [];
+    live.forEach(({ agentId, att }, i) => {
       const r = res.slice(i * 4, i * 4 + 4);
-      if (r.some((x) => x.status !== 'success') || elig[i].status !== 'success') return void skipped++;
-      const att = atts[i];
+      if (r.some((x) => x.status !== 'success')) return void skipped++;
       const timestamp = Number(att.timestamp);
-      list.push({
+      reviews.push({
         agentId,
         verdict: VERDICTS[att.verdict],
         timestamp,
         reportURI: att.reportURI,
-        covered: r[1].result,
-        coveredUntil: (elig[i] as any).result ? timestamp + Number(coverage) : null,
+        approvedAtAttestation: approvedAt(intervals.get(agentId)!, timestamp),
+        covered: r[0].result,
+        coveredUntil: r[1].result ? timestamp + Number(coverage) : null,
         missed: r[2].result,
         closed: r[3].result,
       });
     });
-    return Object.assign(list, { unvetted: attesters.length - vetted.length, skipped });
+    const unvetted = attestedLogs ? new Set(attestedLogs.map((l) => l.args.agentId as bigint).filter((id) => !intervals.has(id))).size : null;
+    return { reviews, unvetted, skipped };
   });
 }
 
@@ -216,18 +238,24 @@ export function getPool(c: Client, a: ReviewAddresses): Promise<PoolView> {
 
 const day = (t: number) => new Date(t * 1000).toISOString().slice(0, 10);
 
-/** One-line summary for the CLI, e.g. "2 reviews, covered until 2027-03-06". Counts approved reviewers only. */
-export function reviewsLine(reviews: Review[] & Partial<Pick<ReviewList, 'unvetted' | 'skipped'>>): string {
-  const unvetted = reviews.unvetted ?? 0;
-  const skipped = reviews.skipped ?? 0;
-  const extra = (unvetted ? `, +${unvetted} unvetted` : '') + (skipped ? `, ${skipped} unreadable` : '');
-  if (reviews.length === 0) return 'no reviews' + extra;
-  let s = `${reviews.length} review${reviews.length === 1 ? '' : 's'}`;
-  const until = Math.max(0, ...reviews.filter((r) => r.covered && r.coveredUntil).map((r) => r.coveredUntil!));
+/**
+ * One-line summary for the CLI, e.g. "2 reviews, covered until 2027-03-06". Headline counts only reviewers
+ * the pool had approved when they attested; the rest are listed separately.
+ */
+export function reviewsLine(list: ReviewList): string {
+  const vetted = list.reviews.filter((r) => r.approvedAtAttestation);
+  const other = list.reviews.length - vetted.length;
+  const extra =
+    (other ? `, +${other} not approved when reviewing` : '') +
+    (list.unvetted ? `, +${list.unvetted} unvetted` : '') +
+    (list.skipped ? `, ${list.skipped} unreadable` : '');
+  if (vetted.length === 0) return 'no reviews' + extra;
+  let s = `${vetted.length} review${vetted.length === 1 ? '' : 's'}`;
+  const until = Math.max(0, ...vetted.filter((r) => r.covered && r.coveredUntil).map((r) => r.coveredUntil!));
   if (until) s += `, covered until ${day(until)}`;
-  const problems = reviews.filter((r) => r.verdict === 'problems').length;
+  const problems = vetted.filter((r) => r.verdict === 'problems').length;
   if (problems) s += `, ${problems} reporting ${problems === 1 ? 'problem' : 'problems'}`;
-  const missed = reviews.filter((r) => r.missed).length;
+  const missed = vetted.filter((r) => r.missed).length;
   if (missed) s += `, ${missed} missed an accepted claim`;
   return s + extra;
 }
