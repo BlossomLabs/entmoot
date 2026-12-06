@@ -27,7 +27,9 @@ struct VersionInput {
 ///   each versions registry root: REGISTRAR (versions and tags, registered reserved: no token, no roles);
 ///   each package resolver and the namespace resolver root: SET_CONTENTHASH, SET_TEXT.
 /// A package token carries only ROLE_CAN_TRANSFER_ADMIN, so its owner (the package admin) can move it but
-/// can't repoint, unregister or re-resolve the package.
+/// can't repoint, unregister or re-resolve the package. (That admin bit also lets the owner grant the base
+/// bit 1<<28 on its own token resource; the registry never checks it, so it is inert, and it dies with the
+/// resource on recovery.)
 ///
 /// Records are keyed by namehash(label(s) . baseName).
 contract PackageController {
@@ -54,13 +56,14 @@ contract PackageController {
 
     bool public openAdding;
     mapping(address => bool) public isNamespaceAdmin;
+    uint256 public namespaceAdminCount;
 
     mapping(bytes32 labelhash => Package) internal _packages;
     mapping(bytes32 labelhash => mapping(uint64 epoch => mapping(address => bool))) internal _publishers;
 
     event PackageCreated(string name, address admin, PermissionedRegistry versions, FixedPermissionedResolver resolver);
-    event VersionPublished(string pkg, uint256 index, string version, bytes contenthash);
-    event TagSet(string pkg, string tag, string version);
+    event VersionPublished(string pkg, uint256 index, string version, bytes contenthash, address publisher);
+    event TagSet(string pkg, string tag, string version, address publisher);
     event PublisherSet(string pkg, address publisher, bool enabled);
     event PackageRecovered(string pkg, address oldAdmin, address newAdmin);
     event PackageEmancipated(string pkg);
@@ -68,6 +71,9 @@ contract PackageController {
     event OpenAddingSet(bool open);
 
     error NoNamespaceAdmins();
+    error LastNamespaceAdmin();
+    error InvalidBaseName();
+    error ReservedTextKey(string key);
     error NotNamespaceAdmin();
     error NotPackageAdmin();
     error NotAdminOrPublisher();
@@ -88,23 +94,38 @@ contract PackageController {
     constructor(L2NamesFactory factory_, bytes memory baseName_, address[] memory namespaceAdmins) {
         if (namespaceAdmins.length == 0) revert NoNamespaceAdmins();
         factory = factory_;
+        if (baseName_.length < 2) revert InvalidBaseName(); // "" or the root name
         baseName = baseName_;
         bytes32 node = NameCoder.namehash(baseName_, 0);
+        if (node == bytes32(0)) revert InvalidBaseName();
         baseNode = node;
         registry = factory_.newRegistry(address(this), NAMESPACE_ROOT_ROLES);
         namespaceResolver = factory_.newResolver(address(this), RESOLVER_ROLES, new bytes[](0));
         for (uint256 i; i < namespaceAdmins.length; ++i) {
             if (namespaceAdmins[i] == address(0)) revert ZeroAddress();
-            isNamespaceAdmin[namespaceAdmins[i]] = true;
-            emit NamespaceAdminSet(namespaceAdmins[i], true);
+            _setNamespaceAdmin(namespaceAdmins[i], true);
         }
     }
 
     // ------------------------------------------------------------------ namespace
 
+    /// @notice Adds or removes a namespace admin. The last one can't be removed: hand over by adding the
+    /// new admin first, then removing the old one.
     function setNamespaceAdmin(address account, bool enabled) external onlyNamespaceAdmin {
         if (account == address(0)) revert ZeroAddress();
-        isNamespaceAdmin[account] = enabled;
+        _setNamespaceAdmin(account, enabled);
+    }
+
+    function _setNamespaceAdmin(address account, bool enabled) internal {
+        if (isNamespaceAdmin[account] != enabled) {
+            if (enabled) {
+                ++namespaceAdminCount;
+            } else {
+                if (namespaceAdminCount == 1) revert LastNamespaceAdmin();
+                --namespaceAdminCount;
+            }
+            isNamespaceAdmin[account] = enabled;
+        }
         emit NamespaceAdminSet(account, enabled);
     }
 
@@ -210,7 +231,7 @@ contract PackageController {
         p.resolver.setContenthash(tagNode, ch);
         p.resolver.setText(tagNode, "version", version);
         if (keccak256(bytes(tag)) == keccak256("latest")) p.resolver.setContenthash(pkgNode, ch);
-        emit TagSet(pkg, tag, version);
+        emit TagSet(pkg, tag, version, msg.sender);
     }
 
     function setText(string calldata pkg, string calldata key, string calldata value) external {
@@ -232,11 +253,13 @@ contract PackageController {
         p.resolver.setText(_child(_child(baseNode, pkg), label), key, value);
     }
 
+    /// @notice Any key but `version`, which `setTag` maintains.
     function setTagText(string calldata pkg, string calldata tag, string calldata key, string calldata value) external {
         (bytes32 h, Package storage p) = _package(pkg);
         _onlyAdminOrPublisher(pkg, h, p);
         PackageLabels.checkTag(tag);
         if (p.versions.getStatus(LibLabel.id(tag)) == IPermissionedRegistry.Status.AVAILABLE) revert UnknownTag(tag);
+        if (keccak256(bytes(key)) == keccak256("version")) revert ReservedTextKey(key); // maintained by setTag
         p.resolver.setText(_child(_child(baseNode, pkg), tag), key, value);
     }
 
@@ -285,7 +308,7 @@ contract PackageController {
         p.versions.register(label, address(0), IRegistry(address(0)), address(p.resolver), 0, NEVER_EXPIRES);
         p.resolver.setContenthash(_child(_child(baseNode, pkg), label), contenthash);
         p.versionList.push(version);
-        emit VersionPublished(pkg, p.versionList.length - 1, version, contenthash);
+        emit VersionPublished(pkg, p.versionList.length - 1, version, contenthash, msg.sender);
     }
 
     function _setPublisher(string calldata pkg, bytes32 h, uint64 epoch, address publisher, bool enabled) internal {

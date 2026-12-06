@@ -52,7 +52,7 @@ contract PackageLabelsTest is Test {
         }
     }
 
-    function test_hyphensAt2And3() public {
+    function test_hyphensAt2And3() public view {
         // ENSIP-15: '-' at index 2 and 3 of the label is invalid; elsewhere it is fine
         assertEq(h.versionLabel("1.0-a"), "v1-0-a");
         assertEq(h.versionLabel("10.-1"), "v10--1");

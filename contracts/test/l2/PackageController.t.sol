@@ -6,6 +6,7 @@ import {LabelStore} from "@ensv2/utils/LabelStore.sol";
 import {LibLabel} from "@ensv2/utils/LibLabel.sol";
 import {PermissionedRegistry} from "@ensv2/registry/PermissionedRegistry.sol";
 import {IRegistry} from "@ensv2/registry/interfaces/IRegistry.sol";
+import {IRegistryURIRenderer} from "@ensv2/registry/interfaces/IRegistryURIRenderer.sol";
 import {RegistryRolesLib} from "@ensv2/registry/libraries/RegistryRolesLib.sol";
 import {EACBaseRolesLib} from "@ensv2/access-control/libraries/EACBaseRolesLib.sol";
 import {IEnhancedAccessControl} from "@ensv2/access-control/interfaces/IEnhancedAccessControl.sol";
@@ -19,8 +20,8 @@ import {RoleAsserts} from "./helpers/RoleAsserts.sol";
 
 contract PackageControllerTest is RoleAsserts {
     event PackageCreated(string name, address admin, PermissionedRegistry versions, FixedPermissionedResolver resolver);
-    event VersionPublished(string pkg, uint256 index, string version, bytes contenthash);
-    event TagSet(string pkg, string tag, string version);
+    event VersionPublished(string pkg, uint256 index, string version, bytes contenthash, address publisher);
+    event TagSet(string pkg, string tag, string version, address publisher);
     event PublisherSet(string pkg, address publisher, bool enabled);
     event PackageRecovered(string pkg, address oldAdmin, address newAdmin);
     event PackageEmancipated(string pkg);
@@ -162,6 +163,45 @@ contract PackageControllerTest is RoleAsserts {
         _checkRoles();
     }
 
+    function test_constructor_rejectsEmptyOrRootBaseName() public {
+        vm.expectRevert(PackageController.InvalidBaseName.selector);
+        new PackageController(factory, "", _arr(nsAdmin));
+        vm.expectRevert(PackageController.InvalidBaseName.selector);
+        new PackageController(factory, hex"00", _arr(nsAdmin));
+    }
+
+    function test_lastNamespaceAdminCannotBeRemoved() public {
+        vm.prank(nsAdmin);
+        vm.expectRevert(PackageController.LastNamespaceAdmin.selector);
+        ctl.setNamespaceAdmin(nsAdmin, false);
+        assertTrue(ctl.isNamespaceAdmin(nsAdmin));
+        // removing a non-admin or re-adding an admin doesn't skew the count
+        vm.startPrank(nsAdmin);
+        ctl.setNamespaceAdmin(stranger, false);
+        ctl.setNamespaceAdmin(nsAdmin, true);
+        vm.expectRevert(PackageController.LastNamespaceAdmin.selector);
+        ctl.setNamespaceAdmin(nsAdmin, false);
+        // handover: add the new admin first, then remove the old one
+        ctl.setNamespaceAdmin(nsAdmin2, true);
+        ctl.setNamespaceAdmin(nsAdmin, false);
+        vm.stopPrank();
+        assertEq(ctl.namespaceAdminCount(), 1);
+        vm.prank(nsAdmin2);
+        vm.expectRevert(PackageController.LastNamespaceAdmin.selector);
+        ctl.setNamespaceAdmin(nsAdmin2, false);
+    }
+
+    function test_constructor_duplicateAdminsCountedOnce() public {
+        address[] memory two = new address[](2);
+        two[0] = nsAdmin;
+        two[1] = nsAdmin;
+        PackageController c = new PackageController(factory, NameCoder.encode(BASE), two);
+        assertEq(c.namespaceAdminCount(), 1);
+        vm.prank(nsAdmin);
+        vm.expectRevert(PackageController.LastNamespaceAdmin.selector);
+        c.setNamespaceAdmin(nsAdmin, false);
+    }
+
     function test_constructor_requiresAdmins() public {
         vm.expectRevert(PackageController.NoNamespaceAdmins.selector);
         new PackageController(factory, NameCoder.encode(BASE), new address[](0));
@@ -218,7 +258,7 @@ contract PackageControllerTest is RoleAsserts {
     function test_publish() public {
         _create("prysm");
         vm.expectEmit();
-        emit VersionPublished("prysm", 0, "1.0.0", CH1);
+        emit VersionPublished("prysm", 0, "1.0.0", CH1, pub);
         _publish("prysm", "1.0.0", CH1);
         vm.prank(admin);
         ctl.publish("prysm", "1.0.1", CH2);
@@ -301,7 +341,7 @@ contract PackageControllerTest is RoleAsserts {
         _publish("prysm", "1.0.0", CH1);
         _publish("prysm", "1.0.1", CH2);
         vm.expectEmit();
-        emit TagSet("prysm", "latest", "1.0.0");
+        emit TagSet("prysm", "latest", "1.0.0", pub);
         vm.prank(pub);
         ctl.setTag("prysm", "latest", "1.0.0");
         _checkRoles();
@@ -313,6 +353,8 @@ contract PackageControllerTest is RoleAsserts {
         assertEq(r.contenthash(_node("prysm")), CH1);
 
         // move the tag (admin may too)
+        vm.expectEmit();
+        emit TagSet("prysm", "latest", "1.0.1", admin);
         vm.prank(admin);
         ctl.setTag("prysm", "latest", "1.0.1");
         _checkRoles();
@@ -387,6 +429,15 @@ contract PackageControllerTest is RoleAsserts {
         vm.expectRevert(abi.encodeWithSelector(InvalidTag.selector, "v1-0-0"));
         ctl.setTagText("prysm", "v1-0-0", "k", "v");
         vm.stopPrank();
+        _publish("prysm", "1.0.0", CH1);
+        vm.prank(pub);
+        ctl.setTag("prysm", "latest", "1.0.0");
+        _checkRoles();
+        vm.startPrank(pub);
+        vm.expectRevert(abi.encodeWithSelector(PackageController.ReservedTextKey.selector, "version"));
+        ctl.setTagText("prysm", "latest", "version", "9.9.9");
+        vm.stopPrank();
+        assertEq(_res("prysm").text(_sub("latest", "prysm"), "version"), "1.0.0");
         address[2] memory nope = [stranger, nsAdmin];
         for (uint256 i; i < nope.length; i++) {
             vm.startPrank(nope[i]);
@@ -468,6 +519,7 @@ contract PackageControllerTest is RoleAsserts {
     function test_namespaceTextAndAdmins() public {
         vm.prank(nsAdmin);
         ctl.setNamespaceText("description", "DAppNode packages");
+        _checkRoles();
         assertEq(ctl.namespaceResolver().text(ctl.baseNode(), "description"), "DAppNode packages");
 
         vm.prank(stranger);
@@ -510,8 +562,10 @@ contract PackageControllerTest is RoleAsserts {
         vm.startPrank(pub);
         ctl.setTag("prysm", "latest", "1.0.1");
         ctl.setTag("prysm", "quickbeam", "1.0.0");
-        ctl.setVersionText("prysm", "1.0.0", "security", "ok");
         vm.stopPrank();
+        _checkRoles();
+        vm.prank(pub);
+        ctl.setVersionText("prysm", "1.0.0", "security", "ok");
         _checkRoles();
     }
 
@@ -612,6 +666,7 @@ contract PackageControllerTest is RoleAsserts {
         ns.safeTransferFrom(admin, newAdmin, tok, 1, "");
         vm.prank(newAdmin);
         ctl.emancipate("prysm");
+        _checkRoles();
         (,,, rec) = ctl.packageOf("prysm");
         assertFalse(rec);
         vm.prank(nsAdmin);
@@ -631,7 +686,7 @@ contract PackageControllerTest is RoleAsserts {
         uint256 pkgTok = ns.getTokenId(LibLabel.id("prysm"));
         uint256 all = EACBaseRolesLib.ALL_ROLES;
 
-        bytes[] memory onPres = new bytes[](9);
+        bytes[] memory onPres = new bytes[](12);
         onPres[0] = abi.encodeCall(r.setContenthash, (vn, EVIL));
         onPres[1] = abi.encodeCall(r.setContenthash, (_node("prysm"), EVIL));
         onPres[2] = abi.encodeCall(r.setContenthash, (_sub("latest", "prysm"), EVIL));
@@ -643,13 +698,18 @@ contract PackageControllerTest is RoleAsserts {
         bytes[] memory inner = new bytes[](1);
         inner[0] = onPres[0];
         onPres[8] = abi.encodeCall(r.multicall, (inner));
+        onPres[9] = abi.encodeCall(r.authorizeTextRoles, (NameCoder.encode(""), "version", who, true));
+        onPres[10] = abi.encodeCall(
+            r.authorizeTextRoles, (NameCoder.encode(string.concat("latest.prysm.", BASE)), "version", who, true)
+        );
+        onPres[11] = abi.encodeCall(r.setText, (_sub("latest", "prysm"), "version", "9.9.9"));
         for (uint256 i; i < onPres.length; i++) {
             vm.prank(who);
             (bool ok,) = address(r).call(onPres[i]);
             assertFalse(ok, string.concat("Pres call succeeded #", vm.toString(i)));
         }
 
-        bytes[] memory onV = new bytes[](7);
+        bytes[] memory onV = new bytes[](10);
         onV[0] = abi.encodeCall(v.register, ("v1-0-0", who, IRegistry(address(0)), who, all, type(uint64).max));
         onV[1] = abi.encodeCall(v.register, ("v9-9-9", who, IRegistry(address(0)), who, 0, type(uint64).max));
         onV[2] = abi.encodeCall(v.unregister, (vid));
@@ -657,13 +717,16 @@ contract PackageControllerTest is RoleAsserts {
         onV[4] = abi.encodeCall(v.setSubregistry, (vid, IRegistry(who)));
         onV[5] = abi.encodeCall(v.grantRootRoles, (all, who));
         onV[6] = abi.encodeCall(v.grantRoles, (vid, all, who));
+        onV[7] = abi.encodeCall(v.renew, (vid, type(uint64).max));
+        onV[8] = abi.encodeCall(v.setURI, ("x", IRegistryURIRenderer(address(0))));
+        onV[9] = abi.encodeCall(v.revokeRootRoles, (RegistryRolesLib.ROLE_REGISTRAR, address(ctl)));
         for (uint256 i; i < onV.length; i++) {
             vm.prank(who);
             (bool ok,) = address(v).call(onV[i]);
             assertFalse(ok, string.concat("Vpkg call succeeded #", vm.toString(i)));
         }
 
-        bytes[] memory onNs = new bytes[](10);
+        bytes[] memory onNs = new bytes[](14);
         onNs[0] = abi.encodeCall(ns.register, ("prysm", who, IRegistry(who), who, all, type(uint64).max));
         onNs[1] = abi.encodeCall(ns.register, ("geth", who, IRegistry(who), who, all, type(uint64).max));
         onNs[2] = abi.encodeCall(ns.unregister, (pkgTok));
@@ -674,6 +737,10 @@ contract PackageControllerTest is RoleAsserts {
         onNs[7] = abi.encodeCall(ns.grantRoles, (pkgTok, RegistryRolesLib.ROLE_SET_SUBREGISTRY, who));
         onNs[8] = abi.encodeCall(ns.grantRoles, (pkgTok, RegistryRolesLib.ROLE_UNREGISTER, who));
         onNs[9] = abi.encodeCall(ns.setParent, (IRegistry(who), "x"));
+        onNs[10] = abi.encodeCall(ns.renew, (pkgTok, type(uint64).max));
+        onNs[11] = abi.encodeCall(ns.setURI, ("x", IRegistryURIRenderer(address(0))));
+        onNs[12] = abi.encodeCall(ns.revokeRootRoles, (RegistryRolesLib.ROLE_REGISTRAR, address(ctl)));
+        onNs[13] = abi.encodeCall(ns.revokeRootRoles, (RegistryRolesLib.ROLE_UNREGISTER, address(ctl)));
         for (uint256 i; i < onNs.length; i++) {
             vm.prank(who);
             (bool ok,) = address(ns).call(onNs[i]);
@@ -683,28 +750,46 @@ contract PackageControllerTest is RoleAsserts {
     }
 
     /// Every controller path an account could take to overwrite a published version.
-    function _attackController(address who) internal {
+    /// Every controller path an account could take to overwrite a published version. `publishes`: the caller
+    /// is the package admin or a publisher; `nsAdmin_`: the caller is a namespace admin. Both are stated by
+    /// each test and cross-checked against the controller's own view.
+    function _attackController(address who, bool publishes, bool nsAdmin_) internal {
+        assertEq(publishes, ctl.isPublisher("prysm", who) || _admin("prysm") == who, "caller premise: publishes");
+        assertEq(nsAdmin_, ctl.isNamespaceAdmin(who), "caller premise: namespace admin");
+        bytes memory exists = abi.encodeWithSelector(PackageController.VersionExists.selector, "v1-0-0");
+        bytes memory denied = abi.encodeWithSelector(PackageController.NotAdminOrPublisher.selector);
         vm.startPrank(who);
         // republish, including a spelling that maps to the same label
-        vm.expectRevert();
+        vm.expectRevert(publishes ? exists : denied);
         ctl.publish("prysm", "1.0.0", EVIL);
-        vm.expectRevert();
+        vm.expectRevert(publishes ? exists : denied);
         ctl.publish("prysm", "1-0-0", EVIL);
         VersionInput[] memory vs = new VersionInput[](1);
         vs[0] = VersionInput("1.0.0", EVIL);
-        vm.expectRevert();
+        vm.expectRevert(publishes ? exists : denied);
         ctl.publishBatch("prysm", vs);
         // a tag can never name a version node
-        vm.expectRevert();
+        vm.expectRevert(publishes ? abi.encodeWithSelector(InvalidTag.selector, "v1-0-0") : denied);
         ctl.setTag("prysm", "v1-0-0", "1.0.1");
+        // nor can a tag text rewrite the tag's version
+        vm.expectRevert(
+            publishes ? abi.encodeWithSelector(PackageController.ReservedTextKey.selector, "version") : denied
+        );
+        ctl.setTagText("prysm", "latest", "version", "9.9.9");
         // re-creating the package
-        vm.expectRevert();
+        vm.expectRevert(
+            nsAdmin_
+                ? abi.encodeWithSelector(PackageController.PackageExists.selector, "prysm")
+                : abi.encodeWithSelector(PackageController.NotNamespaceAdmin.selector)
+        );
         ctl.createPackage("prysm", who, _arr(who));
-        vm.stopPrank();
         // texts are allowed for admin/publisher but must not touch contenthash
-        vm.prank(who);
-        (bool ok,) = address(ctl).call(abi.encodeCall(ctl.setVersionText, ("prysm", "1.0.0", "contenthash", "x")));
-        if (ok) assertEq(_res("prysm").text(_sub("v1-0-0", "prysm"), "contenthash"), "x");
+        if (!publishes) vm.expectRevert(denied);
+        ctl.setVersionText("prysm", "1.0.0", "contenthash", "x");
+        vm.stopPrank();
+        assertEq(_res("prysm").text(_sub("v1-0-0", "prysm"), "contenthash"), publishes ? "x" : "");
+        vm.prank(_admin("prysm"));
+        ctl.setVersionText("prysm", "1.0.0", "contenthash", ""); // reset for the next caller
         _assertUnchanged();
         _checkRoles();
     }
@@ -720,6 +805,10 @@ contract PackageControllerTest is RoleAsserts {
         assertEq(ns.getResolver("prysm"), address(r), "package resolver repointed");
         assertEq(address(ns.getSubregistry("prysm")), address(v), "package versions repointed");
         assertEq(ns.getResolver("geth"), address(0));
+        assertEq(r.contenthash(_sub("latest", "prysm")), CH2, "tag contenthash changed");
+        assertEq(r.text(_sub("latest", "prysm"), "version"), "1.0.1", "tag version text changed");
+        assertEq(ns.roles(0, address(ctl)), RegistryRolesLib.ROLE_REGISTRAR | RegistryRolesLib.ROLE_UNREGISTER);
+        assertEq(v.roles(0, address(ctl)), RegistryRolesLib.ROLE_REGISTRAR);
     }
 
     function test_immutable_republishSameVersionReverts() public {
@@ -739,25 +828,25 @@ contract PackageControllerTest is RoleAsserts {
     function test_immutable_namespaceAdmin() public {
         _withHistory();
         _attackDirect(nsAdmin);
-        _attackController(nsAdmin);
+        _attackController(nsAdmin, false, true);
         // recovering to itself does not let it rewrite anything either
         vm.prank(nsAdmin);
         ctl.recoverPackage("prysm", nsAdmin);
         _checkRoles();
         _attackDirect(nsAdmin);
-        _attackController(nsAdmin);
+        _attackController(nsAdmin, true, true);
     }
 
     function test_immutable_packageAdmin() public {
         _withHistory();
         _attackDirect(admin);
-        _attackController(admin);
+        _attackController(admin, true, false);
     }
 
     function test_immutable_publisher() public {
         _withHistory();
         _attackDirect(pub);
-        _attackController(pub);
+        _attackController(pub, true, false);
     }
 
     function test_immutable_recoveredAdmin() public {
@@ -766,16 +855,18 @@ contract PackageControllerTest is RoleAsserts {
         ctl.recoverPackage("prysm", newAdmin);
         _checkRoles();
         _attackDirect(newAdmin);
-        _attackController(newAdmin);
-        // and the old admin after recovery
+        _attackController(newAdmin, true, false);
+        // and the old admin and old publisher after recovery
         _attackDirect(admin);
-        _attackController(admin);
+        _attackController(admin, false, false);
+        _attackDirect(pub);
+        _attackController(pub, false, false);
     }
 
     function test_immutable_stranger() public {
         _withHistory();
         _attackDirect(stranger);
-        _attackController(stranger);
+        _attackController(stranger, false, false);
     }
 
     function test_immutable_factoryAndController() public {
