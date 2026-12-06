@@ -470,6 +470,35 @@ describe('round 3: money paths', () => {
   });
 });
 
+describe('reviewer not ready (404, 503): deferred once (F5)', () => {
+  test.each([404, 503])('HTTP %i defers the release to the next pass once, then drops it', async (status) => {
+    const store = memoryStore();
+    const notReady = (n: string) => (n === NAMES[0] ? new Response('{}', { status }) : undefined);
+    const logs: string[] = [];
+    const r1 = await hook(on('10'), { fetch: reviewer({ unpaid: notReady }).fetch, store, logs });
+    expect(r1.outcomes.find((o) => o.name === NAMES[0])?.result).toBe('deferred');
+    expect(r1.outcomes.filter((o) => o.name !== NAMES[0]).map((o) => o.result)).toEqual(['paid', 'paid', 'paid']);
+    expect((await store.load()).state.queue).toEqual([NAMES[0]]);
+    expect(logs.join('\n')).toMatch(new RegExp(`${NAMES[0]}: reviewer answered HTTP ${status}; deferred to the next pass \\(retry 1 of 1\\)`));
+    // next pass: still not ready -> dropped, not queued again
+    const r2 = await hook(on('10'), { fetch: reviewer({ unpaid: notReady }).fetch, store, actions: [], logs });
+    expect(r2.outcomes).toEqual([{ name: NAMES[0], result: 'failed' }]);
+    expect((await store.load()).state.queue).toEqual([]);
+    expect(logs.join('\n')).toMatch(/dropped after 1 retry/);
+    // a later 404 for the same name is a fresh first deferral (the count is not kept forever)
+    const r3 = await hook(on('10'), { fetch: reviewer({ unpaid: notReady }).fetch, store, actions: [actions[2]] });
+    expect(r3.outcomes.find((o) => o.name === NAMES[0])?.result).toBe('deferred');
+  });
+
+  test('a deferred release that is ready on the retry is reviewed', async () => {
+    const store = memoryStore();
+    await hook(on('10'), { fetch: reviewer({ unpaid: (n) => (n === NAMES[0] ? new Response('{}', { status: 404 }) : undefined) }).fetch, store });
+    const r2 = await hook(on('10'), { fetch: reviewer().fetch, store, actions: [] });
+    expect(r2.outcomes).toEqual([{ name: NAMES[0], result: 'paid' }]);
+    expect((await store.load()).state.queue).toEqual([]);
+  });
+});
+
 describe('deadline (M1)', () => {
   test('the hook stops after its deadline; the rest is queued and requested by the next pass', async () => {
     const store = memoryStore();

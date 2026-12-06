@@ -65,8 +65,11 @@ export function reviewConfig(env: Env): ReviewConfig | undefined {
 }
 
 export type Signed = { payer: Address; nonce: Hex; amount: bigint; validBefore: bigint };
-/** The review ledger: signed authorizations not yet known settled or expired, and releases deferred to a later pass. */
-export type LedgerState = { signed: Signed[]; queue: string[] };
+/**
+ * The review ledger: signed authorizations not yet known settled or expired, releases deferred to a later pass, and
+ * how often each queued release was deferred because the reviewer was not ready for it (404, 503; F5).
+ */
+export type LedgerState = { signed: Signed[]; queue: string[]; retries?: Record<string, number> };
 
 /**
  * Where the ledger lives (R20, R21): Deno KV for the hosted bot. `commit` writes only if the ledger is still at
@@ -76,12 +79,15 @@ export interface ReviewStore {
   load(): Promise<{ state: LedgerState; version: string | null }>;
   commit(state: LedgerState, version: string | null): Promise<boolean>;
 }
-type Stored = { signed: { payer: Address; nonce: Hex; amount: string; validBefore: string }[]; queue: string[] };
-const toStored = (s: LedgerState): Stored => ({ signed: s.signed.map((x) => ({ ...x, amount: x.amount.toString(), validBefore: x.validBefore.toString() })), queue: s.queue });
+type Stored = { signed: { payer: Address; nonce: Hex; amount: string; validBefore: string }[]; queue: string[]; retries?: Record<string, number> };
+const toStored = (s: LedgerState): Stored => ({ signed: s.signed.map((x) => ({ ...x, amount: x.amount.toString(), validBefore: x.validBefore.toString() })), queue: s.queue, retries: s.retries ?? {} });
 const fromStored = (s: Stored | null): LedgerState => ({
   signed: (s?.signed ?? []).map((x) => ({ ...x, amount: BigInt(x.amount), validBefore: BigInt(x.validBefore) })),
   queue: s?.queue ?? [],
+  retries: s?.retries ?? {},
 });
+/** Passes a release is deferred for when the reviewer answers 404 or 503 before it is dropped (F5). */
+export const NOT_READY_RETRIES = 1;
 const QUEUE_MAX = 200;
 
 /** In memory, with the same compare-and-set semantics (tests). */
@@ -169,9 +175,28 @@ export class SignedLedger {
       return { state: { ...st, signed: fits ? [...live, s] : live }, result: fits };
     });
   }
-  /** Takes the deferred releases out of the ledger. */
+  /** Takes the deferred releases out of the ledger. Retry counts are kept only for the releases taken now. */
   async takeQueue(): Promise<string[]> {
-    return this.update(async (st) => ({ state: { ...st, queue: [] }, result: st.queue }));
+    return this.update(async (st) => {
+      const retries = Object.fromEntries(Object.entries(st.retries ?? {}).filter(([n]) => st.queue.includes(n)));
+      return { state: { ...st, queue: [], retries }, result: st.queue };
+    });
+  }
+  /**
+   * The reviewer was not ready for `name` (404: the name is not visible to it yet; 503: its wallet cannot pay gas).
+   * Queues it for the next pass if it has retries left (`deferred`), otherwise forgets it (`dropped`).
+   */
+  async deferNotReady(name: string): Promise<{ outcome: 'deferred' | 'dropped'; retry: number }> {
+    return this.update(async (st) => {
+      const retries = { ...(st.retries ?? {}) };
+      const n = retries[name] ?? 0;
+      if (n >= NOT_READY_RETRIES) {
+        delete retries[name];
+        return { state: { ...st, retries }, result: { outcome: 'dropped' as const, retry: n } };
+      }
+      retries[name] = n + 1;
+      return { state: { ...st, queue: [...new Set([name, ...st.queue])].slice(0, QUEUE_MAX), retries }, result: { outcome: 'deferred' as const, retry: n + 1 } };
+    });
   }
   /** Defers releases to a later pass (newest kept, at most 200). */
   async defer(names: string[]): Promise<void> {
@@ -322,6 +347,19 @@ async function requestReviews(o: {
     }
     if (res.status === 200 || res.status === 202) {
       outcomes.push({ name, result: res.status === 200 ? 'attested' : 'running' });
+      continue;
+    }
+    if (res.status === 404 || res.status === 503) {
+      // not ready yet (name not visible to the reviewer, or its wallet low on gas): one retry on a later pass
+      try {
+        const d = await o.ledger.deferNotReady(name);
+        if (d.outcome === 'deferred') {
+          outcomes.push({ name, result: 'deferred' });
+          log(`review: ${name}: reviewer answered HTTP ${res.status}; deferred to the next pass (retry ${d.retry} of ${NOT_READY_RETRIES})`);
+        } else fail(name, `reviewer answered HTTP ${res.status} again; dropped after ${NOT_READY_RETRIES} retry`);
+      } catch (e: any) {
+        fail(name, `reviewer answered HTTP ${res.status}; not deferred (${safe(String(e?.message ?? e))})`);
+      }
       continue;
     }
     if (res.status !== 402) {
