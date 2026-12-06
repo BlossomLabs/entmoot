@@ -2,12 +2,12 @@
 // served only after their bytes are verified against the CID in the URL.
 import { Hono } from 'hono';
 import { CID } from 'multiformats/cid';
-import { type Address, isAddress } from 'viem';
+import type { Address } from 'viem';
 import { redact } from '../../gateway/app.ts';
 import type { Env } from '../../gateway/rollup.ts';
 import { DEFAULT_GATEWAY, TooLargeError, fetchVerifiedFile, isPng } from '../ipfs.ts';
 import type { KvLike } from '../kv.ts';
-import { CONTROLLER_ENV, MAX_AVATAR_BYTES, type Ns, type StoredCard, type VersionEntry, avatarKey, cardKey, cardsPrefix, versionsPrefix } from './index-job.ts';
+import { MAX_AVATAR_BYTES, type Ns, type StoredCard, type VersionEntry, avatarKey, cardKey, cardsPrefix, packageIndexConfig, versionsPrefix } from './index-job.ts';
 
 export type PackageRoutesOptions = { kv?: KvLike; fetch?: typeof fetch; log?: boolean; ipfsTimeoutMs?: number };
 
@@ -60,10 +60,7 @@ export function packageRoutes(env: Env, opts: PackageRoutesOptions = {}): Hono {
     new Response(bytes.slice(), {
       headers: { 'content-type': 'image/png', 'cache-control': 'public, max-age=31536000, immutable', ...AVATAR_HEADERS },
     });
-  const controller = (ns: Ns): Address | undefined => {
-    const a = env(CONTROLLER_ENV[ns]);
-    return a && isAddress(a) ? a : undefined;
-  };
+  const controller = (ns: Ns): Address | undefined => packageIndexConfig(env).controllers[ns];
 
   app.get('/packages', async (c) => {
     const ns = c.req.query('ns');

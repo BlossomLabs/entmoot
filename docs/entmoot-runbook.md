@@ -64,8 +64,8 @@ The verifier's gateway URL is frozen, so the app **must** be served at `https://
 |---|---|
 | `RPC_URL_MAINNET` | gateway (L1), copy bot (APM) |
 | `RPC_URL_ARB` | gateway (L2: an archive Arbitrum One RPC), both indexers, copy bot |
-| `PACKAGE_CONTROLLER_DNP`, `PACKAGE_CONTROLLER_PUBLIC` | `package-index` and the copy bot. Set them to `dnpController` and `publicController` from `arbitrum.json`: the package index has no default. |
-| `PACKAGE_INDEX_FROM_BLOCK` | `package-index`. Set it to the deploy block `530849174` (`arbitrum.json` `fromBlock`). Unset means block 0, which takes thousands of chunks to catch up. |
+| `PACKAGE_CONTROLLER_DNP`, `PACKAGE_CONTROLLER_PUBLIC` | `package-index`, `/api/packages` and the copy bot. The package index and its API default to `dnpController` and `publicController` from `arbitrum.json`, like the review index; leave them unset there for mainnet. The copy bot has no default, so set both to those same values when you turn it on (step 3). |
+| `PACKAGE_INDEX_FROM_BLOCK` | `package-index`. Optional: while both controllers come from `arbitrum.json` it defaults to its `fromBlock` (`530849174`). If you override a controller, unset means block 0, which takes thousands of chunks to catch up on a real chain. |
 | `PACKAGE_INDEX_CONFIRMATIONS`, `REVIEW_INDEX_CONFIRMATIONS` | optional, default 64 |
 | `REVIEW_REGISTRY`, `BOUNTY_POOL`, `REPUTATION_REGISTRY`, `REVIEW_INDEX_FROM_BLOCK` | `review-index`. Optional: they default to `arbitrum.json`. Leave them unset for mainnet. |
 | `IPFS_GATEWAY` | optional, indexers' manifest and avatar fetches |

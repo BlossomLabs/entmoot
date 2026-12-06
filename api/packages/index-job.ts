@@ -9,11 +9,35 @@ import { type Address, type Hex, type PublicClient, createPublicClient, http, is
 import { redact } from '../../gateway/app.ts';
 import type { Env } from '../../gateway/rollup.ts';
 import { DEFAULT_GATEWAY, type IpfsReadOptions, TooLargeError, fetchVerifiedFile, isPng, releaseCid } from '../ipfs.ts';
+import arbitrum from '../../contracts/deployments/arbitrum.json' with { type: 'json' };
 import { type KvKey, type KvLike, type Lease, withLease } from '../kv.ts';
 
 export type Ns = 'dnp' | 'public';
 export const NAMESPACES: readonly Ns[] = ['dnp', 'public'];
 export const CONTROLLER_ENV: Record<Ns, string> = { dnp: 'PACKAGE_CONTROLLER_DNP', public: 'PACKAGE_CONTROLLER_PUBLIC' };
+
+/**
+ * The controllers the package index reads and the API serves: env overrides (a local fork), else the recorded
+ * Arbitrum One deployment (contracts/deployments/arbitrum.json), like the review index. The start block is
+ * PACKAGE_INDEX_FROM_BLOCK, else the deploy block when both controllers are the recorded ones, else 0.
+ * A set value that is not an address leaves that namespace out (named in `errors`).
+ */
+export function packageIndexConfig(env: Env): { controllers: Partial<Record<Ns, Address>>; fromBlock: bigint; errors: string[] } {
+  const recorded: Record<Ns, string> = { dnp: arbitrum.dnpController, public: arbitrum.publicController };
+  const controllers: Partial<Record<Ns, Address>> = {};
+  const errors: string[] = [];
+  let overridden = false;
+  for (const ns of NAMESPACES) {
+    const set = env(CONTROLLER_ENV[ns]);
+    if (set) overridden = true;
+    const a = set || recorded[ns];
+    if (isAddress(a)) controllers[ns] = a;
+    else errors.push(`${CONTROLLER_ENV[ns]} is not an address`);
+  }
+  const fb = env('PACKAGE_INDEX_FROM_BLOCK');
+  const fromBlock = fb && /^\d+$/.test(fb) ? BigInt(fb) : overridden ? 0n : BigInt(arbitrum.fromBlock);
+  return { controllers, fromBlock, errors };
+}
 
 export type PackageCard = {
   ns: Ns;
@@ -351,18 +375,14 @@ export async function runPackageIndex(env: Env, kv: KvLike, opts: { log?: (m: st
   };
   try {
     if (!url) return log('package-index: skipped: RPC_URL_ARB not set');
-    const controllers: Partial<Record<Ns, Address>> = {};
-    for (const ns of NAMESPACES) {
-      const a = env(CONTROLLER_ENV[ns]);
-      if (a && isAddress(a)) controllers[ns] = a;
-      else if (a) log(`package-index: ${CONTROLLER_ENV[ns]} is not an address`);
-    }
+    const { controllers, fromBlock, errors } = packageIndexConfig(env);
+    for (const e of errors) log(`package-index: ${e}`);
     const client = createPublicClient({ transport: http(url, { timeout: 30_000, retryCount: 2 }) });
     const { updated } = await refreshPackageIndex({
       kv,
       client,
       controllers,
-      fromBlock: uint('PACKAGE_INDEX_FROM_BLOCK') ?? 0n,
+      fromBlock,
       confirmations: uint('PACKAGE_INDEX_CONFIRMATIONS') ?? DEFAULT_CONFIRMATIONS,
       ipfs: { gateway: env('IPFS_GATEWAY') ?? DEFAULT_GATEWAY, fetch: opts.fetch, timeoutMs: 20_000 },
       log,
