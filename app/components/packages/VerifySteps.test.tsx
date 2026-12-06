@@ -10,6 +10,16 @@ const steps = (c: VerifyStep['status'], p: VerifyStep['status'], i: VerifyStep['
 ];
 
 describe('VerifySteps', () => {
+  it('does not claim the resolver accepted a proof when the gateway request failed', () => {
+    render(<VerifySteps steps={steps('ok', 'failed', 'pending', 'The proof gateway request failed (HTTP 503).')} />);
+    const proof = screen.getByTestId('step-proof');
+    expect(proof).toHaveTextContent('Storage proof verification');
+    expect(proof).toHaveTextContent('must verify');
+    expect(proof).not.toHaveTextContent('Storage proof accepted');
+    expect(proof).not.toHaveTextContent('Ethereum checked');
+    expect(screen.getByTestId('step-ipfs')).toHaveTextContent('Not checked');
+  });
+
   it('lists the three checks in order, with their status as text', () => {
     render(<VerifySteps steps={steps('ok', 'pending', 'pending')} />);
     const items = screen.getAllByRole('listitem');

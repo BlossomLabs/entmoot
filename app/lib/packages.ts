@@ -125,7 +125,19 @@ function isUnverified(e: unknown): boolean {
   return false;
 }
 
-const message = (e: unknown) => (e instanceof BaseError ? e.shortMessage : e instanceof Error ? e.message : String(e));
+function message(e: unknown): string {
+  if (isUnverified(e)) return e instanceof BaseError ? e.shortMessage : e instanceof Error ? e.message : String(e);
+  const seen = new Set<unknown>();
+  for (let x: unknown = e; x && typeof x === 'object' && !seen.has(x); x = (x as { cause?: unknown }).cause) {
+    seen.add(x);
+    const error = x as { name?: string; status?: number };
+    if (error.name === 'HttpRequestError') {
+      const status = error.status ? ` (HTTP ${error.status})` : '';
+      return `The proof gateway request failed${status}. The storage proof could not be checked. Try again shortly. If this persists, the gateway operator needs to check its historical blockchain data provider.`;
+    }
+  }
+  return e instanceof BaseError ? e.shortMessage : e instanceof Error ? e.message : String(e);
+}
 
 /** CID of an IPFS contenthash that names a UnixFS directory (dag-pb), as a CIDv1 string. */
 function releaseCid(contenthash: Hex): string {
@@ -291,7 +303,9 @@ export async function resolveRelease(ns: Namespace, name: string, versionOrTag?:
     if (typeof v === 'string' && v.length > 0) texts[k] = v;
   });
 
-  if (contenthash === '0x') throw new ReleaseError(`no release at ${ensName}`, snapshot());
+  if (contenthash === '0x') {
+    throw new ReleaseError(`no release at ${ensName} in the verified Arbitrum snapshot. A recent publication may not be provable on Ethereum yet; try again later.`, snapshot());
+  }
   let cid: string;
   try {
     cid = releaseCid(contenthash);

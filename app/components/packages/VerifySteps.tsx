@@ -57,10 +57,14 @@ export default function VerifySteps({ steps, error }: { steps: VerifyStep[]; err
               </span>
               <span className="flex flex-col gap-1">
                 <span className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-                  <strong className="text-[15px]">{STEPS[s.id].title}</strong>
+                  <strong className="text-[15px]">{s.id === 'proof' && s.status !== 'ok' ? 'Storage proof verification' : STEPS[s.id].title}</strong>
                   <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${st.className}`}>{st.text}</span>
                 </span>
-                <span className="text-sm leading-normal text-muted">{STEPS[s.id].body}</span>
+                <span className="text-sm leading-normal text-muted">
+                  {s.id === 'proof' && s.status !== 'ok'
+                    ? 'The resolver on Ethereum must verify an Arbitrum storage proof for this name’s contenthash and text records before they can be used.'
+                    : STEPS[s.id].body}
+                </span>
                 {s.status === 'failed' && s.detail && <span className="break-words text-sm text-[#B42318] dark:text-[#FF9C94]">{s.detail}</span>}
               </span>
             </li>

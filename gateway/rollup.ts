@@ -1,8 +1,8 @@
 // Builds the stock Unruggable rollup for one of our chains, with the same parameters as the ownerless
 // verifier deployed from contracts/script/chains.json (OP: empty gameTypes = the respected game type, or
 // one that was respected when the game was created, per OPFaultGameFinder; min age = verifier's).
-import { JsonRpcProvider } from 'ethers';
 import { BoLDRollup, CHAINS, OPFaultRollup, type Chain, type Rollup } from '@unruggable/gateways';
+import { ProofRpcProvider } from './provider.ts';
 import chains from '../contracts/script/chains.json' with { type: 'json' };
 
 export type L2Entry = {
@@ -44,8 +44,8 @@ export async function buildRollup(name: string, env: Env): Promise<{ rollup: Rol
     return v;
   };
   const l2Chain = BigInt(entry.chainId);
-  const provider1 = new JsonRpcProvider(need(target.l1Env), Number(target.l1Chain), { staticNetwork: true });
-  const provider2 = new JsonRpcProvider(need(target.l2Env), Number(l2Chain), { staticNetwork: true });
+  const provider1 = new ProofRpcProvider(need(target.l1Env), Number(target.l1Chain), { staticNetwork: true });
+  const provider2 = new ProofRpcProvider(need(target.l2Env), Number(l2Chain), { staticNetwork: true });
   const providers = { provider1, provider2 };
   const destroy = () => {
     provider1.destroy();

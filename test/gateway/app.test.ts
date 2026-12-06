@@ -1,9 +1,10 @@
 // The gateway's HTTP layer, offline: routing, validation, CORS. Real proofs are covered by
 // test/mainnet (bun run test:mainnet).
 import { createServer } from 'node:http';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { AbiCoder, Interface } from 'ethers';
 import { createApp, redact, servedChains } from '../../gateway/app';
+import { ProofRpcProvider, ProofStateUnavailableError } from '../../gateway/provider';
 
 // a real proveRequest(context, req) call, so the gateway reaches the RPC
 const proveRequestCall = new Interface(['function proveRequest(bytes,(bytes))']).encodeFunctionData('proveRequest', [
@@ -15,6 +16,20 @@ const env = (vars: Record<string, string>) => (k: string) => vars[k];
 const both = env({ RPC_URL_MAINNET: 'http://127.0.0.1:1', RPC_URL_ARB: 'http://127.0.0.1:1' });
 
 describe('gateway app', () => {
+  test('unavailable proof state returns a safe 503 without leaking the upstream cause', async () => {
+    const send = vi.spyOn(ProofRpcProvider.prototype, 'send').mockRejectedValue(
+      new ProofStateUnavailableError(new Error('missing trie node https://rpc.example/SECRET_KEY')),
+    );
+    try {
+      const res = await createApp(both).request('/arb', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sender: '0x0000000000000000000000000000000000000001', data: proveRequestCall }),
+      });
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ message: 'historical storage proof unavailable; retry shortly', code: 'PROOF_STATE_UNAVAILABLE' });
+    } finally { send.mockRestore(); }
+  });
+
   test('serves only enabled chains with both RPC URLs set', () => {
     expect(servedChains(env({}))).toEqual([]);
     expect(servedChains(env({ RPC_URL_MAINNET: 'x' }))).toEqual([]);

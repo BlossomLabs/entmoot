@@ -75,6 +75,8 @@ The verifier's gateway URL is frozen, so the app **must** be served at `https://
 
 Leave `RPC_URL_OP`, `RPC_URL_SEPOLIA`, `RPC_URL_ARB_SEPOLIA` and `RPC_URL_OP_SEPOLIA` unset: the gateway serves only the chains whose RPC variables are set. `API_PROXY` is for local `dev:web` only.
 
+**Historical storage proofs must work reliably.** The gateway needs `eth_getProof` at the Arbitrum block committed on Ethereum, not just at `latest`. Test repeated requests at that block: load-balanced endpoints can alternate between success and `missing trie node … state … is not available`. The gateway retries that specific error three times, then returns HTTP 503; other proof failures return 502. These retries are a mitigation, not a replacement for a working provider. If failures persist, fix the provider's historical-proof routing or replace `RPC_URL_ARB` in Deno Deploy and redeploy. An archive node that serves historical `eth_call` can still lack the trie history required by `eth_getProof` ([Arbitrum archive-node requirements](https://developer.arbitrum.io/run-a-node/more-types/run-archive-node)).
+
 The env names match the task brief: `MIRROR_KEY` and `MIRROR_ADMIN` are the mirror's own names (`mirror/sync.ts`), so nothing is renamed. The copy bot also needs `PACKAGE_CONTROLLER_DNP` and `PACKAGE_CONTROLLER_PUBLIC`.
 
 **Check the RPC's `eth_getLogs` range before relying on the indexers.** The indexers and `reviews/read.ts` ask for up to 50,000 blocks per `eth_getLogs` call. Make sure dRPC (or whichever provider you use) serves that range for Arbitrum One on your plan, with one call over a full 50k window from the deploy block:

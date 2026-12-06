@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   type Address,
   type Hex,
+  HttpRequestError,
   createPublicClient,
   custom,
   decodeFunctionData,
@@ -117,6 +118,17 @@ describe('versionName', () => {
 });
 
 describe('resolveRelease', () => {
+  it('explains a failed gateway request without claiming that Ethereum rejected a proof or exposing request data', async () => {
+    const c = mock(() => {
+      throw new HttpRequestError({ url: 'https://gateway.example/SECRET_KEY', status: 503, body: { data: 'SECRET_CALLDATA' } });
+    });
+    const err = await resolveRelease('dnp', 'geth', '0.1.51', { client: c, universalResolver: UR, ensResolver: RESOLVER }).catch((e) => e);
+    expect(status(err.steps)).toEqual({ colibri: 'ok', proof: 'failed', ipfs: 'pending' });
+    expect(err.steps[1].detail).toContain('proof gateway request failed (HTTP 503)');
+    expect(err.steps[1].detail).toContain('could not be checked');
+    expect(err.message).not.toContain('SECRET');
+  });
+
   it('reads contenthash and the release text records; colibri and proof ok, ipfs pending', async () => {
     const c = client(records(CONTENTHASH, { version: '3.0.29', security: 'audited', description: 'Prysm', other: 'x' }));
     const r = await resolveRelease('dnp', 'prysm', '3.0.29', { client: c, universalResolver: UR, ensResolver: RESOLVER });
@@ -175,6 +187,8 @@ describe('resolveRelease', () => {
     const err = await resolveRelease('dnp', 'prysm', '9.9.9', { client: c, universalResolver: UR, ensResolver: RESOLVER }).catch((e) => e);
     expect(err).toBeInstanceOf(ReleaseError);
     expect(err.message).toMatch(/no release/i);
+    expect(err.message).toContain('in the verified Arbitrum snapshot');
+    expect(err.message).toContain('recent publication may not be provable');
     expect(status(err.steps)).toEqual({ colibri: 'ok', proof: 'ok', ipfs: 'pending' });
   });
 

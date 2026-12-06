@@ -6,6 +6,7 @@ import { cors } from 'hono/cors';
 import { Wallet } from 'ethers';
 import { Gateway } from '@unruggable/gateways';
 import { type Env, TARGETS, buildRollup, entryFor } from './rollup.ts';
+import { ProofStateUnavailableError } from './provider.ts';
 
 /** Chains this app serves: enabled in chains.json and with both RPC URLs set. */
 export function servedChains(env: Env): string[] {
@@ -84,7 +85,11 @@ export function createApp(env: Env, opts: { log?: boolean } = {}) {
       // ezccip marks request errors (e.g. unsupported call) with a 4xx status; their messages are ours
       // and safe. Anything else (RPC/proof failures) may embed the RPC URL, so clients get no detail.
       const clientError = typeof err?.status === 'number' && err.status >= 400 && err.status < 500;
-      if (opts.log) console.error(name, sender, redact(String(err?.message ?? err), secrets));
+      const logError = err instanceof ProofStateUnavailableError ? err.cause : err;
+      if (opts.log) console.error(name, sender, redact(String((logError as Error)?.message ?? logError), secrets));
+      if (err instanceof ProofStateUnavailableError) {
+        return c.json({ message: 'historical storage proof unavailable; retry shortly', code: 'PROOF_STATE_UNAVAILABLE' }, 503);
+      }
       return clientError
         ? c.json({ message: redact(String(err.message), secrets) }, err.status)
         : c.json({ message: 'proof generation failed' }, 502);
