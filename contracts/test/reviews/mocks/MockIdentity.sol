@@ -6,10 +6,15 @@ contract MockIdentity {
     error ERC721NonexistentToken(uint256 tokenId);
 
     mapping(uint256 => address) internal _owners;
+    mapping(uint256 => string) public tokenURI;
     mapping(uint256 => mapping(address => bool)) public operators;
 
     function setAgent(uint256 agentId, address owner) external {
         _owners[agentId] = owner;
+    }
+
+    function setAgentURI(uint256 agentId, string calldata uri) external {
+        tokenURI[agentId] = uri;
     }
 
     function setOperator(uint256 agentId, address operator, bool ok) external {

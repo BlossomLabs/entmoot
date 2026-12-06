@@ -44,4 +44,27 @@ contract MockReputation {
     function calls(uint256 i) external view returns (Call memory) {
         return _calls[i];
     }
+
+    /// Average of matching feedback values (tag2 "" matches any), like the real registry's summary.
+    function getSummary(uint256 agentId, address[] calldata clients, string calldata tag1, string calldata tag2)
+        external
+        view
+        returns (uint64 count, int128 summaryValue, uint8 summaryValueDecimals)
+    {
+        require(clients.length != 0, "clientAddresses required");
+        int256 sum;
+        for (uint256 i; i < _calls.length; i++) {
+            Call storage c = _calls[i];
+            if (c.agentId != agentId || keccak256(bytes(c.tag1)) != keccak256(bytes(tag1))) continue;
+            if (bytes(tag2).length != 0 && keccak256(bytes(c.tag2)) != keccak256(bytes(tag2))) continue;
+            bool listed;
+            for (uint256 j; j < clients.length; j++) {
+                if (clients[j] == c.client) listed = true;
+            }
+            if (!listed) continue;
+            sum += c.value;
+            count++;
+        }
+        if (count != 0) summaryValue = int128(sum / int256(uint256(count)));
+    }
 }

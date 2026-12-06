@@ -8,6 +8,7 @@
     "test:mainnet": "forge build --root contracts && vitest run --config vitest.mainnet.config.ts",
     "gateway": "bun --env-file=.env gateway/main.ts",
     "test:mirror": "vitest run --config vitest.mirror.config.ts",
+    "test:reviews": "forge build --root contracts && vitest run --config vitest.reviews.config.ts",
     "test:gateway": "vitest run --config vitest.gateway.config.ts",
     "mirror:import": "bun --env-file=.env mirror/cli.ts"
   },
