@@ -5,6 +5,12 @@
 // approved, a claim was settled); the values themselves come from reviews/read.ts. Each release and
 // reviewer has its own KV entry. An approved reviewer's ERC-8004 registration file is read only from IPFS,
 // CID-checked, size-capped and parsed with an allow-list.
+// Values are read at the latest block while logs are only applied 64 blocks deep: a log marks what to re-read,
+// the read itself may already include newer (even reorged-out) state. Fine for a cache labelled as one.
+// Attestation spam: anyone can register an ERC-8004 agent and attest any bytes, so only an attestation by an
+// agent the pool has approved (at some point) creates a release entry; other attestations only mark an
+// existing entry. Releases whose last read had no reviews by ever-approved agents and no claims are re-read
+// only when a log marks them, and at most `maxUnvettedPerRun` of them per run.
 // A cache only: the UI labels everything from here "From Entmoot's index" (not yet proven).
 import { CID } from 'multiformats/cid';
 import { type Address, type Hex, type PublicClient, createPublicClient, http, isAddress, keccak256, parseAbi } from 'viem';
@@ -31,8 +37,16 @@ export type ReviewerJson = Omit<Reviewer, 'agentId'> & { agentId: string; regist
 
 // ---------- KV layout ----------
 
-type StoredRelease = { contenthash: Hex; due: boolean; refreshedAt?: number; list?: ReviewListJson };
-type StoredClaims = { claims: ClaimJson[]; refreshedAt: number };
+type StoredRelease = {
+  contenthash: Hex;
+  due: boolean;
+  refreshedAt?: number;
+  list?: ReviewListJson;
+  /** True counts; the stored claim list is capped. */
+  openClaims?: number;
+  claimsTotal?: number;
+};
+type StoredClaims = { claims: ClaimJson[]; open: number; total: number; refreshedAt: number };
 type StoredReviewer = {
   agentId: string;
   /** From the pool's ReviewerApproval logs. */
@@ -52,6 +66,8 @@ const P = 'review-index';
 export const REVIEW_INDEX_LEASE: KvKey = [P, 'lease'];
 const at = (pool: Address) => [P, pool.toLowerCase()] as const;
 export const cursorKey = (pool: Address): KvKey => [...at(pool), 'cursor'];
+/** Set once the cursor has reached head − confirmations; the routes answer 503 until then. */
+export const caughtUpKey = (pool: Address): KvKey => [...at(pool), 'caught-up'];
 export const poolKey = (pool: Address): KvKey => [...at(pool), 'pool'];
 export const releasesPrefix = (pool: Address): KvKey => [...at(pool), 'release'];
 export const releaseKey = (pool: Address, rh: Hex): KvKey => [...releasesPrefix(pool), rh.toLowerCase()];
@@ -101,6 +117,12 @@ export type ReviewIndexDeps = {
   budgetMs?: number;
   leaseMs?: number;
   maxAgeMs?: number;
+  /** Releases without reviews by ever-approved agents read per run (default 20). */
+  maxUnvettedPerRun?: number;
+  /** Claims stored per release (default 50); the counts stay exact. */
+  maxClaims?: number;
+  /** Clock in ms (tests). */
+  now?: () => number;
   ipfs: IpfsReadOptions;
   log?: (msg: string) => void;
   /** Strings removed from logged errors (RPC URLs). */
@@ -116,7 +138,8 @@ export async function refreshReviewIndex(d: ReviewIndexDeps): Promise<ReviewInde
   const log = d.log ?? (() => {});
   const why = (e: unknown) => redact(String((e as Error)?.message ?? e), d.secrets ?? []);
   const res = await withLease(d.kv, REVIEW_INDEX_LEASE, d.leaseMs ?? 4 * 60_000 + 30_000, async (lease) => {
-    const r: Run = { d, lease, log, why, deadline: Date.now() + (d.budgetMs ?? 4 * 60_000), releases: 0, reviewers: 0 };
+    const now = d.now ?? Date.now;
+    const r: Run = { d, lease, log, why, now, deadline: Date.now() + (d.budgetMs ?? 4 * 60_000), releases: 0, reviewers: 0 };
     try {
       await scanLogs(r);
       await refreshPool(r);
@@ -136,6 +159,7 @@ type Run = {
   lease: Lease;
   log: (m: string) => void;
   why: (e: unknown) => string;
+  now: () => number;
   deadline: number;
   releases: number;
   reviewers: number;
@@ -206,9 +230,10 @@ async function scanLogs(r: Run) {
       switch (l.eventName) {
         case 'Attested': {
           if (keccak256(a.contenthash) !== a.releaseHash) break; // the registry always emits a matching pair
-          await release(a.releaseHash, a.contenthash);
           const s = await reviewer(a.agentId);
-          // only reviewers the pool has approved keep a list (ApprovalSet is owner-bounded; attesters are not)
+          // only agents the pool has approved create entries (the approved set is owner-bounded; attesters are
+          // not); anyone else's attestation only marks a release already indexed (its unvetted count changed)
+          await release(a.releaseHash, s ? a.contenthash : undefined);
           if (s) {
             const entry: RecentReview = { contenthash: a.contenthash, verdict: a.verdict === 0 ? 'pass' : 'problems', timestamp: await stamp(l.blockNumber) };
             const recent = [entry, ...s.recent.filter((x) => x.contenthash !== entry.contenthash)].slice(0, MAX_RECENT);
@@ -257,6 +282,10 @@ async function scanLogs(r: Run) {
     await kv.set(cursorKey(pool), String(to + 1n));
     next = to + 1n;
   }
+  if (next > head && !(await kv.get(caughtUpKey(pool))).value) {
+    await renew(r);
+    await kv.set(caughtUpKey(pool), true);
+  }
 }
 
 async function refreshPool(r: Run) {
@@ -283,7 +312,7 @@ async function refreshReviewers(r: Run) {
   const { d } = r;
   const { kv } = d;
   const pool = d.addresses.pool;
-  const now = Date.now();
+  const now = r.now();
   const due: StoredReviewer[] = [];
   for await (const e of kv.list<StoredReviewer>({ prefix: reviewersPrefix(pool) })) {
     if (e.value.approved && isDue(e.value, d.maxAgeMs ?? DEFAULT_MAX_AGE_MS, now)) due.push(e.value);
@@ -297,7 +326,7 @@ async function refreshReviewers(r: Run) {
       r.log(`review-index: agent ${s.agentId}: read failed: ${r.why(e)}`);
       return;
     }
-    const agentURI = data.agentURI.length > MAX_AGENT_URI ? `${data.agentURI.slice(0, MAX_AGENT_URI)}…` : data.agentURI;
+    const agentURI = displayURI(data.agentURI);
     let { registration, registrationFor } = s;
     if (registrationFor !== data.agentURI) {
       registration = undefined;
@@ -317,7 +346,7 @@ async function refreshReviewers(r: Run) {
     const next: StoredReviewer = {
       ...s,
       due: false,
-      refreshedAt: Date.now(),
+      refreshedAt: r.now(),
       data: { ...data, agentId: s.agentId, agentURI },
       registration,
       registrationFor,
@@ -333,20 +362,29 @@ async function refreshReleases(r: Run) {
   const { d } = r;
   const { kv } = d;
   const pool = d.addresses.pool;
-  const now = Date.now();
+  const now = r.now();
   const maxAge = d.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
+  const vetted = (s: StoredRelease) => !!s.list && s.list.reviews.length > 0;
   const due: StoredRelease[] = [];
   for await (const e of kv.list<StoredRelease>({ prefix: releasesPrefix(pool) })) {
     const s = e.value;
     const coverEnded = s.list?.reviews.some((x) => x.covered && x.coveredUntil !== null && x.coveredUntil * 1000 <= now);
-    if (isDue(s, maxAge, now) || coverEnded) due.push(s);
+    // nothing ages in a release that had no reviews and no claims: only a log marks it again
+    const ages = vetted(s) || (s.claimsTotal ?? 0) > 0;
+    if (s.due || s.refreshedAt === undefined || (ages && now - s.refreshedAt > maxAge) || coverEnded) due.push(s);
   }
-  // releases with vetted reviews first (anyone can attest, so the rest may be spam), then oldest first
-  const vetted = (s: StoredRelease) => (s.list ? s.list.reviews.length > 0 : true);
-  due.sort((a, b) => Number(vetted(b)) - Number(vetted(a)) || oldestFirst(a, b));
-  const left = await eachUntil(due, d.concurrency ?? 4, r.deadline, async (s) => {
+  // releases with reviews by approved agents first, then unread ones (only an approved agent's attestation
+  // creates an entry), each oldest first; releases whose last read found none are capped per run and stay due
+  const first = due.filter(vetted).sort(oldestFirst);
+  const unread = due.filter((s) => !s.list);
+  const rest = due.filter((s) => s.list && !vetted(s)).sort(oldestFirst);
+  const cap = d.maxUnvettedPerRun ?? 20;
+  if (rest.length > cap) r.log(`review-index: ${rest.length - cap} release(s) without approved reviews left for later runs`);
+  const left = await eachUntil([...first, ...unread, ...rest.slice(0, cap)], d.concurrency ?? 4, r.deadline, async (s) => {
     let list: ReviewListJson;
     let claims: ClaimJson[];
+    let open: number;
+    let total: number;
     try {
       const [l, c] = await Promise.all([getReviews(d.client, readAddresses(d), s.contenthash), getClaims(d.client, readAddresses(d), s.contenthash)]);
       list = {
@@ -354,20 +392,29 @@ async function refreshReleases(r: Run) {
         unvetted: l.unvetted,
         skipped: l.skipped,
       };
+      open = c.filter((x) => x.status === 'pending').length;
+      total = c.length;
       // open claims first, then newest; bounded so one entry stays small
       claims = c
         .map((x) => ({ ...x, id: x.id.toString() }))
         .sort((a, b) => Number(b.status === 'pending') - Number(a.status === 'pending') || Number(BigInt(b.id) - BigInt(a.id)))
-        .slice(0, MAX_CLAIMS);
+        .slice(0, d.maxClaims ?? MAX_CLAIMS);
     } catch (e) {
       r.log(`review-index: release ${s.contenthash.slice(0, 20)}…: read failed: ${r.why(e)}`);
       return;
     }
     await renew(r);
-    const at = Date.now();
+    const at = r.now();
     const rh = keccak256(s.contenthash);
-    await kv.set(claimsKey(pool, rh), { claims, refreshedAt: at } satisfies StoredClaims);
-    await kv.set(releaseKey(pool, rh), { contenthash: s.contenthash, due: false, refreshedAt: at, list } satisfies StoredRelease);
+    await kv.set(claimsKey(pool, rh), { claims, open, total, refreshedAt: at } satisfies StoredClaims);
+    await kv.set(releaseKey(pool, rh), {
+      contenthash: s.contenthash,
+      due: false,
+      refreshedAt: at,
+      list,
+      openClaims: open,
+      claimsTotal: total,
+    } satisfies StoredRelease);
     r.releases++;
   });
   if (left.length) r.log(`review-index: out of time, ${left.length} release(s) left for the next run`);
@@ -384,10 +431,20 @@ function ipfsUri(uri: string): { cid: CID; path: string } | undefined {
   }
 }
 
-const CONTROL = /[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/g;
+/** C0/C1 controls, zero-width and direction marks (U+200B–U+200F), bidi embeddings and isolates. */
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g;
+/** Controls that become a space in text fields. */
+const SPACES = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/** The agentURI as shown: controls and bidi characters removed, bounded. */
+export function displayURI(uri: string): string {
+  const s = uri.replace(CONTROL, '');
+  return s.length > MAX_AGENT_URI ? `${s.slice(0, MAX_AGENT_URI)}…` : s;
+}
 const text = (x: unknown, max: number): string | undefined => {
   if (typeof x !== 'string') return undefined;
-  const s = x.replace(CONTROL, ' ').trim().slice(0, max);
+  // line breaks and other controls become spaces; invisible format characters are dropped
+  const s = x.replace(SPACES, ' ').replace(CONTROL, '').trim().slice(0, max);
   return s || undefined;
 };
 const httpUrl = (x: unknown): string | undefined => {

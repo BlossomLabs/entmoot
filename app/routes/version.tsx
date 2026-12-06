@@ -178,7 +178,7 @@ export default function Version() {
         <ReleaseReviews
           key={release.data!.contenthash}
           contenthash={release.data!.contenthash}
-          requestReviewPath={`/review/${ns}/${name}/${encodeURIComponent(version)}${kind ? `?kind=${kind}` : ''}`}
+          requestReviewPath={`/review/${encodeURIComponent(ns ?? '')}/${encodeURIComponent(name)}/${encodeURIComponent(version)}${kind ? `?kind=${kind}` : ''}`}
         />
       )}
 

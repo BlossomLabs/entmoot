@@ -68,7 +68,7 @@ const status = (id: string) => within(screen.getByTestId(`step-${id}`));
 
 beforeEach(() => {
   for (const f of [fetchPackage, resolveRelease, releaseManifest, releaseFiles, downloadFile, fetchReviews, fetchClaims, fetchPool, fetchReviewers]) f.mockReset();
-  fetchReviews.mockResolvedValue({ reviews: [], unvetted: 0, skipped: 0, indexedAt: 1 });
+  fetchReviews.mockResolvedValue({ reviews: [], unvetted: 0, skipped: 0, indexedAt: 1, openClaims: 0 });
   fetchClaims.mockResolvedValue([]);
   fetchPool.mockResolvedValue({ balance: '50000000', caps: { critical: '30000000', high: '10000000', medium: '3000000' } });
   fetchReviewers.mockResolvedValue([]);
@@ -268,11 +268,11 @@ describe('Version', () => {
     });
 
     it('shows "Reviewed by N agents · X USDC at stake · no open claims" for the verified contenthash', async () => {
-      fetchReviews.mockResolvedValue({ reviews: [review('1'), review('2')], unvetted: 0, skipped: 0, indexedAt: 1 });
+      fetchReviews.mockResolvedValue({ reviews: [review('1'), review('2')], unvetted: 0, skipped: 0, indexedAt: 1, openClaims: 0 });
       renderRoutes('/packages/dnp/prysm/3.0.29', routes);
       const line = await screen.findByText('Reviewed by 2 agents · 30 USDC at stake · no open claims');
       expect(fetchReviews).toHaveBeenCalledWith(CH, expect.any(AbortSignal));
-      expect(fetchClaims).toHaveBeenCalledWith(CH, expect.any(AbortSignal));
+      expect(fetchClaims).not.toHaveBeenCalled();
       const section = line.closest('section')!;
       expect(within(section).getByText("From Entmoot's index")).toBeInTheDocument();
       expect(within(section).queryByText('Verified')).toBeNull();
@@ -289,6 +289,11 @@ describe('Version', () => {
       const other = ('0xe30101701220' + '77'.repeat(32)) as `0x${string}`;
       await act(async () => r.resolve({ ...release(), contenthash: other }));
       await waitFor(() => expect(fetchReviews).toHaveBeenCalledWith(other, expect.any(AbortSignal)));
+    });
+
+    it('links Request a review with the encoded path and kind (M7)', async () => {
+      renderRoutes('/packages/dnp/prysm/1.0.0-rc.1?kind=version', routes);
+      expect(await screen.findByRole('link', { name: 'Request a review' })).toHaveAttribute('href', '/review/dnp/prysm/1.0.0-rc.1?kind=version');
     });
 
     it('shows no review line when the resolve failed', async () => {

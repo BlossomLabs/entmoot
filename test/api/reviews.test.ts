@@ -11,7 +11,7 @@ import { foundry } from 'viem/chains';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createServer } from '../../api/app.ts';
 import { withLease } from '../../api/kv.ts';
-import { REVIEW_INDEX_LEASE, parseRegistration, refreshReviewIndex, runReviewIndex } from '../../api/reviews/index-job.ts';
+import { REVIEW_INDEX_LEASE, displayURI, parseRegistration, refreshReviewIndex, releaseKey, releasesPrefix, runReviewIndex } from '../../api/reviews/index-job.ts';
 import { releaseHash } from '../../reviews/read.ts';
 import { artifact, freePort } from '../e2e/setup.ts';
 import { memoryKv } from './memory-kv.ts';
@@ -25,6 +25,7 @@ const AGENT_A = 1n; // approved, IPFS registration file
 const AGENT_B = 2n; // never approved, attests ch1
 const AGENT_C = 3n; // approved, https agentURI (not fetched)
 const AGENT_D = 4n; // approved, registration served with a flipped byte
+const AGENT_E = 5n; // attests ch1 before it is approved
 
 // ---------- IPFS fixtures ----------
 
@@ -114,7 +115,8 @@ beforeAll(async () => {
     [String(AGENT_C)]: 'https://agent-c.example/registration.json',
     [String(AGENT_D)]: `ipfs://${regD}`,
   };
-  for (const id of [AGENT_A, AGENT_B, AGENT_C, AGENT_D]) {
+  uris[String(AGENT_E)] = 'ipfs://bafyagente';
+  for (const id of [AGENT_A, AGENT_B, AGENT_C, AGENT_D, AGENT_E]) {
     await send(ident, 'MockIdentity', 'setAgent', [id, deployer]);
     await send(ident, 'MockIdentity', 'setAgentURI', [id, uris[String(id)]]);
   }
@@ -228,10 +230,19 @@ describe('review index', () => {
     });
   });
 
-  it('picks up new claims and attestations on the next run', async () => {
+  it('picks up new claims and attestations on the next run; spam attestations create no entries (I1)', async () => {
+    const spam = Array.from({ length: 5 }, (_, i) => `0xe30101701220${(i + 16).toString(16).repeat(32)}` as Hex);
+    for (const ch of spam) await send(reg, 'ReviewRegistry', 'attest', [ch, AGENT_B, 0, 'ipfs://spam']);
     await send(pool, 'BountyPool', 'claim', [releaseHash(ch1), `0x${'11'.repeat(32)}`]);
     await send(reg, 'ReviewRegistry', 'attest', [ch2, AGENT_C, 1, 'ipfs://report-c']);
-    await refreshReviewIndex(deps());
+    await refreshReviewIndex(deps({ maxUnvettedPerRun: 0 }));
+    for (const ch of spam) {
+      expect((await kv.get(releaseKey(pool, releaseHash(ch)))).value).toBeNull();
+      expect((await getJson(`/api/reviews/${ch}`)).body).toMatchObject({ reviews: [], unvetted: 0 });
+    }
+    const entries = [];
+    for await (const e of kv.list({ prefix: releasesPrefix(pool) })) entries.push(e.key);
+    expect(entries).toHaveLength(2); // ch1 and ch2 only
     const claims = await getJson(`/api/claims/${ch1}`);
     expect(claims.status).toBe(200);
     expect(claims.body).toEqual([expect.objectContaining({ id: '0', claimant: deployer, status: 'pending', releaseHash: releaseHash(ch1) })]);
@@ -243,11 +254,78 @@ describe('review index', () => {
     expect((await getJson(`/api/claims/${ch1}`)).body[0].status).toBe('rejected');
   });
 
+  it('keeps the true open-claim count when the stored list is capped (M4)', async () => {
+    await send(pool, 'BountyPool', 'claim', [releaseHash(ch1), `0x${'12'.repeat(32)}`]);
+    await send(pool, 'BountyPool', 'claim', [releaseHash(ch1), `0x${'13'.repeat(32)}`]);
+    await refreshReviewIndex(deps({ maxClaims: 1 }));
+    const claims = (await getJson(`/api/claims/${ch1}`)).body;
+    expect(claims).toHaveLength(1);
+    expect(claims[0]).toMatchObject({ id: '2', status: 'pending' });
+    expect((await getJson(`/api/reviews/${ch1}`)).body.openClaims).toBe(2);
+  });
+
+  it('serves review counts for many releases in one request (M5)', async () => {
+    const { status, body } = await getJson(`/api/reviews?ch=${ch1}&ch=${ch2}&ch=${chNone}`);
+    expect(status).toBe(200);
+    expect(body).toEqual({
+      [ch1]: { reviews: 1, covered: true, openClaims: 2 },
+      [ch2]: { reviews: 1, covered: false, openClaims: 0 },
+      [chNone]: { reviews: 0, covered: false, openClaims: 0 },
+    });
+    expect((await getJson('/api/reviews')).status).toBe(400);
+    expect((await getJson(`/api/reviews?ch=0xzz`)).status).toBe(400);
+    const many = Array.from({ length: 101 }, () => `ch=${ch1}`).join('&');
+    expect((await getJson(`/api/reviews?${many}`)).status).toBe(400);
+  });
+
+  it('a revoked reviewer leaves /api/reviewers (M6)', async () => {
+    await send(pool, 'BountyPool', 'approveReviewer', [AGENT_C, false]);
+    await refreshReviewIndex(deps());
+    expect((await getJson('/api/reviewers')).body.map((x: any) => x.agentId)).toEqual(['1', '4']);
+  });
+
+  it('an approval marks every release due; the re-read lists the newly approved agent (M6)', async () => {
+    const never = { maxAgeMs: 1e12 }; // only due flags trigger reads
+    await send(reg, 'ReviewRegistry', 'attest', [ch1, AGENT_E, 0, 'ipfs://report-e']);
+    await refreshReviewIndex(deps(never));
+    let r = (await getJson(`/api/reviews/${ch1}`)).body;
+    expect(r.reviews.map((x: any) => x.agentId)).toEqual(['1']);
+    expect(r.unvetted).toBe(2);
+    await client.increaseTime({ seconds: 60 }); // approval in a later second than the attestation
+    await send(pool, 'BountyPool', 'approveReviewer', [AGENT_E, true]);
+    await refreshReviewIndex(deps(never));
+    r = (await getJson(`/api/reviews/${ch1}`)).body;
+    expect(r.reviews.find((x: any) => x.agentId === '5')).toMatchObject({ approvedAtAttestation: false });
+    expect(r.unvetted).toBe(1);
+  });
+
   it('indexes only blocks at least `confirmations` deep', async () => {
     const fresh = memoryKv();
     await refreshReviewIndex(deps({ kv: fresh, confirmations: 100_000n }));
     const res = await createServer(env, { kv: fresh }).request(`/api/reviews/${ch1}`);
-    expect(res.status).toBe(503);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as any).reviews).toEqual([]);
+  });
+
+  it('answers 503 until the scan has reached the head once (M1)', async () => {
+    const fresh = memoryKv();
+    let calls = 0;
+    const flaky = {
+      ...client,
+      getLogs: async (a: any) => {
+        if (++calls > 2) throw new Error('rpc down');
+        return client.getLogs(a);
+      },
+    };
+    await refreshReviewIndex(deps({ kv: fresh, client: flaky }));
+    const srv = createServer(env, { kv: fresh });
+    for (const path of [`/api/reviews/${ch1}`, '/api/reviewers', '/api/pool', `/api/claims/${ch1}`, `/api/reviews?ch=${ch1}`]) {
+      const res = await srv.request(path);
+      expect(res.status).toBe(503);
+      expect(((await res.json()) as any).message).toMatch(/catching up/);
+    }
+    await refreshReviewIndex(deps({ kv: fresh }));
+    expect((await srv.request(`/api/reviews/${ch1}`)).status).toBe(200);
   });
 
   it('does not run while another run holds the lease', async () => {
@@ -266,6 +344,18 @@ describe('review index', () => {
   });
 });
 
+describe('coverage windows', () => {
+  it('a covered window that ends triggers a re-read (M6)', async () => {
+    const before = (await getJson(`/api/reviews/${ch1}`)).body.reviews.find((x: any) => x.agentId === '1');
+    expect(before.covered).toBe(true);
+    await client.increaseTime({ seconds: 91 * 86_400 });
+    await client.mine({ blocks: 1 });
+    await refreshReviewIndex(deps({ maxAgeMs: 1e12, now: () => (before.coveredUntil + 1) * 1000 }));
+    const after = (await getJson(`/api/reviews/${ch1}`)).body.reviews.find((x: any) => x.agentId === '1');
+    expect(after.covered).toBe(false);
+  });
+});
+
 describe('parseRegistration', () => {
   const enc = (x: unknown) => new TextEncoder().encode(typeof x === 'string' ? x : JSON.stringify(x));
   it('keeps only bounded name, description and http(s) endpoints', () => {
@@ -274,6 +364,10 @@ describe('parseRegistration', () => {
       endpoints: [{ name: 'a', url: 'http://ok.example' }],
     });
     expect(parseRegistration(enc('not json'))).toBeUndefined();
+    // zero-width, direction marks and bidi isolates are removed (M3)
+    expect(parseRegistration(enc({ name: 'Re\u200bview\u200f\u202eer\u2066', endpoints: [] }))).toEqual({ name: 'Reviewer', endpoints: [] });
+    expect(displayURI('https://a.example/\u202egnp.exe\u200b')).toBe('https://a.example/gnp.exe');
+    expect(displayURI('x'.repeat(600))).toBe(`${'x'.repeat(512)}…`);
     expect(parseRegistration(enc([1, 2]))).toBeUndefined();
   });
 });

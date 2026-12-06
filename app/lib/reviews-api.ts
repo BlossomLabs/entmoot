@@ -24,7 +24,11 @@ export type ReviewListJson = {
   indexedAt: number | null;
   /** The release was attested but the index has not read it yet. */
   pending?: boolean;
+  /** Exact count of pending claims (the claim list itself is capped). */
+  openClaims?: number;
 };
+/** Per release, from the batch endpoint: what a version list shows. */
+export type ReviewSummaryJson = { reviews: number; covered: boolean; openClaims: number; pending?: boolean };
 export type ClaimJson = { id: string; releaseHash: Hex; claimant: Hex; evidenceHash: Hex; filedAt: number; status: 'pending' | 'accepted' | 'rejected' };
 export type PoolJson = { balance: string; caps: Record<'critical' | 'high' | 'medium', string>; indexedAt?: number };
 export type Endpoint = { name?: string; url: string; version?: string };
@@ -65,6 +69,14 @@ export async function fetchReviews(contenthash: Hex, signal?: AbortSignal): Prom
   return b as ReviewListJson;
 }
 
+/** Review counts of several releases in one request (the API takes at most 100). */
+export async function fetchReviewsBatch(contenthashes: readonly string[], signal?: AbortSignal): Promise<Record<string, ReviewSummaryJson>> {
+  const q = contenthashes.map((ch) => `ch=${encodeURIComponent(ch.toLowerCase())}`).join('&');
+  const b = await getJson(`/api/reviews?${q}`, signal);
+  if (!obj(b) || !Object.values(b).every((x) => obj(x) && typeof x.reviews === 'number')) throw bad('a review summary');
+  return b as Record<string, ReviewSummaryJson>;
+}
+
 export async function fetchClaims(contenthash: Hex, signal?: AbortSignal): Promise<ClaimJson[]> {
   const b = await getJson(`/api/claims/${contenthash}`, signal);
   if (!Array.isArray(b) || !b.every((c) => obj(c) && typeof c.status === 'string')) throw bad('a claim list');
@@ -97,21 +109,19 @@ export function atStake(list: ReviewListJson, pool: PoolJson): bigint {
   return cap < balance ? cap : balance;
 }
 
-export const openClaims = (claims: ClaimJson[]) => claims.filter((c) => c.status === 'pending').length;
-
 /**
  * The review line of a release, e.g. "Reviewed by 2 agents · 30 USDC at stake · no open claims". The stake or
  * claims part is left out while it is unknown.
  */
-export function reviewLine(list: ReviewListJson, pool?: PoolJson, claims?: ClaimJson[]): string {
+export function reviewLine(list: ReviewListJson, pool?: PoolJson, openClaims?: number): string {
   const n = vettedReviews(list).length;
   const parts = [n === 0 ? 'No reviews yet' : `Reviewed by ${n} agent${n === 1 ? '' : 's'}`];
   if (pool) {
     const stake = atStake(list, pool);
     parts.push(stake > 0n ? `${usdc(stake)} at stake` : 'not covered by the bounty');
   }
-  if (claims) {
-    const open = openClaims(claims);
+  if (openClaims !== undefined) {
+    const open = openClaims;
     parts.push(open === 0 ? 'no open claims' : `${open} open claim${open === 1 ? '' : 's'}`);
   }
   return parts.join(' · ');

@@ -10,10 +10,12 @@ import {
   type ReviewJson,
   type ReviewListJson,
   type ReviewerJson,
+  type ReviewSummaryJson,
   fetchClaims,
   fetchPool,
   fetchReviewers,
   fetchReviews,
+  fetchReviewsBatch,
   isoDay,
   reportHref,
   reviewLine,
@@ -28,6 +30,15 @@ export const reviewsQuery = (contenthash: Hex) => ({
   queryFn: ({ signal }: { signal: AbortSignal }) => fetchReviews(contenthash, signal),
   staleTime: STALE,
 });
+/** Review counts for a page of versions, in one request. */
+export const reviewsBatchQuery = (contenthashes: readonly Hex[]) => {
+  const chs = [...new Set(contenthashes.map((c) => c.toLowerCase()))].slice(0, 100);
+  return {
+    queryKey: ['index', 'reviews-batch', ...chs] as const,
+    queryFn: ({ signal }: { signal: AbortSignal }) => fetchReviewsBatch(chs, signal),
+    staleTime: STALE,
+  };
+};
 export const claimsQuery = (contenthash: Hex) => ({
   queryKey: ['index', 'claims', contenthash.toLowerCase()] as const,
   queryFn: ({ signal }: { signal: AbortSignal }) => fetchClaims(contenthash, signal),
@@ -126,7 +137,6 @@ export function ReviewList({ list, reviewers }: { list: ReviewListJson; reviewer
 export function ReleaseReviews({ contenthash, requestReviewPath }: { contenthash: Hex; requestReviewPath: string }) {
   const headingId = useId();
   const reviews = useQuery(reviewsQuery(contenthash));
-  const claims = useQuery(claimsQuery(contenthash));
   const pool = useQuery(poolQuery());
   const reviewers = useQuery(reviewersQuery());
 
@@ -159,7 +169,7 @@ export function ReleaseReviews({ contenthash, requestReviewPath }: { contenthash
   } else {
     body = (
       <>
-        {!reviews.data.pending && <p className="m-0 text-[15px] font-semibold">{reviewLine(reviews.data, pool.data, claims.data)}</p>}
+        {!reviews.data.pending && <p className="m-0 text-[15px] font-semibold">{reviewLine(reviews.data, pool.data, reviews.data.openClaims)}</p>}
         <ReviewList list={reviews.data} reviewers={reviewers.data} />
       </>
     );
@@ -190,11 +200,20 @@ export function ReleaseReviews({ contenthash, requestReviewPath }: { contenthash
   );
 }
 
-/** A short review count for one row of the Package page's version list. */
-export function VersionReviewStatus({ contenthash }: { contenthash: Hex }) {
-  const q = useQuery(reviewsQuery(contenthash));
-  if (q.isPending) return <span className="text-muted">…<span className="sr-only">Loading reviews</span></span>;
-  if (q.isError) return <span className="text-muted" title={notBuilt(q.error) ? NOT_BUILT : q.error.message}>—<span className="sr-only">Reviews unavailable</span></span>;
-  const n = vettedReviews(q.data).length;
+/** A short review count for one row of the Package page's version list (data from `reviewsBatchQuery`). */
+export function VersionReviewStatus({ summary, loading }: { summary?: ReviewSummaryJson; loading?: boolean }) {
+  if (loading)
+    return (
+      <span className="text-muted">
+        …<span className="sr-only">Loading reviews</span>
+      </span>
+    );
+  if (!summary)
+    return (
+      <span className="text-muted">
+        —<span className="sr-only">Reviews unavailable</span>
+      </span>
+    );
+  const n = summary.reviews;
   return <span>{n === 0 ? 'No reviews' : `${n} review${n === 1 ? '' : 's'}`}</span>;
 }

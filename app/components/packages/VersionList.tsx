@@ -1,11 +1,12 @@
 // A package's published versions, newest first, from Entmoot's index (labelled as such).
 import { CID } from 'multiformats/cid';
+import { useQuery } from '@tanstack/react-query';
 import { useId, useState } from 'react';
 import { Link } from 'react-router';
 import { hexToBytes, type Hex } from 'viem';
 import type { Ns, VersionEntry } from '../../lib/index-api';
 import { versionLabel } from '../../lib/packages';
-import { VersionReviewStatus } from '../reviews/ReviewList';
+import { VersionReviewStatus, reviewsBatchQuery } from '../reviews/ReviewList';
 import TagBadge from './TagBadge';
 import TrustLabel from './TrustLabel';
 
@@ -57,6 +58,9 @@ export default function VersionList({
   const headingId = useId();
   const sorted = [...versions].sort((a, b) => b.index - a.index);
   const shown = all ? sorted : sorted.slice(0, FIRST_VERSIONS);
+  // one index request for the review counts of the rows shown (the API takes up to 100 per request)
+  const chs = shown.slice(0, 100).map((v) => v.contenthash);
+  const reviews = useQuery({ ...reviewsBatchQuery(chs), enabled: chs.length > 0 });
   return (
     <section className="min-w-0 flex-[999_1_600px] rounded-2xl border border-border bg-surface">
       <div className="flex flex-wrap items-baseline gap-3 px-5 pb-2 pt-5">
@@ -105,7 +109,7 @@ export default function VersionList({
                       </span>
                     </td>
                     <td className="px-4 py-3.5 text-[13px]">
-                      <VersionReviewStatus contenthash={v.contenthash} />
+                      <VersionReviewStatus loading={reviews.isPending} summary={reviews.data?.[v.contenthash.toLowerCase()]} />
                     </td>
                   </tr>
                 );
