@@ -17,6 +17,8 @@ import {L2NamesFactory} from "../../src/l2/L2NamesFactory.sol";
 import {InvalidVersion, InvalidTag, InvalidPackageName, InvalidContenthash} from "../../src/l2/PackageLabels.sol";
 import {PackageController, VersionInput} from "../../src/l2/PackageController.sol";
 import {RoleAsserts} from "./helpers/RoleAsserts.sol";
+import {ReentrantAdmin} from "./helpers/ReentrantAdmin.sol";
+import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 
 contract PackageControllerTest is RoleAsserts {
     event PackageCreated(string name, address admin, PermissionedRegistry versions, FixedPermissionedResolver resolver);
@@ -124,6 +126,7 @@ contract PackageControllerTest is RoleAsserts {
             uint256 tok = ns.getTokenId(LibLabel.id(pkg));
             address a = ns.getOwner(tok);
             assertEq(ns.roles(tok, a), RegistryRolesLib.ROLE_CAN_TRANSFER_ADMIN, "package admin token roles");
+            assertEq(ns.roleCount(tok), RegistryRolesLib.ROLE_CAN_TRANSFER_ADMIN, "foreign token role holder");
         }
     }
 
@@ -902,5 +905,64 @@ contract PackageControllerTest is RoleAsserts {
         vm.assume(who != address(ctl) && who != address(0));
         _withHistory();
         _attackDirect(who);
+    }
+
+    // ------------------------------------------------------------------ re-entrancy
+
+    /// Review PoC (C1b): a namespace-admin contract creates a package for itself and, in the mint callback,
+    /// recovers it to someone else; the outer register would grant the attacker token roles on the new
+    /// resource.
+    function test_reentrancy_createCallbackRecover() public {
+        ReentrantAdmin evil = new ReentrantAdmin();
+        vm.prank(nsAdmin);
+        ctl.setNamespaceAdmin(address(evil), true);
+        evil.arm(address(ctl), abi.encodeCall(ctl.recoverPackage, ("prysm", admin)));
+        vm.expectRevert(ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
+        evil.exec(address(ctl), abi.encodeCall(ctl.createPackage, ("prysm", address(evil), new address[](0))));
+        assertEq(_admin("prysm"), address(0));
+        _checkRoles();
+    }
+
+    function test_reentrancy_recoverCallbackRecover() public {
+        _create("prysm");
+        ReentrantAdmin evil = new ReentrantAdmin();
+        vm.prank(nsAdmin);
+        ctl.setNamespaceAdmin(address(evil), true);
+        evil.arm(address(ctl), abi.encodeCall(ctl.recoverPackage, ("prysm", newAdmin)));
+        vm.expectRevert(ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
+        evil.exec(address(ctl), abi.encodeCall(ctl.recoverPackage, ("prysm", address(evil))));
+        assertEq(_admin("prysm"), admin);
+        _checkRoles();
+    }
+
+    /// Every state-changing entry point refuses re-entry from the mint callback.
+    function test_reentrancy_everyEntryPointLocked() public {
+        _withHistory();
+        ReentrantAdmin evil = new ReentrantAdmin();
+        vm.prank(nsAdmin);
+        ctl.setNamespaceAdmin(address(evil), true);
+        VersionInput[] memory batch = new VersionInput[](0);
+        bytes[14] memory reentries = [
+            abi.encodeCall(ctl.setNamespaceAdmin, (stranger, true)),
+            abi.encodeCall(ctl.setOpenAdding, (true)),
+            abi.encodeCall(ctl.setNamespaceText, ("k", "v")),
+            abi.encodeCall(ctl.createPackage, ("geth", admin, new address[](0))),
+            abi.encodeCall(ctl.addPublisher, ("evil", stranger)),
+            abi.encodeCall(ctl.removePublisher, ("evil", stranger)),
+            abi.encodeCall(ctl.recoverPackage, ("prysm", newAdmin)),
+            abi.encodeCall(ctl.emancipate, ("evil")),
+            abi.encodeCall(ctl.publish, ("prysm", "9.9.9", CH3)),
+            abi.encodeCall(ctl.publishBatch, ("prysm", batch)),
+            abi.encodeCall(ctl.setTag, ("prysm", "latest", "1.0.0")),
+            abi.encodeCall(ctl.setText, ("prysm", "k", "v")),
+            abi.encodeCall(ctl.setVersionText, ("prysm", "1.0.0", "k", "v")),
+            abi.encodeCall(ctl.setTagText, ("prysm", "latest", "k", "v"))
+        ];
+        for (uint256 i; i < reentries.length; i++) {
+            evil.arm(address(ctl), reentries[i]);
+            vm.expectRevert(ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
+            evil.exec(address(ctl), abi.encodeCall(ctl.createPackage, ("evil", address(evil), new address[](0))));
+        }
+        _checkRoles();
     }
 }

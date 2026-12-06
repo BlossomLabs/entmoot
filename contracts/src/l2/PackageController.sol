@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
+pragma solidity ^0.8.24;
 
+import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {NameCoder} from "@ens/contracts/utils/NameCoder.sol";
 import {LibLabel} from "@ensv2/utils/LibLabel.sol";
 import {PermissionedRegistry} from "@ensv2/registry/PermissionedRegistry.sol";
@@ -32,7 +33,10 @@ struct VersionInput {
 /// resource on recovery.)
 ///
 /// Records are keyed by namehash(label(s) . baseName).
-contract PackageController {
+///
+/// Every state-changing entry point is `nonReentrant`: registry.register mints the ERC-1155 token and calls
+/// the receiver, which must not be able to re-enter the controller mid-action.
+contract PackageController is ReentrancyGuardTransient {
     uint64 internal constant NEVER_EXPIRES = type(uint64).max;
     uint256 internal constant NAMESPACE_ROOT_ROLES = RegistryRolesLib.ROLE_REGISTRAR | RegistryRolesLib.ROLE_UNREGISTER;
     uint256 internal constant VERSIONS_ROOT_ROLES = RegistryRolesLib.ROLE_REGISTRAR;
@@ -111,7 +115,7 @@ contract PackageController {
 
     /// @notice Adds or removes a namespace admin. The last one can't be removed: hand over by adding the
     /// new admin first, then removing the old one.
-    function setNamespaceAdmin(address account, bool enabled) external onlyNamespaceAdmin {
+    function setNamespaceAdmin(address account, bool enabled) external nonReentrant onlyNamespaceAdmin {
         if (account == address(0)) revert ZeroAddress();
         _setNamespaceAdmin(account, enabled);
     }
@@ -129,12 +133,12 @@ contract PackageController {
         emit NamespaceAdminSet(account, enabled);
     }
 
-    function setOpenAdding(bool open) external onlyNamespaceAdmin {
+    function setOpenAdding(bool open) external nonReentrant onlyNamespaceAdmin {
         openAdding = open;
         emit OpenAddingSet(open);
     }
 
-    function setNamespaceText(string calldata key, string calldata value) external onlyNamespaceAdmin {
+    function setNamespaceText(string calldata key, string calldata value) external nonReentrant onlyNamespaceAdmin {
         namespaceResolver.setText(baseNode, key, value);
     }
 
@@ -142,7 +146,7 @@ contract PackageController {
 
     /// @notice Registers `name` to `admin` with a fresh versions registry and resolver. The token carries
     /// only the transfer role, so nobody can repoint the package's versions.
-    function createPackage(string calldata name, address admin, address[] calldata publishers) external {
+    function createPackage(string calldata name, address admin, address[] calldata publishers) external nonReentrant {
         if (!openAdding && !isNamespaceAdmin[msg.sender]) revert NotNamespaceAdmin();
         PackageLabels.checkPackageName(name);
         if (admin == address(0)) revert ZeroAddress();
@@ -162,13 +166,13 @@ contract PackageController {
         registry.register(name, admin, IRegistry(address(versions)), address(res), PACKAGE_TOKEN_ROLES, NEVER_EXPIRES);
     }
 
-    function addPublisher(string calldata pkg, address publisher) external {
+    function addPublisher(string calldata pkg, address publisher) external nonReentrant {
         (bytes32 h, Package storage p) = _package(pkg);
         _onlyAdmin(pkg);
         _setPublisher(pkg, h, p.epoch, publisher, true);
     }
 
-    function removePublisher(string calldata pkg, address publisher) external {
+    function removePublisher(string calldata pkg, address publisher) external nonReentrant {
         (bytes32 h, Package storage p) = _package(pkg);
         _onlyAdmin(pkg);
         _setPublisher(pkg, h, p.epoch, publisher, false);
@@ -177,7 +181,7 @@ contract PackageController {
     /// @notice Namespace admin, only while the package is recoverable. Re-registers the package to
     /// `newAdmin` with the same versions registry and resolver (published versions untouched) and clears
     /// its publishers.
-    function recoverPackage(string calldata pkg, address newAdmin) external onlyNamespaceAdmin {
+    function recoverPackage(string calldata pkg, address newAdmin) external nonReentrant onlyNamespaceAdmin {
         (, Package storage p) = _package(pkg);
         if (!p.recoverable) revert NotRecoverable(pkg);
         if (newAdmin == address(0)) revert ZeroAddress();
@@ -192,7 +196,7 @@ contract PackageController {
     }
 
     /// @notice Package admin. Makes the package unrecoverable, forever.
-    function emancipate(string calldata pkg) external {
+    function emancipate(string calldata pkg) external nonReentrant {
         (, Package storage p) = _package(pkg);
         _onlyAdmin(pkg);
         p.recoverable = false;
@@ -201,13 +205,13 @@ contract PackageController {
 
     // ------------------------------------------------------------------ versions, tags, texts
 
-    function publish(string calldata pkg, string calldata version, bytes calldata contenthash) external {
+    function publish(string calldata pkg, string calldata version, bytes calldata contenthash) external nonReentrant {
         (bytes32 h, Package storage p) = _package(pkg);
         _onlyAdminOrPublisher(pkg, h, p);
         _publish(pkg, p, version, contenthash);
     }
 
-    function publishBatch(string calldata pkg, VersionInput[] calldata versions) external {
+    function publishBatch(string calldata pkg, VersionInput[] calldata versions) external nonReentrant {
         (bytes32 h, Package storage p) = _package(pkg);
         _onlyAdminOrPublisher(pkg, h, p);
         for (uint256 i; i < versions.length; ++i) {
@@ -217,7 +221,7 @@ contract PackageController {
 
     /// @notice Points `tag` at a published version: copies its contenthash and records a `version` text.
     /// `latest` also sets the package name's own contenthash.
-    function setTag(string calldata pkg, string calldata tag, string calldata version) external {
+    function setTag(string calldata pkg, string calldata tag, string calldata version) external nonReentrant {
         (bytes32 h, Package storage p) = _package(pkg);
         _onlyAdminOrPublisher(pkg, h, p);
         PackageLabels.checkTag(tag);
@@ -234,7 +238,7 @@ contract PackageController {
         emit TagSet(pkg, tag, version, msg.sender);
     }
 
-    function setText(string calldata pkg, string calldata key, string calldata value) external {
+    function setText(string calldata pkg, string calldata key, string calldata value) external nonReentrant {
         (bytes32 h, Package storage p) = _package(pkg);
         _onlyAdminOrPublisher(pkg, h, p);
         p.resolver.setText(_child(baseNode, pkg), key, value);
@@ -243,6 +247,7 @@ contract PackageController {
     /// @notice Version texts stay editable (e.g. `security` notices); a version's contenthash never.
     function setVersionText(string calldata pkg, string calldata version, string calldata key, string calldata value)
         external
+        nonReentrant
     {
         (bytes32 h, Package storage p) = _package(pkg);
         _onlyAdminOrPublisher(pkg, h, p);
@@ -254,7 +259,10 @@ contract PackageController {
     }
 
     /// @notice Any key but `version`, which `setTag` maintains.
-    function setTagText(string calldata pkg, string calldata tag, string calldata key, string calldata value) external {
+    function setTagText(string calldata pkg, string calldata tag, string calldata key, string calldata value)
+        external
+        nonReentrant
+    {
         (bytes32 h, Package storage p) = _package(pkg);
         _onlyAdminOrPublisher(pkg, h, p);
         PackageLabels.checkTag(tag);
