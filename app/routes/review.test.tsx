@@ -1,10 +1,10 @@
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { decodePaymentSignatureHeader } from '@x402/core/http';
 import type { ReactNode } from 'react';
 import { type Address, type Hex, keccak256 } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { renderRoutes } from '../../test/app/render';
+import { deferred, renderRoutes } from '../../test/app/render';
 import type { Release } from '../lib/packages';
 import type { ReviewerJson } from '../lib/reviews-api';
 import { polling } from '../lib/x402';
@@ -247,5 +247,97 @@ describe('Request a review', () => {
     open();
     expect(await screen.findByText(/couldn.t verify/i)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Request a review' })).toBeNull();
+  });
+
+  it('after the confirm click only "Waiting for your wallet…" shows until the wallet answers', async () => {
+    const sig = deferred<Hex>();
+    signTypedData.mockImplementationOnce(() => sig.promise);
+    serve((paid) => (paid ? json(202, { jobId: 'job-1' }) : r402()), () => json(200, { status: 'running', releaseHash: RELEASE_HASH }));
+    open();
+    fireEvent.click(await screen.findByRole('button', { name: 'Request a review' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign and pay 1 USDC' }));
+    expect(await screen.findByText('Waiting for your wallet…')).toBeInTheDocument();
+    for (const name of [/sign and pay/i, /cancel/i, /disconnect/i]) expect(screen.queryByRole('button', { name })).toBeNull();
+    sig.resolve(await payer.signTypedData(signTypedData.mock.calls[0][0]));
+    expect(await screen.findByText(/Reviewing/)).toBeInTheDocument();
+  });
+
+  it('a double click on "Request a review" sends one request', async () => {
+    serve(() => r402());
+    open();
+    const b = await screen.findByRole('button', { name: 'Request a review' });
+    act(() => {
+      b.click();
+      b.click();
+    });
+    await screen.findByRole('button', { name: 'Sign and pay 1 USDC' });
+    expect(posts()).toHaveLength(1);
+  });
+});
+
+describe('an earlier signed payment that may still settle', () => {
+  const soon = () => String(Math.floor(Date.now() / 1000) + 300);
+  const NONCE = `0x${'34'.repeat(32)}`;
+  const stored = (state: 'maybe-paid' | 'refused', validBefore = soon()) =>
+    JSON.stringify(
+      state === 'maybe-paid'
+        ? { v: 1, state, endpoint: ENDPOINT, nonce: NONCE, from: payer.address, validBefore }
+        : { v: 1, state, endpoint: ENDPOINT, nonce: NONCE, validBefore, reason: 'the reviewer refused the payment' },
+    );
+
+  it('is still warned about after Check again → wrong chain → Try again', async () => {
+    chainId = 1;
+    localStorage.setItem(KEY, stored('maybe-paid'));
+    serve(() => r402());
+    open();
+    fireEvent.click(await screen.findByRole('button', { name: 'Check again' }));
+    expect(await screen.findByText(/may still settle/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Sign and pay 1 USDC' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
+    await screen.findByRole('button', { name: 'Sign and pay 1 USDC' });
+    expect(screen.getByText(/may still settle/)).toBeInTheDocument();
+    expect(signTypedData).not.toHaveBeenCalled();
+  });
+
+  it('stored after the page was mounted (another tab) is warned about at confirm', async () => {
+    serve(() => r402());
+    open();
+    const b = await screen.findByRole('button', { name: 'Request a review' });
+    localStorage.setItem(KEY, stored('maybe-paid')); // no storage event in this tab
+    fireEvent.click(b);
+    await screen.findByRole('button', { name: 'Sign and pay 1 USDC' });
+    expect(screen.getByText(/may still settle/)).toBeInTheDocument();
+  });
+
+  it('written by another tab shows up here through the storage event', async () => {
+    open();
+    await screen.findByRole('button', { name: 'Request a review' });
+    localStorage.setItem(KEY, stored('maybe-paid'));
+    act(() => {
+      window.dispatchEvent(new StorageEvent('storage', { key: KEY, newValue: localStorage.getItem(KEY) }));
+    });
+    expect(await screen.findByText(/may have gone through/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Request a review' })).toBeNull();
+  });
+
+  it('a refused payment still valid is warned about, and its copy does not promise nothing moved', async () => {
+    localStorage.setItem(KEY, stored('refused'));
+    serve(() => r402());
+    open();
+    expect(await screen.findByText(/refused your signed payment/)).toBeInTheDocument();
+    expect(screen.queryByText(/should not have moved/)).toBeNull();
+    expect(screen.getByText(/can still be used until/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Request again' }));
+    await screen.findByRole('button', { name: 'Sign and pay 1 USDC' });
+    expect(screen.getByText(/may still settle/)).toBeInTheDocument();
+  });
+
+  it('an expired one is not warned about', async () => {
+    localStorage.setItem(KEY, stored('refused', String(Math.floor(Date.now() / 1000) - 10)));
+    serve(() => r402());
+    open();
+    fireEvent.click(await screen.findByRole('button', { name: 'Request again' }));
+    await screen.findByRole('button', { name: 'Sign and pay 1 USDC' });
+    expect(screen.queryByText(/may still settle/)).toBeNull();
   });
 });

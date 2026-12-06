@@ -2,7 +2,7 @@
 // USDC on Arbitrum One through an EIP-3009 `transferWithAuthorization` signed in the connected wallet. The client is
 // hand-built (viem typed data through the wallet), mirroring the copy bot's checks (mirror/review.ts):
 //   before signing — v2 only (v1 and `maxAmountRequired` refused), `exact`, eip155:42161, the deployment's USDC with
-//                    EIP-3009, the known payee if there is one, a validity of 1..600 s, an amount within the
+//                    EIP-3009 and its own EIP-712 domain ("USD Coin" v2, pinned, not taken from the reviewer), the known payee if there is one, a validity of 1..600 s, an amount within the
 //                    shown maximum, bound to this release (`extra.releaseHash`); then the user confirms the price;
 //                    a wallet on another chain is asked to switch and nothing is signed;
 //   after signing  — the authorization's from/to/value/validBefore/nonce and the signer are re-checked; any
@@ -17,6 +17,8 @@ export const NETWORK = 'eip155:42161';
 export const MAX_TIMEOUT_SECONDS = 600;
 /** The most this app signs for one review (USDC, 6 decimals): shown next to the price. */
 export const MAX_PRICE = 2_000_000n;
+/** The EIP-712 domain of native USDC on Arbitrum One (FiatTokenV2_2): requirements naming another are refused. */
+export const USDC_DOMAIN = { name: 'USD Coin', version: '2' } as const;
 /** How long a request carrying a signed payment may take before it counts as unanswered. */
 const PAID_TIMEOUT_MS = 120_000;
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -48,13 +50,20 @@ export type Wallet = {
   switchChain(chainId: number): Promise<void>;
 };
 
-export type PaymentPolicy = { usdc: Address; maxAmount: bigint; /** The reviewer's payee when known from config. */ payTo?: Address };
+export type PaymentPolicy = {
+  usdc: Address;
+  maxAmount: bigint;
+  /** The reviewer's payee when known from config. */
+  payTo?: Address;
+  /** The token's EIP-712 name and version (default USDC_DOMAIN). */
+  domain?: { name: string; version: string };
+};
 /** What the user confirms before anything is signed. */
 export type Price = { amount: bigint; payTo: Address; asset: Address; maxTimeoutSeconds: number };
 /** The EIP-3009 authorization as sent (decimal strings). */
 export type Authorization = { from: Address; to: Address; value: string; validAfter: string; validBefore: string; nonce: Hex };
 export type Attestation = { releaseHash: Hex; agentId: string; verdict: 'pass' | 'problems'; timestamp: number; reportURI: string };
-export type ReviewAnswer = { kind: 'attested'; attestation: Attestation } | { kind: 'job'; jobId: string; paid: boolean };
+export type ReviewAnswer = { kind: 'attested'; attestation: Attestation } | { kind: 'job'; jobId: string; paid: boolean; /** Settlement tx from PAYMENT-RESPONSE. */ transaction?: Hex };
 export type JobStatus = {
   status: 'queued' | 'running' | 'done' | 'failed';
   releaseHash: Hex;
@@ -158,7 +167,8 @@ function refusal(r: Record<string, unknown>, policy: PaymentPolicy, releaseHash:
   if (!obj(extra)) return 'the requirements carry no EIP-712 domain';
   if (typeof extra.releaseHash !== 'string' || extra.releaseHash.toLowerCase() !== releaseHash.toLowerCase()) return 'the payment is not bound to this release';
   if (extra.assetTransferMethod !== undefined && extra.assetTransferMethod !== 'eip3009') return 'only EIP-3009 transfers are signed';
-  if (typeof extra.name !== 'string' || typeof extra.version !== 'string' || !extra.name || !extra.version) return 'the requirements carry no EIP-712 domain';
+  const domain = policy.domain ?? USDC_DOMAIN;
+  if (extra.name !== domain.name || extra.version !== domain.version) return `the EIP-712 domain is not ${domain.name} version ${domain.version}`;
   return undefined;
 }
 
@@ -177,6 +187,18 @@ function paymentRequired(res: Response, body: unknown): Record<string, unknown> 
   if (required.x402Version !== 2) throw new PaymentRefused(`x402 version ${String(required.x402Version)} is not supported (version 2 only)`);
   if (!Array.isArray(required.accepts) || required.accepts.length === 0) throw new PaymentRefused('the reviewer offered no way to pay');
   return required;
+}
+
+/** The settlement transaction from a PAYMENT-RESPONSE header, if it is a well-formed tx hash. */
+function settlementTx(res: Response): Hex | undefined {
+  const header = res.headers.get('payment-response');
+  if (!header) return undefined;
+  try {
+    const r = base64Json(header);
+    return obj(r) && typeof r.transaction === 'string' && HASH.test(r.transaction) ? (r.transaction as Hex) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function nonce(): Hex {
@@ -215,6 +237,7 @@ export type PayOptions = {
   signal?: AbortSignal;
 };
 
+// AbortSignal.any needs Safari 17.4+ / Chrome 116+ / Firefox 124+ (the app's browser floor).
 const timeout = (ms: number, signal?: AbortSignal) => (signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms));
 
 /**
@@ -254,7 +277,7 @@ export async function payForReview(endpoint: string, body: { contenthash: Hex },
     reasons.push(why);
   }
   if (!req) throw new PaymentRefused(`refusing to sign: ${reasons.join('; ') || 'no payment offered'}`);
-  const extra = req.extra as { name: string; version: string };
+  const domain = o.policy.domain ?? USDC_DOMAIN;
   const price: Price = { amount: BigInt(req.amount as string), payTo: getAddress(req.payTo as string), asset: getAddress(req.asset as string), maxTimeoutSeconds: req.maxTimeoutSeconds as number };
 
   if (!(await o.confirm(price))) throw new Cancelled('payment not confirmed');
@@ -280,7 +303,7 @@ export async function payForReview(endpoint: string, body: { contenthash: Hex },
     nonce: nonce(),
   };
   const td: TypedDataToSign = {
-    domain: { name: extra.name, version: extra.version, chainId: ARBITRUM_ONE, verifyingContract: getAddress(o.policy.usdc) },
+    domain: { name: domain.name, version: domain.version, chainId: ARBITRUM_ONE, verifyingContract: getAddress(o.policy.usdc) },
     types: AUTHORIZATION_TYPES,
     primaryType: 'TransferWithAuthorization',
     message: {
@@ -305,25 +328,26 @@ export async function payForReview(endpoint: string, body: { contenthash: Hex },
     throw new MaybePaid('the reviewer did not answer the paid request', authorization);
   }
   const answer = await readJson(paid);
+  const settled = settlementTx(paid);
   if (paid.status === 202) {
     try {
-      return { kind: 'job', jobId: jobId(answer), paid: true };
+      return { kind: 'job', jobId: jobId(answer), paid: true, ...(settled ? { transaction: settled } : {}) };
     } catch {
-      throw new MaybePaid('the reviewer accepted the payment without a valid job id', authorization, 202);
+      throw new MaybePaid('the reviewer accepted the payment without a valid job id', authorization, 202, settled);
     }
   }
   if (paid.status === 200) {
     try {
       return { kind: 'attested', attestation: parseAttestation(obj(answer) ? answer.attestation : undefined, releaseHash) };
     } catch {
-      throw new MaybePaid('the reviewer answered the paid request with something that is not an attestation', authorization, 200);
+      throw new MaybePaid('the reviewer answered the paid request with something that is not an attestation', authorization, 200, settled);
     }
   }
   if (paid.status === 402) {
     const why = obj(answer) && typeof answer.error === 'string' ? answer.error : undefined;
     throw new PaymentRejected(`the reviewer refused the payment${why ? `: ${text(why, '')}` : ''}`, authorization);
   }
-  const tx = obj(answer) && typeof answer.transaction === 'string' && HASH.test(answer.transaction) ? (answer.transaction as Hex) : undefined;
+  const tx = obj(answer) && typeof answer.transaction === 'string' && HASH.test(answer.transaction) ? (answer.transaction as Hex) : settled;
   throw new MaybePaid(text(obj(answer) ? answer.message : undefined, `the reviewer answered HTTP ${paid.status}`), authorization, paid.status, tx);
 }
 

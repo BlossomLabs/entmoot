@@ -7,7 +7,7 @@ import type { Hex } from 'viem';
 import type { Authorization, JobStatus } from './x402';
 
 export type StoredJob =
-  | { v: 1; state: 'job'; endpoint: string; jobId: string; paid: boolean; last?: JobStatus }
+  | { v: 1; state: 'job'; endpoint: string; jobId: string; paid: boolean; transaction?: Hex; last?: JobStatus }
   | { v: 1; state: 'maybe-paid'; endpoint: string; nonce: Hex; from: string; validBefore: string; status?: number; transaction?: Hex }
   | { v: 1; state: 'refused'; endpoint: string; nonce: Hex; validBefore: string; reason: string };
 
@@ -41,9 +41,15 @@ export function loadJob(agentId: string, contenthash: Hex): StoredJob | undefine
     return undefined;
   }
   if (!x || x.v !== 1 || !httpUrl(x.endpoint)) return undefined;
+  if (x.transaction !== undefined && !(typeof x.transaction === 'string' && HASH.test(x.transaction))) delete x.transaction;
   if (x.state === 'job' && typeof x.jobId === 'string' && x.jobId) return x;
   if ((x.state === 'maybe-paid' || x.state === 'refused') && HASH.test(x.nonce)) return x;
   return undefined;
+}
+
+/** A stored signed payment (maybe paid, or refused) whose authorization can still be used at `nowSec`. */
+export function liveAuthorization(job: StoredJob | undefined, nowSec = Math.floor(Date.now() / 1000)): Extract<StoredJob, { state: 'maybe-paid' | 'refused' }> | undefined {
+  return job && job.state !== 'job' && /^\d+$/.test(job.validBefore) && Number(job.validBefore) > nowSec ? job : undefined;
 }
 
 export function saveJob(agentId: string, contenthash: Hex, job: StoredJob): void {

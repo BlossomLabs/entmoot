@@ -16,7 +16,7 @@ import { Verdict, reviewersQuery, reviewsQuery } from '../components/reviews/Rev
 import { fallbackReviewer } from '../config';
 import { deployment } from '../lib/deployments';
 import { type Ns, isNs } from '../lib/index-api';
-import { type StoredJob, clearJob, loadJob, maybePaid, saveJob } from '../lib/jobs';
+import { type StoredJob, clearJob, jobKey, liveAuthorization, loadJob, maybePaid, saveJob } from '../lib/jobs';
 import { type ReleaseKind, resolveRelease, versionName } from '../lib/packages';
 import { type ReviewJson, type ReviewerJson, isHttpUrl, isoDay, reportHref, reviewerName } from '../lib/reviews-api';
 import { WalletProvider, type WalletState, useWallet } from '../lib/wallet';
@@ -229,16 +229,17 @@ type Phase =
   | { k: 'idle' }
   | { k: 'asking' }
   | { k: 'confirm'; price: Price; earlier?: Stored }
+  | { k: 'signing' }
   | { k: 'sending' }
   | { k: 'attested'; attestation: Attestation }
-  | { k: 'job'; jobId: string; endpoint: string; paid: boolean; last?: JobStatus }
+  | { k: 'job'; jobId: string; endpoint: string; paid: boolean; transaction?: Hex; last?: JobStatus }
   | { k: 'stored'; job: Stored }
   | { k: 'error'; message: string };
 
 function initial(agentId: string, contenthash: Hex): Phase {
   const s = loadJob(agentId, contenthash);
   if (!s) return { k: 'idle' };
-  if (s.state === 'job') return { k: 'job', jobId: s.jobId, endpoint: s.endpoint, paid: s.paid, last: s.last };
+  if (s.state === 'job') return { k: 'job', jobId: s.jobId, endpoint: s.endpoint, paid: s.paid, transaction: s.transaction, last: s.last };
   return { k: 'stored', job: s };
 }
 
@@ -246,13 +247,29 @@ function ReviewerPanel({ c, contenthash, hint }: { c: Ready; contenthash: Hex; h
   const w = useWallet();
   const [phase, setPhase] = useState<Phase>(() => initial(c.agentId, contenthash));
   const answer = useRef<(ok: boolean) => void>(undefined);
+  /** A request is running (asking, confirming, signing or sending): a second click does nothing. */
+  const busy = useRef(false);
   const releaseHash = keccak256(contenthash);
 
+  // Another tab may pay or poll for the same reviewer and release: follow what it stores unless a request runs here.
+  useEffect(() => {
+    const key = jobKey(c.agentId, contenthash);
+    const onStorage = (e: StorageEvent) => {
+      if ((e.key === key || e.key === null) && !busy.current) setPhase(initial(c.agentId, contenthash));
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [c.agentId, contenthash]);
+
   async function request() {
+    if (busy.current) return;
     const token = usdcAddress();
     if (!token) return setPhase({ k: 'error', message: "This build has no USDC address for Arbitrum One, so it can't pay." });
-    const before = phase;
-    const earlier = before.k === 'stored' ? before.job : undefined;
+    busy.current = true;
+    // From storage, not from this render: another tab, or an error since, may have left a signed payment behind.
+    const stored = loadJob(c.agentId, contenthash);
+    const pending = stored && stored.state !== 'job' ? stored : undefined;
+    const earlier = liveAuthorization(stored);
     setPhase({ k: 'asking' });
     try {
       const r = await payForReview(c.endpoint, { contenthash }, w.wallet, {
@@ -272,8 +289,9 @@ function ReviewerPanel({ c, contenthash, hint }: { c: Ready; contenthash: Hex; h
         clearJob(c.agentId, contenthash);
         setPhase({ k: 'attested', attestation: r.attestation });
       } else {
-        saveJob(c.agentId, contenthash, { v: 1, state: 'job', endpoint: c.endpoint, jobId: r.jobId, paid: r.paid });
-        setPhase({ k: 'job', jobId: r.jobId, endpoint: c.endpoint, paid: r.paid });
+        const tx = r.transaction ? { transaction: r.transaction } : {};
+        saveJob(c.agentId, contenthash, { v: 1, state: 'job', endpoint: c.endpoint, jobId: r.jobId, paid: r.paid, ...tx });
+        setPhase({ k: 'job', jobId: r.jobId, endpoint: c.endpoint, paid: r.paid, ...tx });
       }
     } catch (e) {
       if (e instanceof MaybePaid) {
@@ -285,12 +303,13 @@ function ReviewerPanel({ c, contenthash, hint }: { c: Ready; contenthash: Hex; h
         saveJob(c.agentId, contenthash, job);
         setPhase({ k: 'stored', job });
       } else if (e instanceof Cancelled) {
-        setPhase(earlier ? { k: 'stored', job: earlier } : { k: 'idle' });
+        setPhase(pending ? { k: 'stored', job: pending } : { k: 'idle' });
       } else {
         setPhase({ k: 'error', message: message(e) });
       }
     } finally {
       answer.current = undefined;
+      busy.current = false;
     }
   }
 
@@ -301,14 +320,15 @@ function ReviewerPanel({ c, contenthash, hint }: { c: Ready; contenthash: Hex; h
   const finished = job?.last?.status === 'done' || job?.last?.status === 'failed';
   useEffect(() => {
     if (!job || finished) return;
-    const { jobId, endpoint, paid } = job;
+    const { jobId, endpoint, paid, transaction } = job;
+    const tx = transaction ? { transaction } : {};
     const ctl = new AbortController();
     setPollError(undefined);
     (async () => {
       try {
         for await (const s of watchJob(endpoint, jobId, { signal: ctl.signal, releaseHash })) {
-          saveJob(c.agentId, contenthash, { v: 1, state: 'job', endpoint, jobId, paid, last: s });
-          setPhase({ k: 'job', jobId, endpoint, paid, last: s });
+          saveJob(c.agentId, contenthash, { v: 1, state: 'job', endpoint, jobId, paid, ...tx, last: s });
+          setPhase({ k: 'job', jobId, endpoint, paid, ...tx, last: s });
         }
       } catch (e) {
         if (!ctl.signal.aborted) setPollError(message(e));
@@ -350,12 +370,23 @@ function ReviewerPanel({ c, contenthash, hint }: { c: Ready; contenthash: Hex; h
           </p>
         </div>
       )}
-      {(phase.k === 'asking' || phase.k === 'sending') && (
+      {(phase.k === 'asking' || phase.k === 'signing' || phase.k === 'sending') && (
         <p role="status" className="m-0 text-muted">
-          {phase.k === 'asking' ? 'Asking the reviewer…' : 'Sending the signed payment…'}
+          {phase.k === 'asking' ? 'Asking the reviewer…' : phase.k === 'signing' ? 'Waiting for your wallet…' : 'Sending the signed payment…'}
         </p>
       )}
-      {phase.k === 'confirm' && <Confirm phase={phase} c={c} w={w} answer={(yes) => answer.current?.(yes)} />}
+      {phase.k === 'confirm' && (
+        <Confirm
+          phase={phase}
+          c={c}
+          w={w}
+          answer={(yes) => {
+            // after the click nothing on this panel can be clicked again until the wallet answers
+            if (yes) setPhase({ k: 'signing' });
+            answer.current?.(yes);
+          }}
+        />
+      )}
       {phase.k === 'error' && (
         <div className="flex flex-wrap items-center gap-3">
           <p role="alert" className="m-0 text-[#B42318] dark:text-[#FF9C94]">
@@ -456,10 +487,11 @@ function Confirm({ phase, c, w, answer }: { phase: Extract<Phase, { k: 'confirm'
   return (
     <div className="flex flex-col gap-3 rounded-xl border border-primary p-4">
       <strong className="text-lg">Pay {usdc(price.amount)} on Arbitrum One</strong>
-      {earlier?.state === 'maybe-paid' && (
+      {earlier && (
         <p className="m-0 rounded-lg bg-[#FFF6DE] p-3 text-sm text-[#002C41]">
-          Your earlier payment (nonce <code className="break-all font-mono">{earlier.nonce}</code>) may still settle until {at(earlier.validBefore)}. Paying again
-          could charge you twice; waiting until then is safer.
+          Your earlier signed payment (nonce <code className="break-all font-mono">{earlier.nonce}</code>
+          {earlier.state === 'refused' ? ', refused by the reviewer' : ''}) may still settle until {at(earlier.validBefore)}. Paying again could charge you
+          twice; waiting until then is safer.
         </p>
       )}
       <dl className="m-0 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
@@ -505,6 +537,14 @@ function JobView({ phase, pollError, retry }: { phase: Extract<Phase, { k: 'job'
       <span className="text-xs">
         Job <code className="font-mono">{phase.jobId}</code>
         {phase.paid ? ' · paid' : ''}
+        {phase.transaction && (
+          <>
+            {' · '}
+            <a href={`https://arbiscan.io/tx/${phase.transaction}`} target="_blank" rel="noopener noreferrer">
+              Payment transaction
+            </a>
+          </>
+        )}
       </span>
       {s?.status === 'done' && (
         <span className="flex flex-wrap gap-3 text-sm">
@@ -548,7 +588,10 @@ function StoredView({ job, retry }: { job: Stored; retry: () => void }) {
         <>
           <strong>The reviewer refused your signed payment.</strong>
           <span>
-            {job.reason}. It should not have moved any USDC; the authorization expires at {at(job.validBefore)}.
+            {job.reason}. An honest reviewer moves nothing after refusing,{' '}
+            {liveAuthorization(job)
+              ? `but your signed authorization can still be used until ${at(job.validBefore)}.`
+              : `and your signed authorization expired at ${at(job.validBefore)}, so it can no longer be used.`}
           </span>
         </>
       )}

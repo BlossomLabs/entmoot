@@ -101,6 +101,8 @@ describe('payForReview: before signing', () => {
     ['a validity over 600 s', { maxTimeoutSeconds: 601 }],
     ['a fractional validity', { maxTimeoutSeconds: 1.5 }],
     ['another release', { extra: { name: 'USD Coin', version: '2', releaseHash: keccak256('0x01') } }],
+    ['a USDC domain name other than native USDC', { extra: { name: 'USD Coin (fake)', version: '2', releaseHash: RELEASE_HASH } }],
+    ['a USDC domain version other than native USDC', { extra: { name: 'USD Coin', version: '1', releaseHash: RELEASE_HASH } }],
     ['a permit2 transfer', { extra: { name: 'USD Coin', version: '2', releaseHash: RELEASE_HASH, assetTransferMethod: 'permit2' } }],
   ])('refuses %s before any signature', async (_what, over) => {
     const f = reviewer(r402(required([requirement(over)])));
@@ -198,6 +200,24 @@ describe('payForReview: signing and after', () => {
     // recorded before it was sent
     expect(onSigned).toHaveBeenCalledWith(expect.objectContaining({ nonce: a.nonce, from: payer.address, validBefore: String(NOW + 300) }));
     expect(onSigned.mock.invocationCallOrder[0]).toBeLessThan(f.mock.invocationCallOrder[1]);
+  });
+
+  it('reads the settlement transaction from PAYMENT-RESPONSE; a malformed one is ignored', async () => {
+    const tx = `0x${'ab'.repeat(32)}`;
+    const ok = reviewer(r402(required([requirement()])), () => json(202, { jobId: 'job-1' }, { 'PAYMENT-RESPONSE': b64({ success: true, transaction: tx, network: 'eip155:42161', payer: payer.address }) }));
+    expect(await payForReview(ENDPOINT, { contenthash: CH }, wallet().w, opts(ok))).toEqual({ kind: 'job', jobId: 'job-1', paid: true, transaction: tx });
+    const bad = reviewer(r402(required([requirement()])), () => json(202, { jobId: 'job-1' }, { 'PAYMENT-RESPONSE': b64({ success: true, transaction: 'javascript:alert(1)' }) }));
+    expect(await payForReview(ENDPOINT, { contenthash: CH }, wallet().w, opts(bad))).toEqual({ kind: 'job', jobId: 'job-1', paid: true });
+    const junk = reviewer(r402(required([requirement()])), () => json(202, { jobId: 'job-1' }, { 'PAYMENT-RESPONSE': '%%%' }));
+    expect(await payForReview(ENDPOINT, { contenthash: CH }, wallet().w, opts(junk))).toEqual({ kind: 'job', jobId: 'job-1', paid: true });
+  });
+
+  it('a maybe-paid answer carries the PAYMENT-RESPONSE transaction when the body has none', async () => {
+    const tx = `0x${'ac'.repeat(32)}`;
+    const f = reviewer(r402(required([requirement()])), () => json(500, { message: 'internal error' }, { 'PAYMENT-RESPONSE': b64({ success: true, transaction: tx }) }));
+    const err = await payForReview(ENDPOINT, { contenthash: CH }, wallet().w, opts(f)).catch((e) => e);
+    expect(err).toBeInstanceOf(MaybePaid);
+    expect(err.transaction).toBe(tx);
   });
 
   it('drops a signature made by another account unsent', async () => {

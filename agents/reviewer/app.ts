@@ -31,6 +31,23 @@ export function assertFacilitatorSupportsNetwork(x402: x402ResourceServer): void
 /** The hosted Entmoot web app: the one browser origin allowed to call the service (ENTMOOT_ORIGIN overrides it). */
 export const DEFAULT_ENTMOOT_ORIGIN = 'https://unruggable-durin.blossom.deno.net';
 
+/**
+ * The CORS origin from ENTMOOT_ORIGIN (default DEFAULT_ENTMOOT_ORIGIN). It must be exactly an http(s) origin (scheme,
+ * lower-case host, optional port; no path or trailing slash), or the service refuses to start.
+ */
+export function entmootOrigin(value: string | undefined): string {
+  if (value === undefined) return DEFAULT_ENTMOOT_ORIGIN;
+  let u: URL | undefined;
+  try {
+    u = new URL(value);
+  } catch {
+    u = undefined;
+  }
+  if (!u || (u.protocol !== 'https:' && u.protocol !== 'http:') || u.origin !== value)
+    throw new Error(`ENTMOOT_ORIGIN must be an http(s) origin such as ${DEFAULT_ENTMOOT_ORIGIN} (no path or trailing slash)`);
+  return value;
+}
+
 export const USDC: Address = '0xaf88d065e77c8cC2239327C5EDb3A432268e5831';
 
 export type AppConfig = {
@@ -94,7 +111,7 @@ export function createApp(cfg: AppConfig) {
   const app = new Hono();
   // CORS for the Entmoot origin only: it may send the x402 payment header (v2 PAYMENT-SIGNATURE, v1 X-PAYMENT) and
   // read the x402 answer headers. Other origins get no CORS headers at all, so browsers keep them out.
-  const origin = cfg.entmootOrigin ?? DEFAULT_ENTMOOT_ORIGIN;
+  const origin = entmootOrigin(cfg.entmootOrigin);
   const entmootCors = cors({
     origin,
     allowMethods: ['GET', 'POST', 'OPTIONS'],
