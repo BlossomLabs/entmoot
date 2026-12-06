@@ -1,14 +1,14 @@
-// One mirror pass: APM (mainnet) -> Arbitrum registries. Shared by cli.ts and main.ts.
-import { type Address, type Client, type Hex, createPublicClient, createWalletClient, getAddress, http, isAddress, keccak256, parseAbi, stringToBytes } from 'viem';
+// One mirror pass: APM (mainnet) -> the Arbitrum PackageControllers. Shared by cli.ts, fork.ts and main.ts.
+import { type Address, type Client, type Hex, createPublicClient, createWalletClient, getAddress, http, isAddress } from 'viem';
 import { readContract } from 'viem/actions';
 import { privateKeyToAccount } from 'viem/accounts';
 import { arbitrum, mainnet } from 'viem/chains';
 import { redact } from '../gateway/app.ts';
 import { readApm } from './apm.ts';
-import { readArbState, type Registries } from './arb.ts';
+import { CONTROLLER_ABI, multicall_, readArbState } from './arb.ts';
 import { type TxStat, execute, verify } from './execute.ts';
 import { planSync } from './plan.ts';
-import type { Action, ApmPackage, Skip } from './types.ts';
+import type { Action, ApmPackage, Controllers, Skip } from './types.ts';
 
 export type Env = (key: string) => string | undefined;
 export const DEFAULT_CHUNK = 64;
@@ -19,14 +19,14 @@ export const need = (env: Env, k: string): string => {
   if (!v) throw new Error(`missing env ${k}`);
   return v;
 };
-export const registriesFromEnv = (env: Env): Registries => ({
-  dnp: need(env, 'REGISTRY_DNP') as Address,
-  public: need(env, 'REGISTRY_PUBLIC') as Address,
+export const controllersFromEnv = (env: Env): Controllers => ({
+  dnp: need(env, 'PACKAGE_CONTROLLER_DNP') as Address,
+  public: need(env, 'PACKAGE_CONTROLLER_PUBLIC') as Address,
 });
 
 /**
- * MIRROR_ADMIN: the Blossom Safe that becomes DEFAULT_ADMIN_ROLE of every mirrored repo (spec §7.3).
- * Required, a valid address, and never the mirror key itself (the bot holds only ADD_PACKAGE/CREATE_VERSION).
+ * MIRROR_ADMIN: the Blossom Safe that becomes the package admin (token owner) of every mirrored package.
+ * Required, a valid address, and never the mirror key itself (the bot is only each package's publisher).
  */
 export function mirrorAdmin(env: Env): Address {
   const v = need(env, 'MIRROR_ADMIN');
@@ -38,13 +38,13 @@ export function mirrorAdmin(env: Env): Address {
   } catch {
     throw new Error('refused: MIRROR_KEY is not a valid private key');
   }
-  if (admin === key) throw new Error('refused: MIRROR_ADMIN must not be the MIRROR_KEY address (the bot must not admin repos)');
+  if (admin === key) throw new Error('refused: MIRROR_ADMIN must not be the MIRROR_KEY address (the bot must not admin packages)');
   return admin;
 }
 
 /** Shared guard for anything that broadcasts from the CLI (`sync`, `import --live`). */
 export function assertLiveAllowed(env: Env, yes: boolean): void {
-  const keys = ['MIRROR_KEY', 'MIRROR_ADMIN', 'REGISTRY_DNP', 'REGISTRY_PUBLIC'];
+  const keys = ['MIRROR_KEY', 'MIRROR_ADMIN', 'PACKAGE_CONTROLLER_DNP', 'PACKAGE_CONTROLLER_PUBLIC'];
   const missing = keys.filter((k) => !env(k));
   if (!yes || missing.length) {
     throw new Error(`refused to broadcast: needs --yes and env ${keys.join(', ')}${missing.length ? ` (missing: ${missing.join(', ')})` : ''}`);
@@ -52,24 +52,40 @@ export function assertLiveAllowed(env: Env, yes: boolean): void {
   mirrorAdmin(env);
 }
 
-const ACL_ABI = parseAbi(['function hasRole(bytes32 role, address account) view returns (bool)']);
-const DEFAULT_ADMIN_ROLE: Hex = `0x${'00'.repeat(32)}`;
-const ADD_PACKAGE_ROLE = keccak256(stringToBytes('ADD_PACKAGE_ROLE'));
+/**
+ * On-chain pre-flight before any write, on both PackageControllers: `admin` (MIRROR_ADMIN) is a namespace
+ * admin, and `publisher` (the key) can create packages (a namespace admin, or adding is open). Throws
+ * listing every failed check.
+ */
+export async function preflight(client: Client, controllers: Controllers, admin: Address, publisher: Address): Promise<void> {
+  const read = (ns: keyof Controllers, functionName: 'isNamespaceAdmin' | 'openAdding', args: readonly Address[] = []) =>
+    readContract(client, { address: controllers[ns], abi: CONTROLLER_ABI, functionName, args } as any) as Promise<boolean>;
+  const missing: string[] = [];
+  for (const ns of ['dnp', 'public'] as const) {
+    const where = `PACKAGE_CONTROLLER_${ns.toUpperCase()}`;
+    const [adminOk, keyAdmin, open] = await Promise.all([read(ns, 'isNamespaceAdmin', [admin]), read(ns, 'isNamespaceAdmin', [publisher]), read(ns, 'openAdding')]);
+    if (!adminOk) missing.push(`MIRROR_ADMIN ${admin} is not a namespace admin of ${where}`);
+    if (!keyAdmin && !open) missing.push(`MIRROR_KEY ${publisher} cannot create packages on ${where} (not a namespace admin, adding not open)`);
+  }
+  if (missing.length) throw new Error(`refused to broadcast: pre-flight failed: ${missing.join('; ')}`);
+}
 
 /**
- * On-chain pre-flight before any write: `admin` holds DEFAULT_ADMIN_ROLE and `publisher` (the key) holds
- * ADD_PACKAGE_ROLE on both registries. Throws listing every missing role.
+ * Pre-flight per package, after planning: every append/tag action targets a package the key publishes
+ * (packages created in this pass get the key as publisher). Throws listing every package it can't write.
  */
-export async function preflight(client: Client, registries: Registries, admin: Address, publisher: Address): Promise<void> {
-  const checks = (['dnp', 'public'] as const).flatMap((ns) => [
-    { ns, role: 'DEFAULT_ADMIN_ROLE', id: DEFAULT_ADMIN_ROLE, who: 'MIRROR_ADMIN', account: admin },
-    { ns, role: 'ADD_PACKAGE_ROLE', id: ADD_PACKAGE_ROLE, who: 'MIRROR_KEY', account: publisher },
-  ]);
-  const ok = await Promise.all(
-    checks.map((c) => readContract(client, { address: registries[c.ns], abi: ACL_ABI, functionName: 'hasRole', args: [c.id, c.account] })),
+export async function checkPublishers(client: Client, controllers: Controllers, actions: Action[], publisher: Address): Promise<void> {
+  const created = new Set(actions.filter((a) => a.kind === 'create').map((a) => `${a.ns}/${a.name}`));
+  const keys = [...new Set(actions.filter((a) => a.kind !== 'create').map((a) => `${a.ns}/${a.name}`))].filter((k) => !created.has(k));
+  const ok = await multicall_(
+    client,
+    keys.map((k) => {
+      const [ns, name] = k.split('/') as [keyof Controllers, string];
+      return { address: controllers[ns], abi: CONTROLLER_ABI, functionName: 'isPublisher', args: [name, publisher] } as const;
+    }),
   );
-  const missing = checks.filter((_, i) => !ok[i]).map((c) => `${c.who} ${c.account} lacks ${c.role} on REGISTRY_${c.ns.toUpperCase()}`);
-  if (missing.length) throw new Error(`refused to broadcast: pre-flight failed: ${missing.join('; ')}`);
+  const missing = keys.filter((_, i) => !ok[i]);
+  if (missing.length) throw new Error(`refused to broadcast: MIRROR_KEY ${publisher} is not a publisher of ${missing.join(', ')}`);
 }
 
 export const mainnetClient = (env: Env) => createPublicClient({ chain: mainnet, transport: http(need(env, 'RPC_URL_MAINNET')) });
@@ -112,15 +128,18 @@ export async function syncPass(opts: {
   mainnet: Client;
   arb: Client;
   wallet: Parameters<typeof execute>[0];
-  registries: Registries;
+  controllers: Controllers;
   admin: Address;
   publisher: Address;
   chunk: number;
+  /** Restrict APM to these package names (tests). */
+  only?: string[];
 }) {
-  const { packages, skips: apmSkips } = await readApm(opts.mainnet as any);
-  const arbState = await readArbState(opts.arb, opts.registries);
+  const { packages, skips: apmSkips } = await readApm(opts.mainnet as any, { only: opts.only });
+  const arbState = await readArbState(opts.arb, opts.controllers, packages);
   const { actions, skips } = planSync(packages, arbState, opts.chunk, apmSkips);
-  const { txs, stats } = await execute(opts.wallet, opts.registries, actions, { admin: opts.admin, publisher: opts.publisher });
+  await checkPublishers(opts.arb, opts.controllers, actions, opts.publisher);
+  const { txs, stats } = await execute(opts.wallet, opts.controllers, actions, { admin: opts.admin, publisher: opts.publisher });
   return { packages, actions, skips, txs, stats };
 }
 
@@ -136,11 +155,11 @@ export async function sync(env: Env, log: (m: string) => void = console.log, opt
     const arbUrl = need(env, 'RPC_URL_ARB');
     const wallet = createWalletClient({ account, chain: arbitrum, transport: http(arbUrl) });
     const arb = createPublicClient({ chain: arbitrum, transport: http(arbUrl) });
-    const registries = registriesFromEnv(env);
+    const controllers = controllersFromEnv(env);
     const chunk = opts.chunk ?? Number(env('MIRROR_CHUNK') ?? DEFAULT_CHUNK);
     if (!Number.isInteger(chunk) || chunk < 1) throw new Error('chunk must be a positive integer');
-    await preflight(arb, registries, admin, account.address);
-    const r = await syncPass({ mainnet: mainnetClient(env), arb, wallet, registries, admin, publisher: account.address, chunk });
+    await preflight(arb, controllers, admin, account.address);
+    const r = await syncPass({ mainnet: mainnetClient(env), arb, wallet, controllers, admin, publisher: account.address, chunk });
     const s = summarize(r.packages, r.actions, r.skips);
     log(`sync: ${s.packages} packages, ${r.txs.length} txs, ${s.versionsToWrite} versions written, ${r.skips.length} skips`);
     return { ...r, chunk };

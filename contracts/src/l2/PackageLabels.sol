@@ -6,7 +6,7 @@ error InvalidTag(string tag);
 error InvalidPackageName(string name);
 error InvalidContenthash();
 
-/// @notice Naming and contenthash rules for DAppNode packages (ported unchanged from src/packages/PackageNames.sol).
+/// @notice Naming and contenthash rules for DAppNode packages (ported unchanged from the first package contracts).
 library PackageLabels {
     uint256 internal constant MAX_VERSION_LENGTH = 60;
     uint256 internal constant MAX_TAG_LENGTH = 32;

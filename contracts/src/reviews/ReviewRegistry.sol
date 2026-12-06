@@ -4,7 +4,7 @@ pragma solidity ^0.8.20;
 import {IIdentityRegistry} from "./IERC8004.sol";
 
 /// Append-only registry of agent attestations on DAppNode releases. A release is identified by
-/// keccak256(contenthash), where contenthash is the raw ENSIP-7 bytes stored in PackageRepo.
+/// keccak256(contenthash), where contenthash is the raw ENSIP-7 bytes a published version resolves to.
 /// No owner, no setters, no edit or removal; one attestation per (releaseHash, agentId).
 /// An unknown agentId makes the identity registry revert (ERC721NonexistentToken); that error bubbles up.
 contract ReviewRegistry {

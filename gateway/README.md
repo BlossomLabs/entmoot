@@ -1,6 +1,6 @@
 # Running a gateway
 
-`UnruggableDurinResolver` is admin-less and trust-minimized: anyone can run a gateway. A gateway is
+`UnruggableEnsResolver` is admin-less and trust-minimized: anyone can run a gateway. A gateway is
 the stock Unruggable gateway (`@unruggable/gateways`) pointed at the L1/L2 RPCs; its responses are
 verified on L1 by the ownerless verifiers deployed from `contracts/script`, so a gateway cannot lie.
 
@@ -112,7 +112,7 @@ Never broadcast without an explicit go-ahead. Dry run first (no `--broadcast`), 
 export GATEWAY_URL_ARB_SEPOLIA=https://...
 L1=sepolia forge script script/DeployVerifiers.s.sol --rpc-url $SEPOLIA_RPC_URL --account <keystore>            # dry run
 L1=sepolia forge script script/DeployVerifiers.s.sol --rpc-url $SEPOLIA_RPC_URL --account <keystore> --broadcast
-L1=sepolia forge script script/DeployResolver.s.sol  --rpc-url $SEPOLIA_RPC_URL --account <keystore> --broadcast
+L1=sepolia forge script script/DeployEnsResolver.s.sol  --rpc-url $SEPOLIA_RPC_URL --account <keystore> --broadcast
 ```
 
 Dry runs (no `--broadcast`) write `deployments/<L1>.dryrun.json` (git-ignored); only a real broadcast

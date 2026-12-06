@@ -12,7 +12,7 @@ import { getBalance } from 'viem/actions';
 import { redact } from '../../gateway/app.ts';
 import { type JobDeps, JobRunner, type JobStore, attestationOf, runJob, serial } from './jobs.ts';
 import { releaseCid } from './ipfs.ts';
-import { NotFound, type PackageRegistries, type Subject, parseContenthash, resolveName } from './resolve.ts';
+import { NotFound, type PackageControllers, type Subject, parseContenthash, resolveName } from './resolve.ts';
 
 export const NETWORK = 'eip155:42161';
 export const USDC: Address = '0xaf88d065e77c8cC2239327C5EDb3A432268e5831';
@@ -24,7 +24,7 @@ export type AppConfig = {
   account: Account;
   agentId: bigint;
   reviewRegistry: Address;
-  packageRegistries: PackageRegistries;
+  packageControllers: PackageControllers;
   /** Price in USDC, e.g. "1" or "1.50". */
   priceUsdc: string;
   /** x402 resource server with the exact EVM scheme registered for eip155:42161, initialised. */
@@ -93,7 +93,7 @@ export function createApp(cfg: AppConfig) {
     let subject: Subject;
     if (typeof body?.name === 'string' && body.contenthash === undefined) {
       try {
-        subject = await resolveName(client, cfg.packageRegistries, body.name);
+        subject = await resolveName(client, cfg.packageControllers, body.name);
       } catch (e: any) {
         if (e instanceof NotFound) return c.json({ message: e.message }, 404);
         log(`resolve ${body.name}: ${safe(String(e?.message ?? e))}`);

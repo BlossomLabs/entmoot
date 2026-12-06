@@ -12,3 +12,5 @@ export type Action =
   | { kind: 'tag'; ns: Namespace; name: string; latest: string };
 export type Skip = { ns: Namespace; name: string; version?: string; reason: string };
 export type ArbState = Map<string, { versions: Set<string>; latest: string }>;
+/** PackageController per namespace (contracts/src/l2/PackageController.sol). */
+export type Controllers = Record<Namespace, Address>;

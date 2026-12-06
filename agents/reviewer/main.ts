@@ -84,7 +84,7 @@ async function main() {
     account,
     agentId,
     reviewRegistry,
-    packageRegistries: { dnp: address('PACKAGE_REGISTRY_DNP', true), public: address('PACKAGE_REGISTRY_PUBLIC', true) },
+    packageControllers: { dnp: address('PACKAGE_CONTROLLER_DNP', true), public: address('PACKAGE_CONTROLLER_PUBLIC', true) },
     priceUsdc: env.PRICE_USDC ?? '1',
     x402,
     store: new JobStore(join(dataDir, 'reviewer-jobs.json')),

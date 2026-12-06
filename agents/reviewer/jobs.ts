@@ -347,10 +347,10 @@ export async function runJob(store: JobStore, id: string, deps: JobDeps, chain: 
     await stage('fetch', secrets, () => fetchRelease(subject.contenthash, dir, deps.ipfs));
     const release = await stage('release parse', secrets, () => loadRelease(dir));
     const findings = [...envFileFindings(release), ...(await stage('checks', secrets, () => deps.checks(release, at)))];
-    if (subject.repo) {
+    if (subject.pkg) {
       // the version history is read only now, after payment (up to 258 reads)
       try {
-        const h = await releaseHistory(client, subject.repo, subject.contenthash);
+        const h = await releaseHistory(client, subject.pkg, subject.contenthash);
         subject = { ...subject, version: h.version ?? subject.version, previous: h.previous };
       } catch {
         subject = { ...subject, previous: undefined };

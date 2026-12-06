@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
-import { type Address, createPublicClient, custom, decodeFunctionData, encodeAbiParameters, keccak256, parseAbi, stringToBytes } from 'viem';
+import { type Address, createPublicClient, custom, decodeFunctionData, encodeAbiParameters, parseAbi } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { arbitrum } from 'viem/chains';
 import { describe, expect, test } from 'vitest';
@@ -10,7 +10,7 @@ import { assertLiveAllowed, preflight, sync } from '../../mirror/sync';
 const KEY = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
 const KEY_ADDR = privateKeyToAccount(KEY).address;
 const SAFE = '0x00000000000000000000000000000000000b1055';
-const full = { MIRROR_KEY: KEY, MIRROR_ADMIN: SAFE, REGISTRY_DNP: '0x01', REGISTRY_PUBLIC: '0x02' } as Record<string, string>;
+const full = { MIRROR_KEY: KEY, MIRROR_ADMIN: SAFE, PACKAGE_CONTROLLER_DNP: '0x01', PACKAGE_CONTROLLER_PUBLIC: '0x02' } as Record<string, string>;
 const cli = join(import.meta.dirname, '../../mirror/cli.ts');
 // fake env values and unroutable RPCs: a refusal must happen before any network access
 const run = (args: string[], env: Record<string, string>) =>
@@ -20,7 +20,7 @@ const envOf = (over: Record<string, string>) => (k: string) => ({ ...full, ...ov
 describe('live guard', () => {
   test('assertLiveAllowed', () => {
     expect(() => assertLiveAllowed(envOf({}), false)).toThrow(/--yes/);
-    expect(() => assertLiveAllowed(envOf({ REGISTRY_PUBLIC: '' }), true)).toThrow(/REGISTRY_PUBLIC/);
+    expect(() => assertLiveAllowed(envOf({ PACKAGE_CONTROLLER_PUBLIC: '' }), true)).toThrow(/PACKAGE_CONTROLLER_PUBLIC/);
     expect(() => assertLiveAllowed(envOf({}), true)).not.toThrow();
   });
   test('MIRROR_ADMIN: missing, invalid, or the key itself is refused', () => {
@@ -44,7 +44,7 @@ describe('live guard', () => {
     test(`cli ${args.join(' ')} without env refuses`, () => {
       const r = run([...args, '--yes'], {});
       expect(r.status).not.toBe(0);
-      expect(r.stderr).toContain('missing: MIRROR_KEY, MIRROR_ADMIN, REGISTRY_DNP, REGISTRY_PUBLIC');
+      expect(r.stderr).toContain('missing: MIRROR_KEY, MIRROR_ADMIN, PACKAGE_CONTROLLER_DNP, PACKAGE_CONTROLLER_PUBLIC');
     });
     test(`cli ${args.join(' ')} with MIRROR_ADMIN = key refuses`, () => {
       const r = run([...args, '--yes'], { ...full, MIRROR_ADMIN: KEY_ADDR });
@@ -55,39 +55,40 @@ describe('live guard', () => {
 });
 
 describe('pre-flight', () => {
-  const ABI = parseAbi(['function hasRole(bytes32 role, address account) view returns (bool)']);
-  const ADMIN_ROLE = `0x${'00'.repeat(32)}`;
-  const ADD = keccak256(stringToBytes('ADD_PACKAGE_ROLE'));
-  const regs = { dnp: '0x00000000000000000000000000000000000d0001', public: '0x00000000000000000000000000000000000d0002' } as const;
-  // fake Arbitrum: `granted` is the set of "registry/role/account" that hasRole answers true for
-  const fake = (granted: Set<string>) =>
+  const ABI = parseAbi(['function isNamespaceAdmin(address) view returns (bool)', 'function openAdding() view returns (bool)']);
+  const ctls = { dnp: '0x00000000000000000000000000000000000d0001', public: '0x00000000000000000000000000000000000d0002' } as const;
+  // fake Arbitrum: `admins` holds "controller/account" pairs that are namespace admins, `open` the controllers open to anyone
+  const fake = (admins: Set<string>, open = new Set<string>()) =>
     createPublicClient({
       chain: arbitrum,
       transport: custom({
         async request({ method, params }: { method: string; params: any }) {
           if (method === 'eth_chainId') return '0xa4b1';
           if (method !== 'eth_call') throw new Error(`unexpected ${method}`);
-          const { args } = decodeFunctionData({ abi: ABI, data: params[0].data });
-          const k = `${params[0].to.toLowerCase()}/${args[0]}/${(args[1] as Address).toLowerCase()}`;
-          return encodeAbiParameters([{ type: 'bool' }], [granted.has(k)]);
+          const to = params[0].to.toLowerCase();
+          const { functionName, args } = decodeFunctionData({ abi: ABI, data: params[0].data });
+          if (functionName === 'openAdding') return encodeAbiParameters([{ type: 'bool' }], [open.has(to)]);
+          return encodeAbiParameters([{ type: 'bool' }], [admins.has(`${to}/${(args![0] as Address).toLowerCase()}`)]);
         },
       }),
     });
-  const all = () =>
-    new Set(
-      Object.values(regs).flatMap((r) => [`${r.toLowerCase()}/${ADMIN_ROLE}/${SAFE.toLowerCase()}`, `${r.toLowerCase()}/${ADD}/${KEY_ADDR.toLowerCase()}`]),
-    );
-  test('passes when MIRROR_ADMIN is admin and the key can add packages on both registries', async () => {
-    await expect(preflight(fake(all()), regs, SAFE, KEY_ADDR)).resolves.toBeUndefined();
+  const all = () => new Set(Object.values(ctls).flatMap((c) => [`${c.toLowerCase()}/${SAFE.toLowerCase()}`, `${c.toLowerCase()}/${KEY_ADDR.toLowerCase()}`]));
+  test('passes when MIRROR_ADMIN and the key are namespace admins of both controllers', async () => {
+    await expect(preflight(fake(all()), ctls, SAFE, KEY_ADDR)).resolves.toBeUndefined();
   });
-  test('refuses when MIRROR_ADMIN is not admin of a registry', async () => {
+  test('passes when the key is not a namespace admin but adding is open', async () => {
     const g = all();
-    g.delete(`${regs.public.toLowerCase()}/${ADMIN_ROLE}/${SAFE.toLowerCase()}`);
-    await expect(preflight(fake(g), regs, SAFE, KEY_ADDR)).rejects.toThrow(/MIRROR_ADMIN .* lacks DEFAULT_ADMIN_ROLE on REGISTRY_PUBLIC/);
+    g.delete(`${ctls.dnp.toLowerCase()}/${KEY_ADDR.toLowerCase()}`);
+    await expect(preflight(fake(g, new Set([ctls.dnp.toLowerCase()])), ctls, SAFE, KEY_ADDR)).resolves.toBeUndefined();
   });
-  test('refuses when the key lacks ADD_PACKAGE_ROLE', async () => {
+  test('refuses when MIRROR_ADMIN is not a namespace admin', async () => {
     const g = all();
-    g.delete(`${regs.dnp.toLowerCase()}/${ADD}/${KEY_ADDR.toLowerCase()}`);
-    await expect(preflight(fake(g), regs, SAFE, KEY_ADDR)).rejects.toThrow(/MIRROR_KEY .* lacks ADD_PACKAGE_ROLE on REGISTRY_DNP/);
+    g.delete(`${ctls.public.toLowerCase()}/${SAFE.toLowerCase()}`);
+    await expect(preflight(fake(g), ctls, SAFE, KEY_ADDR)).rejects.toThrow(/MIRROR_ADMIN .* is not a namespace admin of PACKAGE_CONTROLLER_PUBLIC/);
+  });
+  test('refuses when the key cannot create packages', async () => {
+    const g = all();
+    g.delete(`${ctls.dnp.toLowerCase()}/${KEY_ADDR.toLowerCase()}`);
+    await expect(preflight(fake(g), ctls, SAFE, KEY_ADDR)).rejects.toThrow(/MIRROR_KEY .* cannot create packages on PACKAGE_CONTROLLER_DNP/);
   });
 });

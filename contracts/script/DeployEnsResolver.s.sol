@@ -21,8 +21,8 @@ import {ChainsConfig} from "./ChainsConfig.sol";
 ///         whose bytecode it links. The simulation lists both; `libraries` in broadcast/…/run-latest.json
 ///         records the linked address.
 ///
-///   L1=sepolia forge script script/DeployResolver.s.sol --rpc-url $RPC --account <keystore> --broadcast
-contract DeployResolver is Script {
+///   L1=sepolia forge script script/DeployEnsResolver.s.sol --rpc-url $RPC --account <keystore> --broadcast
+contract DeployEnsResolver is Script {
     using stdJson for string;
 
     function run() external {
@@ -49,15 +49,15 @@ contract DeployResolver is Script {
     {
         string memory json = vm.readFile(string.concat(vm.projectRoot(), chainsPath));
         string memory base = string.concat("$.", l1);
-        require(json.keyExists(base), "DeployResolver: unknown L1");
+        require(json.keyExists(base), "DeployEnsResolver: unknown L1");
         address root = json.readAddress(string.concat(base, ".rootRegistry"));
-        require(root != address(0), "DeployResolver: rootRegistry is a placeholder; fill in script/chains.json");
+        require(root != address(0), "DeployEnsResolver: rootRegistry is a placeholder; fill in script/chains.json");
 
         string[] memory paths = ChainsConfig.enabledL2s(json, l1);
-        require(v.length == paths.length, "DeployResolver: verifier count != enabled L2s");
+        require(v.length == paths.length, "DeployEnsResolver: verifier count != enabled L2s");
         ResolverChain[] memory chains = new ResolverChain[](paths.length);
         for (uint256 i; i < paths.length; ++i) {
-            require(v[i] != address(0), "DeployResolver: missing verifier");
+            require(v[i] != address(0), "DeployEnsResolver: missing verifier");
             chains[i] = ResolverChain({
                 chainId: uint64(json.readUint(string.concat(paths[i], ".chainId"))),
                 verifier: IGatewayVerifier(v[i])

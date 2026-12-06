@@ -32,6 +32,7 @@ import { pinataPinner } from '../../../agents/reviewer/pin.ts';
 import { loadRelease } from '../../../agents/reviewer/release.ts';
 import { parseName } from '../../../agents/reviewer/resolve.ts';
 import { REGISTRY_ABI } from '../../../reviews/abi.ts';
+import { deployPackageStack } from '../../../mirror/fork.ts';
 
 const OUT = join(import.meta.dirname, '../../../contracts/out');
 const FIX = join(import.meta.dirname, '../fixtures/releases');
@@ -206,7 +207,7 @@ let chain: any;
 let deployer: Address;
 let identity: Address;
 let registry: Address;
-let dnpRegistry: Address;
+let dnpController: Address;
 let facilitatorUrl: string;
 
 async function deploy(name: string, args: unknown[] = []): Promise<Address> {
@@ -220,16 +221,21 @@ async function send(address: Address, name: string, functionName: string, args: 
   if (r.status !== 'success') throw new Error(`${functionName} reverted`);
   return r;
 }
-const REPO_ABI = parseAbi(['function newVersion(string version, bytes contenthash)']);
-const PKG_ABI = parseAbi(['function repoByLabel(bytes32) view returns (address)', 'function newPackage(string name, address admin, address publisher, uint64 flags) returns (address)']);
+const CONTROLLER_ABI = parseAbi([
+  'function packageOf(string pkg) view returns (address versions, address resolver, address admin, bool recoverable)',
+  'function createPackage(string name, address admin, address[] publishers)',
+  'function publish(string pkg, string version, bytes contenthash)',
+  'function setTag(string pkg, string tag, string version)',
+]);
 
+/** Publishes `version` of `pkg` in the dnp PackageController (creating the package on first use). */
 async function publish(pkg: string, version: string, contenthash: Hex) {
-  let repo = (await chain.readContract({ address: dnpRegistry, abi: PKG_ABI, functionName: 'repoByLabel', args: [keccak256(toBytes(pkg))] })) as Address;
-  if (/^0x0+$/.test(repo)) {
-    await chain.waitForTransactionReceipt({ hash: await chain.writeContract({ address: dnpRegistry, abi: PKG_ABI, functionName: 'newPackage', args: [pkg, deployer, deployer, 0n], account: deployer }) });
-    repo = (await chain.readContract({ address: dnpRegistry, abi: PKG_ABI, functionName: 'repoByLabel', args: [keccak256(toBytes(pkg))] })) as Address;
-  }
-  await chain.waitForTransactionReceipt({ hash: await chain.writeContract({ address: repo, abi: REPO_ABI, functionName: 'newVersion', args: [version, contenthash], account: deployer }) });
+  const write = async (functionName: string, args: unknown[]) =>
+    chain.waitForTransactionReceipt({ hash: await chain.writeContract({ address: dnpController, abi: CONTROLLER_ABI, functionName, args, account: deployer }) });
+  const [versions] = await chain.readContract({ address: dnpController, abi: CONTROLLER_ABI, functionName: 'packageOf', args: [pkg] });
+  if (/^0x0+$/.test(versions)) await write('createPackage', [pkg, deployer, [deployer]]);
+  await write('publish', [pkg, version, contenthash]);
+  await write('setTag', [pkg, 'latest', version]);
 }
 
 const attestation = (contenthash: Hex, reg = registry) =>
@@ -275,7 +281,7 @@ async function makeApp(
     account: o.account ?? agent,
     agentId: o.agentId ?? AGENT_ID,
     reviewRegistry: o.reg ?? registry,
-    packageRegistries: { dnp: dnpRegistry },
+    packageControllers: { dnp: dnpController },
     priceUsdc: '1',
     x402,
     store: new JobStore(o.storeFile),
@@ -318,7 +324,7 @@ const NAME28 = 'v3-0-28.prysm.dnp.dappnode.blossomlabs.eth';
 beforeAll(async () => {
   [gateway, facilitatorUrl] = await Promise.all([startGateway(), startFacilitator()]);
   const port = await freePort();
-  anvil = Instance.anvil({ port, host: '127.0.0.1', chainId: 42161, binary: process.env.ANVIL_BIN ?? 'anvil' } as any);
+  anvil = Instance.anvil({ port, host: '127.0.0.1', chainId: 42161, hardfork: 'Cancun', binary: process.env.ANVIL_BIN ?? 'anvil' } as any);
   await anvil.start();
   rpc = `http://127.0.0.1:${port}`;
   chain = createTestClient({ mode: 'anvil', chain: arbitrum, transport: http(rpc) }).extend(publicActions).extend(walletActions);
@@ -326,10 +332,8 @@ beforeAll(async () => {
   identity = await deploy('MockIdentity');
   registry = await deploy('ReviewRegistry', [identity]);
   await send(identity, 'MockIdentity', 'setAgent', [AGENT_ID, agent.address]);
-  const factory = await deploy('PackageRegistryFactory');
-  const { result, request } = await chain.simulateContract({ address: factory, abi: art('PackageRegistryFactory').abi, functionName: 'deployRegistry', args: ['dnp', deployer, deployer], account: deployer });
-  await chain.waitForTransactionReceipt({ hash: await chain.writeContract(request) });
-  dnpRegistry = result as Address;
+  // the package tree as contracts/script/DeployL2Names.s.sol deploys it
+  dnpController = (await deployPackageStack(chain, { baseName: 'dappnode.blossomlabs.eth', namespaceAdmins: [deployer], account: deployer })).controllers.dnp;
   const dir28 = variant('privileged');
   v28 = await carOf(dir28, releaseFiles(dir28));
   v29 = await carOf(join(FIX, 'clean'), releaseFiles(join(FIX, 'clean')));
@@ -448,7 +452,7 @@ describe('POST /review', () => {
     const { app } = await makeApp({ onRpc: () => calls++ });
     calls = 0;
     expect((await post(app, { name: NAME29 })).status).toBe(402);
-    expect(calls).toBeLessThanOrEqual(4); // repoByLabel, getByVersion, attestation, balance
+    expect(calls).toBeLessThanOrEqual(4); // packageOf, resolver contenthash, attestation, balance
   });
 
   it('503 without asking for payment when the agent wallet cannot pay for gas', async () => {
@@ -536,8 +540,19 @@ describe('POST /review', () => {
     expect((await post(app, { contenthash: '0x1234' })).status).toBe(400);
     expect((await post(app, { name: 'v9-9-9.prysm.dnp.dappnode.blossomlabs.eth' })).status).toBe(404);
     expect((await post(app, { name: 'v3-0-29.nosuchpkg.dnp.dappnode.blossomlabs.eth' })).status).toBe(404);
-    expect((await post(app, { name: 'v3-0-29.prysm.public.dappnode.blossomlabs.eth' })).status).toBe(404); // no public registry configured
+    expect((await post(app, { name: 'v3-0-29.prysm.public.dappnode.blossomlabs.eth' })).status).toBe(404); // no public controller configured
     expect((await post(app, { name: 'nosuchtag.prysm.dnp.dappnode.blossomlabs.eth' })).status).toBe(404);
+  });
+
+  it('a tag name resolves through the package tree to the version it points at', async () => {
+    let calls = 0;
+    const { app } = await makeApp({ onRpc: () => calls++ });
+    calls = 0;
+    const res = await post(app, { name: 'latest.prysm.dnp.dappnode.blossomlabs.eth' });
+    expect(res.status).toBe(402);
+    expect(calls).toBeLessThanOrEqual(4);
+    const required = decodePaymentRequiredHeader(res.headers.get('payment-required')!);
+    expect(required.accepts[0].extra).toMatchObject({ releaseHash: keccak256(v29.contenthash) });
   });
 
   it('402 with x402 requirements bound to the release', async () => {

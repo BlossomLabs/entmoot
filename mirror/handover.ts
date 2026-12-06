@@ -1,106 +1,90 @@
-// Handover of the DAppNode package contracts from Blossom to DAppNode. Never broadcasts: it only reads
-// the chain and writes a Safe Transaction Builder batch (Arbitrum One) for the current admin to sign.
+// Handover of the DAppNode package tree from Blossom to DAppNode. Never broadcasts: it only reads the chain
+// and writes a Safe Transaction Builder batch (Arbitrum One) for the current admin (`--from`) to sign.
 //
-//   bun --env-file=.env mirror/handover.ts --dnp 0x.. --public 0x.. --from 0x<current admin> \
-//        --admin 0x<new admin> --publisher 0x<new publisher> [--out handover.json]
-//   bun --env-file=.env mirror/handover.ts --check --dnp 0x.. --public 0x.. --admin 0x.. --publisher 0x..
+//   bun --env-file=.env mirror/handover.ts --dnp 0x<controller> --public 0x<controller> --from 0x<current admin> \
+//        --admin 0x<new admin> --publisher 0x<new publisher> [--from-block N] [--out handover.json]
+//   bun --env-file=.env mirror/handover.ts --check --dnp 0x.. --public 0x.. --admin 0x.. --publisher 0x.. [--from-block N]
 //
-// Roles (new holders): registry DEFAULT_ADMIN/SET_STATUS/SET_LIST -> admin, ADD_PACKAGE -> publisher;
-// repo DEFAULT_ADMIN -> admin, CREATE_VERSION -> publisher. Per contract the batch emits all grants,
-// then every revokeRole of other members, then the `--from` account's own renounceRoles last (so the
-// sender keeps DEFAULT_ADMIN while it revokes); within each group DEFAULT_ADMIN comes last.
-// `--check` exits non-zero unless every role holds its new holder, every contract has an admin, and
-// no other member holds any role.
+// What moves (new holders): on each PackageController, namespace admin -> admin; on every package that
+// `--from` admins (owns the ERC-1155 package token): publishers -> publisher, then the token -> admin.
+// Per controller the batch adds the new namespace admin first, then per package adds the new publisher,
+// removes every other publisher and transfers the token, then removes every other namespace admin, and
+// removes `--from` itself last (the controller refuses to remove its last namespace admin).
+// Namespace admins, packages and publishers are enumerated from the controllers' events (`--from-block`:
+// the controllers' deployment block, default 0) and checked against the current state.
+// `--check` exits non-zero unless the new admin is a namespace admin and owns every package, the new
+// publisher publishes every package, and nobody else holds any of these.
 import { writeFileSync } from 'node:fs';
-import { type Address, type Client, type Hex, encodeFunctionData, getAddress, keccak256, parseAbi, stringToBytes } from 'viem';
-import { readContract as read } from 'viem/actions';
+import { type Address, type Client, type Hex, encodeFunctionData, getAddress, parseAbi } from 'viem';
+import { getContractEvents, readContract as read } from 'viem/actions';
 import { redact } from '../gateway/app.ts';
-import { REGISTRY_ABI } from './arb.ts';
+import { CONTROLLER_ABI, multicall_ } from './arb.ts';
+import type { Controllers } from './types.ts';
 
-const ACL_ABI = parseAbi([
-  'function getRoleMemberCount(bytes32 role) view returns (uint256)',
-  'function getRoleMember(bytes32 role, uint256 index) view returns (address)',
-  'function grantRole(bytes32 role, address account)',
-  'function revokeRole(bytes32 role, address account)',
-  'function renounceRole(bytes32 role, address callerConfirmation)',
+const REGISTRY_ABI = parseAbi([
+  'function findTokenId(string label) view returns (uint256)',
+  'function safeTransferFrom(address from, address to, uint256 id, uint256 amount, bytes data)',
 ]);
+/** Every call a handover batch makes (controllers and their namespace registries). */
+export const HANDOVER_ABI = [...CONTROLLER_ABI, ...REGISTRY_ABI];
 const readContract = (c: Client, p: any): Promise<any> => read(c as any, p);
-const DEFAULT_ADMIN_ROLE: Hex = `0x${'00'.repeat(32)}`;
-const role = (n: string): Hex => keccak256(stringToBytes(n));
 
-type Holder = 'admin' | 'publisher';
-export type RoleSpec = { name: string; id: Hex; to: Holder };
-export const REGISTRY_ROLES: RoleSpec[] = [
-  { name: 'SET_STATUS_ROLE', id: role('SET_STATUS_ROLE'), to: 'admin' },
-  { name: 'SET_LIST_ROLE', id: role('SET_LIST_ROLE'), to: 'admin' },
-  { name: 'ADD_PACKAGE_ROLE', id: role('ADD_PACKAGE_ROLE'), to: 'publisher' },
-  { name: 'DEFAULT_ADMIN_ROLE', id: DEFAULT_ADMIN_ROLE, to: 'admin' }, // last
-];
-export const REPO_ROLES: RoleSpec[] = [
-  { name: 'CREATE_VERSION_ROLE', id: role('CREATE_VERSION_ROLE'), to: 'publisher' },
-  { name: 'DEFAULT_ADMIN_ROLE', id: DEFAULT_ADMIN_ROLE, to: 'admin' }, // last
-];
-
-export type Registries = { dnp: Address; public: Address };
 export type NewHolders = { admin: Address; publisher: Address };
 export type SafeTx = { to: Address; value: '0'; data: Hex };
-export type Member = { contract: Address; kind: 'registry' | 'repo'; role: string; member: Address };
-export type Missing = { contract: Address; kind: 'registry' | 'repo'; role: string; holder: Address | null };
+export type Role = 'namespaceAdmin' | 'packageAdmin' | 'publisher';
+/** `contract` is the controller; `pkg` is set for package roles. */
+export type Member = { contract: Address; role: Role; pkg?: string; member: Address };
+export type Missing = { contract: Address; role: Role; pkg?: string; holder: Address };
 
-async function inChunks<T, R>(items: T[], fn: (t: T) => Promise<R>, size = 50): Promise<R[]> {
-  const out: R[] = [];
-  for (let i = 0; i < items.length; i += size) out.push(...(await Promise.all(items.slice(i, i + size).map(fn))));
-  return out;
-}
+type Pkg = { name: string; admin: Address; publishers: Address[] };
+type ControllerState = { address: Address; registry: Address; admins: Address[]; packages: Pkg[] };
 
-async function repoAddresses(client: Client, registry: Address): Promise<Address[]> {
-  const count = Number(await readContract(client, { address: registry, abi: REGISTRY_ABI, functionName: 'getPackageCount' }));
-  const idxs = Array.from({ length: count }, (_, i) => BigInt(i + 1));
-  const pkgs = await inChunks(idxs, (i) => readContract(client, { address: registry, abi: REGISTRY_ABI, functionName: 'packages', args: [i] }));
-  return pkgs.map((p) => p[1]);
-}
+const uniq = (xs: Address[]) => [...new Set(xs.map((x) => getAddress(x)))];
 
-async function members(client: Client, contract: Address, id: Hex): Promise<Address[]> {
-  const n = Number(await readContract(client, { address: contract, abi: ACL_ABI, functionName: 'getRoleMemberCount', args: [id] }));
-  return Promise.all(
-    Array.from({ length: n }, (_, i) =>
-      readContract(client, { address: contract, abi: ACL_ABI, functionName: 'getRoleMember', args: [id, BigInt(i)] }),
-    ),
-  );
-}
-
-/** Every contract the handover covers: both registries, then every repo. */
-async function targets(client: Client, registries: Registries) {
-  const out: { address: Address; kind: 'registry' | 'repo'; roles: RoleSpec[] }[] = [];
-  for (const r of [registries.dnp, registries.public]) out.push({ address: r, kind: 'registry', roles: REGISTRY_ROLES });
-  for (const r of [registries.dnp, registries.public]) {
-    for (const repo of await repoAddresses(client, r)) out.push({ address: repo, kind: 'repo', roles: REPO_ROLES });
+/** Current namespace admins, packages, package admins and publishers of one controller. */
+async function controllerState(client: Client, address: Address, fromBlock: bigint): Promise<ControllerState> {
+  const events = (eventName: string) => getContractEvents(client as any, { address, abi: CONTROLLER_ABI, eventName, fromBlock, toBlock: 'latest' } as any) as Promise<any[]>;
+  const [adminLogs, created, pubLogs, registry] = await Promise.all([
+    events('NamespaceAdminSet'),
+    events('PackageCreated'),
+    events('PublisherSet'),
+    readContract(client, { address, abi: CONTROLLER_ABI, functionName: 'registry' }) as Promise<Address>,
+  ]);
+  const adminCandidates = uniq(adminLogs.map((l) => l.args.account));
+  const isAdmin = await multicall_(client, adminCandidates.map((a) => ({ address, abi: CONTROLLER_ABI, functionName: 'isNamespaceAdmin', args: [a] }) as const));
+  const names = [...new Set(created.map((l) => l.args.name as string))];
+  const pkgs = await multicall_(client, names.map((n) => ({ address, abi: CONTROLLER_ABI, functionName: 'packageOf', args: [n] }) as const));
+  const packages: Pkg[] = [];
+  for (let i = 0; i < names.length; i++) {
+    const candidates = uniq(pubLogs.filter((l) => l.args.pkg === names[i]).map((l) => l.args.publisher));
+    const on = await multicall_(client, candidates.map((p) => ({ address, abi: CONTROLLER_ABI, functionName: 'isPublisher', args: [names[i], p] }) as const));
+    packages.push({ name: names[i], admin: getAddress(pkgs[i][2]), publishers: candidates.filter((_, k) => on[k]) });
   }
-  return out;
+  return { address: getAddress(address), registry: getAddress(registry), admins: adminCandidates.filter((_, i) => isAdmin[i]), packages };
 }
 
-export async function buildHandover(client: Client, registries: Registries, from: Address, to: NewHolders): Promise<SafeTx[]> {
-  const txs: SafeTx[] = [];
-  const add = (address: Address, functionName: 'grantRole' | 'revokeRole' | 'renounceRole', args: readonly [Hex, Address]) =>
-    txs.push({ to: address, value: '0', data: encodeFunctionData({ abi: ACL_ABI, functionName, args } as any) });
-  for (const t of await targets(client, registries)) {
-    const current = await Promise.all(t.roles.map((r) => members(client, t.address, r.id)));
-    t.roles.forEach((r, i) => {
-      const holder = getAddress(to[r.to]);
-      if (!current[i].some((m) => getAddress(m) === holder)) add(t.address, 'grantRole', [r.id, holder]);
-    });
-    // roles are listed with DEFAULT_ADMIN last, so each group below also ends with DEFAULT_ADMIN
-    const removals = (self: boolean) =>
-      t.roles.forEach((r, i) => {
-        const holder = getAddress(to[r.to]);
-        for (const m of current[i]) {
-          if (getAddress(m) === holder || (getAddress(m) === getAddress(from)) !== self) continue;
-          add(t.address, self ? 'renounceRole' : 'revokeRole', [r.id, m]);
-        }
-      });
-    removals(false); // revoke the others while `from` is still admin
-    removals(true); // then `from` renounces its own roles
+const states = (client: Client, controllers: Controllers, fromBlock: bigint) =>
+  Promise.all([controllers.dnp, controllers.public].map((c) => controllerState(client, c, fromBlock)));
 
+export async function buildHandover(client: Client, controllers: Controllers, from: Address, to: NewHolders, fromBlock = 0n): Promise<SafeTx[]> {
+  const txs: SafeTx[] = [];
+  const add = (address: Address, functionName: string, args: readonly unknown[]) =>
+    txs.push({ to: address, value: '0', data: encodeFunctionData({ abi: HANDOVER_ABI, functionName, args } as any) });
+  const self = getAddress(from);
+  const admin = getAddress(to.admin);
+  const publisher = getAddress(to.publisher);
+  for (const s of await states(client, controllers, fromBlock)) {
+    if (!s.admins.includes(admin)) add(s.address, 'setNamespaceAdmin', [admin, true]);
+    for (const p of s.packages.filter((p) => p.admin === self)) {
+      if (!p.publishers.includes(publisher)) add(s.address, 'addPublisher', [p.name, publisher]);
+      for (const m of p.publishers) if (m !== publisher) add(s.address, 'removePublisher', [p.name, m]);
+      if (self !== admin) {
+        const id = (await readContract(client, { address: s.registry, abi: REGISTRY_ABI, functionName: 'findTokenId', args: [p.name] })) as bigint;
+        add(s.registry, 'safeTransferFrom', [self, admin, id, 1n, '0x']);
+      }
+    }
+    for (const m of s.admins) if (m !== admin && m !== self) add(s.address, 'setNamespaceAdmin', [m, false]);
+    if (s.admins.includes(self) && self !== admin) add(s.address, 'setNamespaceAdmin', [self, false]);
   }
   return txs;
 }
@@ -111,35 +95,39 @@ export function safeBatch(txs: SafeTx[], name = 'DAppNode packages handover') {
     version: '1.0',
     chainId: '42161',
     createdAt: Date.now(),
-    meta: { name, description: 'Grants roles to DAppNode and removes Blossom Labs from every package registry and repo.' },
+    meta: { name, description: 'Makes DAppNode namespace admin, package admin and publisher of every package; removes Blossom Labs.' },
     transactions: txs,
   };
 }
 
 /**
- * Handover audit. `remaining`: role members that are neither the new admin nor the new publisher.
- * `missing`: roles that do not contain their new holder, and contracts with no DEFAULT_ADMIN at all
- * (`holder: null`). Both empty = handover complete.
+ * Handover audit. `remaining`: namespace admins, package admins and publishers that are not the new holder.
+ * `missing`: places the new holder doesn't hold yet. Both empty = handover complete.
  */
-export async function auditHandover(client: Client, registries: Registries, to: NewHolders): Promise<{ remaining: Member[]; missing: Missing[] }> {
-  const allowed = new Set([getAddress(to.admin), getAddress(to.publisher)]);
+export async function auditHandover(client: Client, controllers: Controllers, to: NewHolders, fromBlock = 0n): Promise<{ remaining: Member[]; missing: Missing[] }> {
+  const admin = getAddress(to.admin);
+  const publisher = getAddress(to.publisher);
   const remaining: Member[] = [];
   const missing: Missing[] = [];
-  for (const t of await targets(client, registries)) {
-    const all = (await Promise.all(t.roles.map((r) => members(client, t.address, r.id)))).map((ms) => ms.map((m) => getAddress(m)));
-    t.roles.forEach((r, i) => {
-      const holder = getAddress(to[r.to]);
-      if (r.id === DEFAULT_ADMIN_ROLE && all[i].length === 0) missing.push({ contract: t.address, kind: t.kind, role: r.name, holder: null });
-      if (!all[i].includes(holder)) missing.push({ contract: t.address, kind: t.kind, role: r.name, holder });
-      for (const m of all[i]) if (!allowed.has(m)) remaining.push({ contract: t.address, kind: t.kind, role: r.name, member: m });
-    });
+  for (const s of await states(client, controllers, fromBlock)) {
+    const contract = s.address;
+    if (!s.admins.includes(admin)) missing.push({ contract, role: 'namespaceAdmin', holder: admin });
+    for (const m of s.admins) if (m !== admin) remaining.push({ contract, role: 'namespaceAdmin', member: m });
+    for (const p of s.packages) {
+      if (p.admin !== admin) {
+        missing.push({ contract, role: 'packageAdmin', pkg: p.name, holder: admin });
+        remaining.push({ contract, role: 'packageAdmin', pkg: p.name, member: p.admin });
+      }
+      if (!p.publishers.includes(publisher)) missing.push({ contract, role: 'publisher', pkg: p.name, holder: publisher });
+      for (const m of p.publishers) if (m !== publisher) remaining.push({ contract, role: 'publisher', pkg: p.name, member: m });
+    }
   }
   return { remaining, missing };
 }
 
-/** Role members that are neither the new admin nor the new publisher (empty = no one else left). */
-export async function remainingMembers(client: Client, registries: Registries, to: NewHolders): Promise<Member[]> {
-  return (await auditHandover(client, registries, to)).remaining;
+/** Holders that are neither the new admin nor the new publisher in their place (empty = no one else left). */
+export async function remainingMembers(client: Client, controllers: Controllers, to: NewHolders, fromBlock = 0n): Promise<Member[]> {
+  return (await auditHandover(client, controllers, to, fromBlock)).remaining;
 }
 
 async function main() {
@@ -158,17 +146,19 @@ async function main() {
   const rpc = process.env.RPC_URL_ARB;
   if (!rpc) throw new Error('RPC_URL_ARB is not set');
   const client: Client = createPublicClient({ chain: arbitrum, transport: http(rpc) }) as any;
-  const registries = { dnp: req('--dnp'), public: req('--public') };
+  const controllers = { dnp: req('--dnp'), public: req('--public') };
   const to = { admin: req('--admin'), publisher: req('--publisher') };
+  const fromBlock = BigInt(opt('--from-block') ?? 0);
   if (args.includes('--check')) {
-    const { remaining, missing } = await auditHandover(client, registries, to);
-    for (const m of remaining) console.log(`remaining ${m.kind} ${m.contract} ${m.role} ${m.member}`);
-    for (const m of missing) console.log(m.holder ? `missing ${m.kind} ${m.contract} ${m.role} ${m.holder}` : `no-admin ${m.kind} ${m.contract}`);
+    const { remaining, missing } = await auditHandover(client, controllers, to, fromBlock);
+    const where = (m: { contract: Address; pkg?: string }) => `${m.contract}${m.pkg ? ` ${m.pkg}` : ''}`;
+    for (const m of remaining) console.log(`remaining ${m.role} ${where(m)} ${m.member}`);
+    for (const m of missing) console.log(`missing ${m.role} ${where(m)} ${m.holder}`);
     const ok = remaining.length === 0 && missing.length === 0;
-    console.log(ok ? 'ok: every role is held by its new holder and by no one else' : `${remaining.length} role member(s) remain, ${missing.length} role(s) missing their new holder`);
+    console.log(ok ? 'ok: every role is held by its new holder and by no one else' : `${remaining.length} holder(s) remain, ${missing.length} place(s) missing their new holder`);
     process.exit(ok ? 0 : 1);
   }
-  const txs = await buildHandover(client, registries, req('--from'), to);
+  const txs = await buildHandover(client, controllers, req('--from'), to, fromBlock);
   const file = opt('--out') ?? 'handover.safe.json';
   writeFileSync(file, JSON.stringify(safeBatch(txs), null, 2) + '\n');
   console.log(`wrote ${txs.length} transactions to ${file}`);

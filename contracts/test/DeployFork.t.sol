@@ -7,7 +7,7 @@ import {ArbitrumVerifier} from "@unruggable/gateways/arbitrum/ArbitrumVerifier.s
 import {IGatewayVerifier} from "@unruggable/gateways/IGatewayVerifier.sol";
 import {IStandardGatewayVerifier} from "@unruggable/gateways/IStandardGatewayVerifier.sol";
 import {DeployVerifiers} from "../script/DeployVerifiers.s.sol";
-import {DeployResolver} from "../script/DeployResolver.s.sol";
+import {DeployEnsResolver} from "../script/DeployEnsResolver.s.sol";
 import {UnruggableEnsResolver} from "../src/UnruggableEnsResolver.sol";
 
 /// Fork test of the Sepolia deploy scripts, run in-process (no broadcast).
@@ -42,7 +42,7 @@ contract DeployForkTest is Test {
         assertEq(v.length, 1);
         _assertArb(v[0]);
 
-        UnruggableEnsResolver r = new DeployResolver().deploy("sepolia", v);
+        UnruggableEnsResolver r = new DeployEnsResolver().deploy("sepolia", v);
         assertEq(r.chainCount(), 1);
         (uint64 chainId, IGatewayVerifier verifier) = r.chains(0);
         assertEq(chainId, 421614);
@@ -69,7 +69,7 @@ contract DeployForkTest is Test {
         assertGt(op.getLatestContext().length, 0);
         _assertArb(v[1]);
 
-        UnruggableEnsResolver r = new DeployResolver().deploy("sepolia", v, f);
+        UnruggableEnsResolver r = new DeployEnsResolver().deploy("sepolia", v, f);
         assertEq(r.chainCount(), 2);
         (uint64 c0,) = r.chains(0);
         (uint64 c1,) = r.chains(1);
@@ -81,8 +81,8 @@ contract DeployForkTest is Test {
         address[] memory v = new address[](2);
         v[0] = address(1);
         v[1] = address(2);
-        DeployResolver d = new DeployResolver();
-        vm.expectRevert(bytes("DeployResolver: verifier count != enabled L2s"));
+        DeployEnsResolver d = new DeployEnsResolver();
+        vm.expectRevert(bytes("DeployEnsResolver: verifier count != enabled L2s"));
         d.deploy("sepolia", v);
     }
 
@@ -104,8 +104,8 @@ contract DeployForkTest is Test {
     function test_placeholderRootRefusesResolverDeploy() public {
         address[] memory v = new address[](1);
         v[0] = address(1);
-        DeployResolver d = new DeployResolver();
-        vm.expectRevert(bytes("DeployResolver: rootRegistry is a placeholder; fill in script/chains.json"));
+        DeployEnsResolver d = new DeployEnsResolver();
+        vm.expectRevert(bytes("DeployEnsResolver: rootRegistry is a placeholder; fill in script/chains.json"));
         d.deploy("mainnet", v, "/test/fixtures/chains-placeholder.json");
     }
 }

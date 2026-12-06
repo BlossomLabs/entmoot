@@ -1,7 +1,7 @@
 import type { Action, ApmPackage, ArbState, Skip, VersionInput } from './types.ts';
 
 const NAME_RE = /^[a-z0-9-]{1,63}$/;
-/** Same rule as PackageNames.checkPackageName: ENSIP-15 also rejects '-' at both index 2 and 3. */
+/** Same rule as PackageLabels.checkPackageName: ENSIP-15 also rejects '-' at both index 2 and 3. */
 const validName = (n: string) => NAME_RE.test(n) && n.slice(2, 4) !== '--';
 
 /** `extraSkips` (e.g. from readApm) are passed through to the returned skips. */
@@ -36,7 +36,7 @@ export function planSync(apm: ApmPackage[], arb: ArbState, chunk: number, extraS
         continue;
       }
       const first = todo.splice(0, chunk);
-      // PackageRepo.initialize requires latest to be in the create batch; otherwise '' + a trailing tag
+      // latest is tagged with the create batch when it is in it; otherwise '' + a trailing tag action
       const inBatch = latest !== undefined && first.some((v) => v.version === latest);
       actions.push({ kind: 'create', ns, name, versions: first, latest: inBatch ? latest! : '' });
     }

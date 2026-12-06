@@ -1,35 +1,37 @@
-// Resolves a DAppNode version name to its contenthash by reading the package contracts on Arbitrum One.
+// Resolves a DAppNode version name to its contenthash by reading the package tree on Arbitrum One:
+// PackageController.packageOf (namespace registry -> the package's resolver) and the resolver's contenthash.
 // v1 reads Arbitrum directly (the spec's Colibri path arrives with the CLI in the web app plan).
-import { type Address, BaseError, type Client, ContractFunctionRevertedError, type Hex, keccak256, parseAbi, toBytes } from 'viem';
+import { type Address, BaseError, type Client, ContractFunctionRevertedError, type Hex, parseAbi } from 'viem';
 import { readContract } from 'viem/actions';
+import { namehash } from 'viem/ens';
 
 export const NAME_SUFFIX = '.dappnode.blossomlabs.eth';
 export const NAMESPACES = ['dnp', 'public'] as const;
 export type Namespace = (typeof NAMESPACES)[number];
-export type PackageRegistries = Partial<Record<Namespace, Address>>;
+/** PackageController per namespace (base name `<namespace>.dappnode.blossomlabs.eth`). */
+export type PackageControllers = Partial<Record<Namespace, Address>>;
 
 /**
- * What a review is about. Request time resolves only the contenthash (a few reads, unpaid); the version string and
- * the previous version are looked up in the job, after payment, with `releaseHistory(repo)`.
+ * What a review is about. Request time resolves only the contenthash (two reads, unpaid); the version string and
+ * the previous version are looked up in the job, after payment, with `releaseHistory(pkg)`.
  */
 export type Subject = {
   contenthash: Hex;
   name?: string;
-  /** PackageRepo the name resolved through. */
-  repo?: Address;
+  /** The package the name resolved through. */
+  pkg?: { controller: Address; name: string };
   version?: string;
   previous?: { version: string; contenthash: Hex };
 };
 
 export class NotFound extends Error {}
 
-const REGISTRY_ABI = parseAbi(['function repoByLabel(bytes32 label) view returns (address)']);
-const REPO_ABI = parseAbi([
-  'function getByVersion(string version) view returns (bytes)',
-  'function getTag(string tag) view returns (string version, bytes contenthash)',
-  'function getVersionsCount() view returns (uint256)',
-  'function getVersion(uint256 index) view returns (string version, bytes contenthash)',
+const CONTROLLER_ABI = parseAbi([
+  'function packageOf(string pkg) view returns (address versions, address resolver, address admin, bool recoverable)',
+  'function versionCount(string pkg) view returns (uint256)',
+  'function versionAt(string pkg, uint256 index) view returns (string version, bytes contenthash)',
 ]);
+const RESOLVER_ABI = parseAbi(['function contenthash(bytes32 node) view returns (bytes)']);
 
 const SLUG = /^[a-z0-9-]{1,63}$/;
 const ZERO = /^0x0{40}$/i;
@@ -53,8 +55,7 @@ export function parseContenthash(v: unknown): Hex | undefined {
   return v.toLowerCase() as Hex;
 }
 
-const isVersionLabel = (label: string) => /^v[0-9]/.test(label);
-/** A revert means "no such version"; anything else (RPC down) must not read as a 404. */
+/** A revert means "nothing there"; anything else (RPC down) must not read as a 404. */
 const revertAs =
   <T>(v: T) =>
   (e: unknown): T => {
@@ -63,44 +64,34 @@ const revertAs =
   };
 
 /**
- * Resolves a version name (or a tag such as `latest.`) through PackageRegistry.repoByLabel and
- * PackageRepo.getByVersion / getTag. Throws NotFound for an unknown namespace, package, version or tag.
+ * Resolves a version name (`v3-0-29.`) or a tag (`latest.`) in two reads: the namespace's PackageController
+ * `packageOf` (the package's resolver, zero for an unknown package), then that resolver's contenthash at
+ * the name's node (set only by the controller: at publish for versions, by setTag for tags). Throws
+ * NotFound for an unknown namespace, package, version or tag.
  */
-export async function resolveName(c: Client, registries: PackageRegistries, name: string): Promise<Subject> {
+export async function resolveName(c: Client, controllers: PackageControllers, name: string): Promise<Subject> {
   const parsed = parseName(name);
   if (!parsed) throw new NotFound('not a version name under dnp|public.dappnode.blossomlabs.eth');
-  const registry = registries[parsed.namespace];
-  if (!registry) throw new NotFound(`namespace ${parsed.namespace} is not served`);
-  const repo = await readContract(c, { address: registry, abi: REGISTRY_ABI, functionName: 'repoByLabel', args: [keccak256(toBytes(parsed.pkg))] });
-  if (ZERO.test(repo)) throw new NotFound(`unknown package ${parsed.pkg}`);
-
-  let version: string;
-  let contenthash: Hex;
-  if (isVersionLabel(parsed.label)) {
-    // getByVersion hashes versionLabel(version) = "v" + version with '.' -> '-', so the label minus its "v" resolves it.
-    version = parsed.label.slice(1);
-    contenthash = await readContract(c, { address: repo, abi: REPO_ABI, functionName: 'getByVersion', args: [version] }).catch(revertAs<Hex>('0x'));
-  } else {
-    [version, contenthash] = await readContract(c, { address: repo, abi: REPO_ABI, functionName: 'getTag', args: [parsed.label] }).catch(revertAs<readonly [string, Hex]>(['', '0x']));
-  }
+  const controller = controllers[parsed.namespace];
+  if (!controller) throw new NotFound(`namespace ${parsed.namespace} is not served`);
+  const [, resolver] = await readContract(c, { address: controller, abi: CONTROLLER_ABI, functionName: 'packageOf', args: [parsed.pkg] });
+  if (ZERO.test(resolver)) throw new NotFound(`unknown package ${parsed.pkg}`);
+  const full = `${parsed.label}.${parsed.pkg}.${parsed.namespace}${NAME_SUFFIX}`;
+  const contenthash = await readContract(c, { address: resolver, abi: RESOLVER_ABI, functionName: 'contenthash', args: [namehash(full)] }).catch(revertAs<Hex>('0x'));
   if (!contenthash || contenthash === '0x') throw new NotFound(`unknown version ${parsed.label} of ${parsed.pkg}`);
-  return {
-    contenthash: contenthash.toLowerCase() as Hex,
-    name: `${parsed.label}.${parsed.pkg}.${parsed.namespace}${NAME_SUFFIX}`,
-    repo,
-    version: version || undefined,
-  };
+  return { contenthash: contenthash.toLowerCase() as Hex, name: full, pkg: { controller, name: parsed.pkg } };
 }
 
 /** Up to 258 reads, so only called from a paid job. The published version string of `contenthash` and the version right before it, scanning back from the newest. */
-export async function releaseHistory(c: Client, repo: Address, contenthash: Hex): Promise<{ version?: string; previous?: Subject['previous'] }> {
-  const count = await readContract(c, { address: repo, abi: REPO_ABI, functionName: 'getVersionsCount' });
+export async function releaseHistory(c: Client, pkg: { controller: Address; name: string }, contenthash: Hex): Promise<{ version?: string; previous?: Subject['previous'] }> {
+  const at = (i: bigint) => readContract(c, { address: pkg.controller, abi: CONTROLLER_ABI, functionName: 'versionAt', args: [pkg.name, i] });
+  const count = await readContract(c, { address: pkg.controller, abi: CONTROLLER_ABI, functionName: 'versionCount', args: [pkg.name] });
   const stop = count > BigInt(MAX_HISTORY) ? count - BigInt(MAX_HISTORY) : 0n;
   for (let i = count - 1n; i >= stop && i >= 0n; i--) {
-    const [version, ch] = await readContract(c, { address: repo, abi: REPO_ABI, functionName: 'getVersion', args: [i] });
+    const [version, ch] = await at(i);
     if (ch.toLowerCase() !== contenthash.toLowerCase()) continue;
     if (i === 0n) return { version };
-    const [pv, prev] = await readContract(c, { address: repo, abi: REPO_ABI, functionName: 'getVersion', args: [i - 1n] });
+    const [pv, prev] = await at(i - 1n);
     return { version, previous: { version: pv, contenthash: prev.toLowerCase() as Hex } };
   }
   return {};

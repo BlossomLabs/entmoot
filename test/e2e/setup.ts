@@ -288,7 +288,7 @@ export async function launch() {
 
 /**
  * Deploys the external library `EnsV2RequestsLinked` and `UnruggableEnsResolver` linked to it (as
- * contracts/script/DeployResolver.s.sol does).
+ * contracts/script/DeployEnsResolver.s.sol does).
  */
 export async function deployEnsResolver(
   deploy: (name: string, args?: unknown[], libs?: Record<string, Address>) => Promise<Address>,

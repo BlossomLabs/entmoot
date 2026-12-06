@@ -23,9 +23,10 @@ in `ReviewRegistry` from the agent wallet. See `docs/superpowers/specs/2026-12-0
 | `502` | the chain, or the facilitator during settlement, failed. When settlement is pending or its outcome is unknown, the body carries the settlement `transaction` if one exists. The body never carries URLs or keys. |
 
 Names are `<version label | tag>.<package>.<dnp|public>.dappnode.blossomlabs.eth`. The service resolves them on
-Arbitrum through `PackageRegistry.repoByLabel` and then `PackageRepo.getByVersion` (or `getTag` for tags such as
-`latest`). Before payment only `repoByLabel`, `getByVersion`/`getTag`, the attestation and the wallet balance are
-read; the version history (the previous version, up to 258 reads) is read by the paid job. v1 reads Arbitrum directly. The spec's Colibri path arrives with the CLI in the web app plan. A raw
+Arbitrum through the namespace's `PackageController.packageOf` (the package's resolver) and then that resolver's
+`contenthash` at the name's node (a version, or a tag such as `latest`). Before payment only `packageOf`, `contenthash`,
+the attestation and the wallet balance are read; the version history (`versionCount`/`versionAt`: the version string
+and the previous version, up to 258 reads) is read by the paid job. v1 reads Arbitrum directly. The spec's Colibri path arrives with the CLI in the web app plan. A raw
 contenthash is reviewed as given, with no previous version to compare against.
 
 `GET /review/:jobId` returns `{ status: queued|running|done|failed, releaseHash, attestationTx?, reportURI?, verdict?, error? }`.
@@ -106,7 +107,7 @@ a truncated reply or invalid JSON fails the job. No fallback model is used, beca
 | `AGENT_ID` | ERC-8004 agent id on Arbitrum One. The wallet must be its owner or operator, and this is checked at startup. |
 | `AGENT_KEY_FILE` | **Path** to a file holding the agent wallet's private key (`0x…`, mode 600). The key is never put in the environment. |
 | `REVIEW_REGISTRY` | `ReviewRegistry` address |
-| `PACKAGE_REGISTRY_DNP`, `PACKAGE_REGISTRY_PUBLIC` | `PackageRegistry` addresses on Arbitrum. A namespace whose variable is unset answers `404`. |
+| `PACKAGE_CONTROLLER_DNP`, `PACKAGE_CONTROLLER_PUBLIC` | `PackageController` addresses on Arbitrum (`dnp`, `public` in `deployments/arbitrum.l2names.json`). A namespace whose variable is unset answers `404`. |
 | `PRICE_USDC` | price per review, default `1` |
 | `X402_FACILITATOR_URL` | optional override of Coinbase's facilitator URL |
 | `CDP_API_KEY_ID`, `CDP_API_KEY_SECRET` | CDP keys for the facilitator |
