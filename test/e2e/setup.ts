@@ -1,5 +1,7 @@
 // End-to-end harness: one anvil node is both L1 and L2 (EthSelfRollup + SelfVerifier), with a
-// real Unruggable gateway serving storage proofs over CCIP-Read.
+// real Unruggable gateway serving storage proofs over CCIP-Read. L1: ENSv2 + UnruggableEnsResolver +
+// UniversalResolverV2. L2: ENSv2 trees (PermissionedRegistry + FixedPermissionedResolver clones) built by
+// L2NamesFactory, NamesController and PackageController.
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
@@ -19,7 +21,6 @@ import {
   zeroAddress,
 } from 'viem';
 import { foundry } from 'viem/chains';
-import { namehash } from 'viem/ens';
 import { JsonRpcProvider } from 'ethers';
 import { serve } from '@namestone/ezccip/serve';
 import { EthSelfRollup, Gateway, LATEST_BLOCK_TAG } from '@unruggable/gateways';
@@ -33,6 +34,14 @@ export const ALL_ROLES = BigInt('0x' + '1'.repeat(64));
 export const OWNER_TOKEN_ROLES =
   (1n << 24n) | (1n << 152n) | (1n << 20n) | (1n << 148n);
 const TTL = 365n * 24n * 3600n;
+const ROLE_REGISTRAR = 1n;
+const MAX_EXPIRY = 2n ** 64n - 1n; // L2 names never expire
+/**
+ * Code size limit for the anvil nodes. TODO(blocker): UnruggableEnsResolver is 26,948 bytes of runtime
+ * code (forge build --sizes), above EIP-170's 24,576, so it can't be deployed on Ethereum as is; drop this
+ * override once it fits.
+ */
+export const CODE_SIZE_LIMIT = 0x8000;
 export const BATCH_GATEWAY = 'x-batch-gateway:true';
 
 type Artifact = {
@@ -45,23 +54,24 @@ export function artifact(name: string, file = name): Artifact {
 }
 
 export const abis = {
-  resolver: artifact('UnruggableDurinResolver').abi,
+  resolver: artifact('UnruggableEnsResolver').abi,
   verifier: artifact('SelfVerifier').abi,
   permissioned: artifact('PermissionedRegistry').abi,
-  l2Registry: artifact('L2Registry').abi,
-  l2Factory: artifact('L2RegistryFactory').abi,
   ur: artifact('UniversalResolverV2').abi,
-  pkgFactory: artifact('PackageRegistryFactory').abi,
-  pkgRegistry: artifact('PackageRegistry').abi,
-  pkgRepo: artifact('PackageRepo').abi,
-  pkgResolver: artifact('UnruggablePackageResolver').abi,
+  factory: artifact('L2NamesFactory').abi,
+  fpr: artifact('FixedPermissionedResolver').abi,
+  names: artifact('NamesController').abi,
+  packages: artifact('PackageController').abi,
 };
 /** Every error the suite may see, for decoding reverts. */
 export const errorAbi: Abi = [
   ...abis.resolver,
   ...abis.verifier,
   ...abis.ur,
-  ...abis.l2Registry,
+  ...abis.permissioned,
+  ...abis.fpr,
+  ...abis.names,
+  ...abis.packages,
 ].filter((x) => x.type === 'error');
 
 /** DNS-encodes a dotted name. */
@@ -76,7 +86,7 @@ export function dnsEncode(name: string): Hex {
   return toHex(new Uint8Array(bytes));
 }
 
-async function freePort(): Promise<number> {
+export async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const s = createServer();
     s.unref();
@@ -88,7 +98,7 @@ async function freePort(): Promise<number> {
   });
 }
 
-function link(a: Artifact, libs: Record<string, Address>): Hex {
+export function link(a: Artifact, libs: Record<string, Address>): Hex {
   let hex = a.bytecode.object.slice(2);
   for (const file of Object.values(a.bytecode.linkReferences)) {
     for (const [lib, refs] of Object.entries(file)) {
@@ -110,6 +120,10 @@ export async function launch() {
     port,
     host: '127.0.0.1',
     binary: process.env.ANVIL_BIN ?? 'anvil',
+    hardfork: 'Cancun', // the L2 controllers use transient storage (EIP-1153)
+    // UnruggableEnsResolver's runtime code is above the EIP-170 limit (24,576 bytes); lifted here so its
+    // behaviour can be tested. See CODE_SIZE_LIMIT.
+    codeSizeLimit: CODE_SIZE_LIMIT,
   });
   await anvil.start();
   const rpcUrl = `http://127.0.0.1:${port}`;
@@ -117,7 +131,7 @@ export async function launch() {
   const client = createTestClient({ mode: 'anvil', chain: foundry, transport: http(rpcUrl) })
     .extend(publicActions)
     .extend(walletActions);
-  const [deployer, alice, bob, carol] = await client.getAddresses();
+  const [deployer, alice, bob, carol, dave] = await client.getAddresses();
 
   // gateway: proves against the latest block of the same node, no caching
   const provider = new JsonRpcProvider(rpcUrl, foundry.id, { staticNetwork: true });
@@ -184,7 +198,7 @@ export async function launch() {
     account: deployer,
   });
 
-  const resolver = await deploy('UnruggableDurinResolver', [root, [{ chainId: BigInt(foundry.id), verifier }]]);
+  const resolver = await deploy('UnruggableEnsResolver', [root, [{ chainId: BigInt(foundry.id), verifier }]]);
 
   /** Registers `label.eth` to `owner` with `resolver` and its own user registry. */
   async function registerEth(label: string, owner: Address, resolverAddr: Address = resolver) {
@@ -198,6 +212,18 @@ export async function launch() {
     });
     return userRegistry;
   }
+
+  /** Registers `sub.parent.eth` to `owner` with `resolver` (and `parent.eth` without a resolver). */
+  async function registerEthSub(parent: string, sub: string, owner: Address, resolverAddr: Address = resolver) {
+    const userRegistry = await registerEth(parent, owner, zeroAddress);
+    await send({
+      address: userRegistry,
+      abi: abis.permissioned,
+      functionName: 'register',
+      args: [sub, owner, zeroAddress, resolverAddr, OWNER_TOKEN_ROLES, (await now()) + TTL],
+      account: owner,
+    });
+  }
   await registerEth('example', alice);
 
   const ur = await deploy('UniversalResolverV2', [
@@ -206,38 +232,33 @@ export async function launch() {
     zeroAddress,
   ]);
 
-  // ---- Durin (L2): example.eth registry, alice admin + registrar, bob owns bob.example.eth
-  const l2Factory = await deploy('L2RegistryFactory', [await deploy('L2Registry')]);
+  // ---- L2 (same node): factory; example.eth NamesController tree (alice app admin + apex admin),
+  // bob holds bob.example.eth with his own resolver clone
+  const ops: L2Ops = { client, send, deploy, deployer };
+  const factory = await deployL2Factory(ops);
+  const newNamesTree = (name: string, admin: Address) => deployNamesTree(ops, factory, name, admin);
+  const issue = (tree: NamesTree, label: string, owner: Address) => issueName(ops, tree, label, owner);
+  const newPackageTree = (rootName: string, namespaces: string[], admin: Address) =>
+    deployPackageTree(ops, factory, rootName, namespaces, admin);
 
-  /** Deploys a Durin L2Registry for `name` with `admin` as base-node owner and registrar. */
-  async function deployL2Registry(name: string, admin: Address) {
-    const { result } = await client.simulateContract({
-      address: l2Factory,
-      abi: abis.l2Factory,
-      functionName: 'deployRegistry',
-      args: [name],
-      account: admin,
-    });
-    await send({ address: l2Factory, abi: abis.l2Factory, functionName: 'deployRegistry', args: [name], account: admin });
-    const reg = result as Address;
-    await send({ address: reg, abi: abis.l2Registry, functionName: 'addRegistrar', args: [admin], account: admin });
-    return reg;
-  }
-  const l2Registry = await deployL2Registry('example.eth', alice);
-  await send({
-    address: l2Registry,
-    abi: abis.l2Registry,
-    functionName: 'createSubnode',
-    args: [namehash('example.eth'), 'bob', bob, []],
-    account: alice,
-  });
+  const exampleTree = await newNamesTree('example.eth', alice);
+  const bobResolver = await issue(exampleTree, 'bob', bob);
+  await commitL2();
 
-  // ---- resolver config: example.eth (wildcard) -> L2 registry, chain default verifier
+  // ---- resolver config: example.eth (wildcard) -> the tree, base name example.eth, chain default verifier
   await send({
     address: resolver,
     abi: abis.resolver,
     functionName: 'setConfig',
-    args: [dnsEncode('example.eth'), 0n, l2Registry, true, zeroAddress],
+    args: [
+      dnsEncode('example.eth'),
+      0n,
+      exampleTree.registry,
+      exampleTree.apexResolver,
+      dnsEncode('example.eth'),
+      true,
+      zeroAddress,
+    ],
     account: alice,
   });
 
@@ -251,11 +272,11 @@ export async function launch() {
     anvil,
     rpcUrl,
     client,
-    accounts: { deployer, alice, bob, carol },
+    accounts: { deployer, alice, bob, carol, dave },
     resolver,
     verifier,
-    l2Registry,
-    l2Factory,
+    factory,
+    example: { ...exampleTree, bobResolver },
     ur,
     root,
     ethRegistry,
@@ -266,9 +287,90 @@ export async function launch() {
     commitL2,
     now,
     registerEth,
-    deployL2Registry,
+    registerEthSub,
+    newNamesTree,
+    issue,
+    newPackageTree,
     shutdown,
   };
+}
+
+// ------------------------------------------------------------------ L2 tree builders
+
+/** What the L2 builders need: a wallet client, a tx sender that throws on revert, a deployer. */
+export type L2Ops = {
+  client: { simulateContract: (...args: any[]) => Promise<any>; readContract: (...args: any[]) => Promise<any> };
+  send: (tx: any) => Promise<unknown>;
+  deploy: (name: string, args?: unknown[]) => Promise<Address>;
+  deployer: Address;
+};
+
+export type NamesTree = { controller: Address; registry: Address; apexResolver: Address; admin: Address };
+export type PackageTree = { root: Address; controllers: Record<string, Address> };
+
+/** Shared LabelStore + FixedPermissionedResolver implementation + L2NamesFactory. */
+export async function deployL2Factory(ops: L2Ops): Promise<Address> {
+  const labelStore = await ops.deploy('LabelStore', [zeroAddress]);
+  const impl = await ops.deploy('FixedPermissionedResolver', [ops.deployer]);
+  return ops.deploy('L2NamesFactory', [labelStore, impl]);
+}
+
+/** A NamesController tree for `name`, `admin` = app admin and apex admin. */
+export async function deployNamesTree(ops: L2Ops, factory: Address, name: string, admin: Address): Promise<NamesTree> {
+  const controller = await ops.deploy('NamesController', [factory, dnsEncode(name), [admin], admin]);
+  const read = (functionName: string) =>
+    ops.client.readContract({ address: controller, abi: abis.names, functionName }) as Promise<Address>;
+  return { controller, registry: await read('registry'), apexResolver: await read('apexResolver'), admin };
+}
+
+/** Issues `label` (connected, no records) to `owner` as the tree's app admin; returns its resolver clone. */
+export async function issueName(ops: L2Ops, tree: NamesTree, label: string, owner: Address): Promise<Address> {
+  await ops.send({ address: tree.controller, abi: abis.names, functionName: 'issue', args: [label, owner, [], false], account: tree.admin });
+  const [resolver] = (await ops.client.readContract({
+    address: tree.controller,
+    abi: abis.names,
+    functionName: 'nameOf',
+    args: [label],
+  })) as [Address, Address, boolean];
+  return resolver;
+}
+
+/**
+ * The package topology (spec §4): a root registry R whose labels are `namespaces`, each pointing at a
+ * PackageController's namespace registry (subregistry) and namespace resolver (resolver), registered
+ * reserved with max expiry. `admin` is every namespace's admin. R's only role holder is the deployer,
+ * with REGISTRAR alone (the production deploy then renounces it).
+ */
+export async function deployPackageTree(
+  ops: L2Ops,
+  factory: Address,
+  rootName: string,
+  namespaces: string[],
+  admin: Address,
+): Promise<PackageTree> {
+  const { result: root } = await ops.client.simulateContract({
+    address: factory,
+    abi: abis.factory,
+    functionName: 'newRegistry',
+    args: [ops.deployer, ROLE_REGISTRAR],
+    account: ops.deployer,
+  });
+  await ops.send({ address: factory, abi: abis.factory, functionName: 'newRegistry', args: [ops.deployer, ROLE_REGISTRAR], account: ops.deployer });
+  const controllers: Record<string, Address> = {};
+  for (const ns of namespaces) {
+    const controller = await ops.deploy('PackageController', [factory, dnsEncode(`${ns}.${rootName}`), [admin]]);
+    const read = (functionName: string) =>
+      ops.client.readContract({ address: controller, abi: abis.packages, functionName }) as Promise<Address>;
+    await ops.send({
+      address: root,
+      abi: abis.permissioned,
+      functionName: 'register',
+      args: [ns, zeroAddress, await read('registry'), await read('namespaceResolver'), 0n, MAX_EXPIRY],
+      account: ops.deployer,
+    });
+    controllers[ns] = controller;
+  }
+  return { root: root as Address, controllers };
 }
 
 /**

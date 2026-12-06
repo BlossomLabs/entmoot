@@ -9,7 +9,7 @@ import {
   zeroAddress,
 } from 'viem';
 import { namehash } from 'viem/ens';
-import { BATCH_GATEWAY, type Env, abis, dnsEncode, expectRevert, launch } from './setup';
+import { BATCH_GATEWAY, type Env, abis, dnsEncode, launch } from './setup';
 
 const profiles = parseAbi([
   'function addr(bytes32) view returns (address)',
@@ -63,23 +63,32 @@ async function directResolve(name: string, data: Hex): Promise<Hex> {
   })) as Hex;
 }
 
-async function l2(functionName: string, args: unknown[], account: Address = env.accounts.alice, address: Address = env.l2Registry) {
-  await env.send({ address, abi: abis.l2Registry, functionName, args, account } as any);
+/** A record write on an L2 `FixedPermissionedResolver`, then committed (provable). */
+async function l2Write(resolver: Address, functionName: string, args: unknown[], account: Address) {
+  await env.send({ address: resolver, abi: abis.fpr, functionName, args, account } as any);
   await env.commitL2();
 }
 
+/** bob writes his own records on his resolver clone (he holds the record roles while connected). */
 async function setBobRecords() {
   const node = namehash(BOB);
-  await l2('setText', [node, 'url', URL]);
-  await l2('setAddr', [node, env.accounts.bob]);
-  await l2('setContenthash', [node, CONTENTHASH]);
+  const { bob } = env.accounts;
+  await l2Write(env.example.bobResolver, 'setText', [node, 'url', URL], bob);
+  await l2Write(env.example.bobResolver, 'setAddr', [node, bob], bob);
+  await l2Write(env.example.bobResolver, 'setContenthash', [node, CONTENTHASH], bob);
 }
 
-describe('resolution through storage proofs', () => {
-  test('text/addr/contenthash from L2 through UniversalResolverV2', async () => {
+/** What ENSv2 itself answers on L2: the entry's resolver, read directly. */
+async function l2Text(resolver: Address, name: string, key: string) {
+  return env.client.readContract({ address: resolver, abi: abis.fpr, functionName: 'text', args: [namehash(name), key] });
+}
+
+describe('resolution through storage proofs (ENSv2 tree on L2)', () => {
+  test('text/addr/contenthash from L2 through UniversalResolverV2, equal to the L2 answer', async () => {
     await setBobRecords();
     const { client, ur } = env;
     expect(await client.getEnsText({ name: BOB, key: 'url', universalResolverAddress: ur })).toBe(URL);
+    expect(await l2Text(env.example.bobResolver, BOB, 'url')).toBe(URL);
     expect(await client.getEnsAddress({ name: BOB, universalResolverAddress: ur })).toBe(env.accounts.bob);
     const ch = await urResolve(BOB, contenthashCall(BOB));
     expect(decodeFunctionResult({ abi: profiles, functionName: 'contenthash', data: ch })).toBe(CONTENTHASH);
@@ -96,9 +105,9 @@ describe('resolution through storage proofs', () => {
     expect(decodeFunctionResult({ abi: profiles, functionName: 'text', data: result })).toBe(URL);
   });
 
-  test('record version bump clears records', async () => {
+  test('record version bump (clearRecords) clears records', async () => {
     await setBobRecords();
-    await l2('clearRecords', [namehash(BOB)]);
+    await l2Write(env.example.bobResolver, 'clearRecords', [namehash(BOB)], env.accounts.bob);
     const { client, ur } = env;
     // strict paths: a revert must throw, not read as "no record"
     const text = await urResolve(BOB, textCall(BOB, 'url'));
@@ -116,7 +125,7 @@ describe('resolution through storage proofs', () => {
   test('multicall mixes override and L2 in order', async () => {
     await setBobRecords();
     const node = namehash(BOB);
-    await l2('setText', [node, 'avatar', 'l2-avatar']);
+    await l2Write(env.example.bobResolver, 'setText', [node, 'avatar', 'l2-avatar'], env.accounts.bob);
     // alice (ENSv2 owner of example.eth) overrides `url` only
     await env.send({
       address: env.resolver,
@@ -151,40 +160,67 @@ describe('resolution through storage proofs', () => {
     expect(decodeAll(urResults)).toEqual(expected);
   });
 
-  test('unrelated baseNode reverts', async () => {
+  test('the same tree served under another L1 name reads the configured L2 base name', async () => {
+    // replaces Durin's baseNode check: an ENSv2 tree has no base node of its own; the config says
+    // which name its records are keyed under on L2
     const { alice } = env.accounts;
+    await setBobRecords();
     await env.registerEth('other', alice);
-    // a registry deployed for an unrelated name: its baseNode is namehash("foo.eth")
-    const foreign = await env.deployL2Registry('foo.eth', alice);
+    const setConfig = (l2BaseName: string) =>
+      env.send({
+        address: env.resolver,
+        abi: abis.resolver,
+        functionName: 'setConfig',
+        args: [dnsEncode('other.eth'), 0n, env.example.registry, zeroAddress, dnsEncode(l2BaseName), true, zeroAddress],
+        account: alice,
+      });
+    await setConfig('example.eth');
+    expect(
+      await env.client.getEnsText({ name: 'bob.other.eth', key: 'url', universalResolverAddress: env.ur, strict: true }),
+    ).toBe(URL);
+    // a base name the tree isn't keyed under: the walk finds bob's resolver, the record node is empty
+    await setConfig('other.eth');
+    expect(
+      await env.client.getEnsText({ name: 'bob.other.eth', key: 'url', universalResolverAddress: env.ur, strict: true }),
+    ).toBeNull();
+  });
+
+  test('apex records come from the apex resolver; unknown labels resolve empty', async () => {
+    const { client, ur } = env;
     await env.send({
-      address: env.resolver,
-      abi: abis.resolver,
-      functionName: 'setConfig',
-      args: [dnsEncode('other.eth'), 0n, foreign, true, zeroAddress],
-      account: alice,
+      address: env.example.controller,
+      abi: abis.names,
+      functionName: 'setApexRecords',
+      args: [[encodeFunctionData({ abi: abis.fpr, functionName: 'setText', args: [namehash('example.eth'), 'url', 'apex-url'] })]],
+      account: env.accounts.alice,
     });
-    await expectRevert(
-      env.client.getEnsText({ name: 'x.other.eth', key: 'url', universalResolverAddress: env.ur, strict: true }),
-      'BaseNodeMismatch',
-      [namehash('foo.eth')],
+    await env.commitL2();
+    expect(await client.getEnsText({ name: 'example.eth', key: 'url', universalResolverAddress: ur, strict: true })).toBe(
+      'apex-url',
     );
-    await expectRevert(directResolve('x.other.eth', textCall('x.other.eth', 'url')), 'BaseNodeMismatch', [
-      namehash('foo.eth'),
-    ]);
+    expect(
+      await client.getEnsText({ name: 'nobody.example.eth', key: 'url', universalResolverAddress: ur, strict: true }),
+    ).toBeNull();
   });
 
   test('this-name-only config does not answer descendants', async () => {
-    const { alice } = env.accounts;
+    const { alice, bob } = env.accounts;
     await env.registerEth('solo', alice);
-    const reg = await env.deployL2Registry('solo.eth', alice);
-    await l2('setText', [namehash('solo.eth'), 'url', 'solo-url'], alice, reg);
-    await l2('createSubnode', [namehash('solo.eth'), 'sub', env.accounts.bob, []], alice, reg);
-    await l2('setText', [namehash('sub.solo.eth'), 'url', 'sub-url'], alice, reg);
+    const solo = await env.newNamesTree('solo.eth', alice);
+    await env.send({
+      address: solo.controller,
+      abi: abis.names,
+      functionName: 'setApexRecords',
+      args: [[encodeFunctionData({ abi: abis.fpr, functionName: 'setText', args: [namehash('solo.eth'), 'url', 'solo-url'] })]],
+      account: alice,
+    });
+    const sub = await env.issue(solo, 'sub', bob);
+    await l2Write(sub, 'setText', [namehash('sub.solo.eth'), 'url', 'sub-url'], bob);
     await env.send({
       address: env.resolver,
       abi: abis.resolver,
       functionName: 'setConfig',
-      args: [dnsEncode('solo.eth'), 0n, reg, false, zeroAddress],
+      args: [dnsEncode('solo.eth'), 0n, solo.registry, solo.apexResolver, dnsEncode('solo.eth'), false, zeroAddress],
       account: alice,
     });
     const { client, ur } = env;
