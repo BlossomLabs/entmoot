@@ -138,6 +138,7 @@ async function run(argv: string[], extra: Record<string, unknown> = {}) {
   const docker = (extra.docker as ReturnType<typeof dockerStub>) ?? dockerStub();
   const code = await pull(argv, {
     universalResolver: env.ur as Address,
+    ensResolver: env.resolver as Address,
     fetch: ipfs.fetch,
     gateway: 'https://gw.test',
     spawn: docker.spawn,

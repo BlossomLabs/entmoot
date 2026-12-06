@@ -53,6 +53,8 @@ export type PullDeps = {
   bakedCheckpoint: () => Checkpoint;
   /** Default: the deployment's Universal Resolver. */
   universalResolver?: Address;
+  /** The only resolver whose answers count. Default: the deployment's resolver. */
+  ensResolver?: Address;
   /** IPFS gateway (untrusted). Default: DEFAULT_GATEWAY. */
   gateway?: string;
   fetch?: typeof fetch;
@@ -381,6 +383,7 @@ export async function pull(argv: string[], deps: PullDeps): Promise<number> {
       signal,
       ...(target.kind ? { kind: target.kind } : {}),
       ...(deps.universalResolver ? { universalResolver: deps.universalResolver } : {}),
+      ...(deps.ensResolver ? { ensResolver: deps.ensResolver } : {}),
     });
     cid = release.cid;
     say(`✓ ${STEP_LABEL.colibri}: ${STEP_OK.colibri}`);
