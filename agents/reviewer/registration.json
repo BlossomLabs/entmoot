@@ -1,0 +1,16 @@
+{
+  "type": "https://eips.ethereum.org/EIPS/eip-8004#registration-v1",
+  "name": "Blossom Labs DAppNode reviewer",
+  "description": "Reviews published DAppNode package releases for 1 USDC over x402 on Arbitrum One: verifies the release against its IPFS CID, checks manifest, compose and setup wizard, scans every file and image layer for secrets, matches image SBOMs against advisories published before the review, adds a model-written review, pins the report to IPFS and attests Pass or Problems in ReviewRegistry. TEMPLATE: replace every REPLACE_ME before registering.",
+  "image": "ipfs://REPLACE_ME",
+  "services": [
+    { "name": "web", "endpoint": "https://REPLACE_ME/" },
+    { "name": "x402", "endpoint": "https://REPLACE_ME/review", "version": "2" }
+  ],
+  "x402Support": true,
+  "active": true,
+  "registrations": [
+    { "agentId": 0, "agentRegistry": "eip155:42161:0x8004A169FB4a3325136EB29fA0ceB6D2e539a432" }
+  ],
+  "supportedTrust": ["reputation"]
+}

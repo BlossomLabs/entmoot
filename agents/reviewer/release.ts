@@ -20,6 +20,11 @@ export type Release = {
    * release may disclose risks. A disclosure must be self-contained within one entry.
    */
   disclosure: string[];
+  /**
+   * Env files deploy-time compose would load: a root `.env` (interpolation) and every shipped file a service names
+   * in `env_file`. The checks interpolate as if variables were unset, so a shipped env file is reported separately.
+   */
+  envFiles: string[];
 };
 
 export const MANIFEST_FILE = 'dappnode_package.json';
@@ -57,6 +62,19 @@ const leaves = (v: unknown, depth = 0): string[] =>
   typeof v === 'string' ? [v] : v && typeof v === 'object' && depth < 10 ? Object.values(v).flatMap((x) => leaves(x, depth + 1)) : [];
 const sentences = (s: string): string[] => s.split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter(Boolean);
 
+/** Relative paths named by `env_file` (string, list of strings or `{ path }`) across services. */
+function envFileRefs(services: Record<string, any>): string[] {
+  const out: string[] = [];
+  for (const svc of Object.values(services)) {
+    const v = svc?.env_file;
+    for (const x of Array.isArray(v) ? v : v === undefined ? [] : [v]) {
+      const p = typeof x === 'string' ? x : typeof x?.path === 'string' ? x.path : undefined;
+      if (p) out.push(p.replace(/^\.\//, ''));
+    }
+  }
+  return out;
+}
+
 /** Parses a release directory. Never executes or follows anything inside it. */
 export async function loadRelease(dir: string): Promise<Release> {
   const manifest = JSON.parse((await readText(join(dir, MANIFEST_FILE), true))!);
@@ -73,6 +91,8 @@ export async function loadRelease(dir: string): Promise<Release> {
       const m = PLATFORM.exec(name);
       return { name, path: join(dir, name), platform: m ? (`linux/${m[1].toLowerCase()}` as Platform) : undefined };
     });
+  const shipped = new Set(files);
+  const envFiles = [...new Set(['.env', ...envFileRefs(services)])].filter((f) => shipped.has(f)).sort();
   const disclosure = leaves(manifest.warnings).flatMap(sentences).map((x) => x.toLowerCase());
   return {
     dir,
@@ -82,5 +102,6 @@ export async function loadRelease(dir: string): Promise<Release> {
     files,
     archives,
     disclosure,
+    envFiles,
   };
 }
