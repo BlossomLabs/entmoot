@@ -113,6 +113,23 @@ describe('package resolution through storage proofs', () => {
     expect(await text(`prysm.${DNP}`, 'agent-endpoint[mcp]')).toBe('https://prysm.example/mcp');
   });
 
+  test('version text records: by version name and through a tag', async () => {
+    const { alice } = env.accounts;
+    await env.send({ address: prysmRepo, abi: abis.pkgRepo, functionName: 'setVersionText', args: ['1.0.0', 'notes', 'first release'], account: alice });
+    await env.send({ address: prysmRepo, abi: abis.pkgRepo, functionName: 'setVersionText', args: ['1.0.1', 'security', 'audited by agent 7'], account: alice });
+    await env.commitL2();
+    expect(await text(`v1-0-0.prysm.${DNP}`, 'notes')).toBe('first release');
+    expect(await text(`v1-0-1.prysm.${DNP}`, 'security')).toBe('audited by agent 7');
+    expect(await text(`v1-0-0.prysm.${DNP}`, 'security')).toBeNull();
+    // `latest` points at 1.0.0 after the setTag above; move it to 1.0.1 and read through the tag
+    await env.send({ address: prysmRepo, abi: abis.pkgRepo, functionName: 'setTag', args: ['latest', '1.0.1'], account: alice });
+    await env.commitL2();
+    expect(await text(`latest.prysm.${DNP}`, 'security')).toBe('audited by agent 7');
+    expect(await text(`latest.prysm.${DNP}`, 'notes')).toBeNull();
+    expect(await text(`v9-9-9.prysm.${DNP}`, 'notes')).toBeNull();
+    expect(await text(`nightly.prysm.${DNP}`, 'notes')).toBeNull();
+  });
+
   test('unknown package or version resolves empty', async () => {
     expect(await contenthash(`nope.${DNP}`)).toBe('0x');
     expect(await contenthash(`v9-9-9.prysm.${DNP}`)).toBe('0x');

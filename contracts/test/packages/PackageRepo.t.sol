@@ -110,9 +110,56 @@ contract PackageRepoTest is Test {
         repo.setText("description", "");
         assertEq(repo.text("description"), "");
         vm.stopPrank();
+    }
+
+    function test_setText_publisher() public {
         vm.prank(pub);
+        repo.setText("description", "by publisher");
+        assertEq(repo.text("description"), "by publisher");
+        vm.prank(address(0xBAD));
         vm.expectRevert();
         repo.setText("description", "no");
+    }
+
+    function test_versionText_slot6() public {
+        vm.prank(pub);
+        repo.newVersion("3.0.29", C1);
+        vm.prank(pub);
+        repo.setVersionText("3.0.29", "notes", "hi");
+        bytes32 outer = keccak256(abi.encode(PackageNames.labelhash("v3-0-29"), uint256(6)));
+        bytes32 w = vm.load(address(repo), keccak256(abi.encode(keccak256("notes"), outer)));
+        assertEq(uint8(uint256(w) & 0xff), 4); // short string "hi": len*2
+        assertEq(bytes2(w), bytes2("hi"));
+        assertEq(repo.versionText("3.0.29", "notes"), "hi");
+    }
+
+    function test_setVersionText_roles() public {
+        vm.prank(pub);
+        repo.setVersionText("1.0.0", "notes", "a");
+        vm.prank(admin);
+        repo.setVersionText("1.0.1", "notes", "b");
+        assertEq(repo.versionText("1.0.0", "notes"), "a");
+        assertEq(repo.versionText("1.0.1", "notes"), "b");
+        address stranger = address(0xBAD);
+        bytes32 role = repo.CREATE_VERSION_ROLE();
+        vm.prank(stranger);
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, stranger, role)
+        );
+        repo.setVersionText("1.0.0", "notes", "x");
+        vm.prank(pub);
+        vm.expectRevert(abi.encodeWithSelector(UnknownVersion.selector, "9.9.9"));
+        repo.setVersionText("9.9.9", "notes", "x");
+    }
+
+    function test_versionText_overwrite() public {
+        vm.startPrank(pub);
+        repo.setVersionText("1.0.0", "notes", "one");
+        repo.setVersionText("1.0.0", "notes", "two");
+        assertEq(repo.versionText("1.0.0", "notes"), "two");
+        repo.setVersionText("1.0.0", "notes", "");
+        assertEq(repo.versionText("1.0.0", "notes"), "");
+        vm.stopPrank();
     }
 
     function test_storageLayout() public {

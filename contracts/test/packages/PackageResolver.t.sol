@@ -92,6 +92,15 @@ contract PackageResolverTest is Test {
         return abi.encodeCall(ITextResolver.text, (bytes32(0), key));
     }
 
+    function _vals4(bytes memory a, bytes memory b, bytes memory c, bytes memory d)
+        internal
+        pure
+        returns (bytes[] memory v)
+    {
+        v = new bytes[](4);
+        (v[0], v[1], v[2], v[3]) = (a, b, c, d);
+    }
+
     function _vals(bytes memory a, bytes memory b, bytes memory c) internal pure returns (bytes[] memory v) {
         v = new bytes[](3);
         (v[0], v[1], v[2]) = (a, b, c);
@@ -150,9 +159,8 @@ contract PackageResolverTest is Test {
     }
 
     function test_noLookupWhenNothingToRead() public view {
-        // NAMESPACE contenthash, VERSION text, addr anywhere: empty, no OffchainLookup
+        // NAMESPACE contenthash, addr anywhere: empty, no OffchainLookup
         assertEq(r.resolve(_enc("dnp.x.eth"), _ch()), abi.encode(bytes("")));
-        assertEq(r.resolve(_enc("v1-0-0.prysm.dnp.x.eth"), _text("description")), abi.encode(""));
         assertEq(
             r.resolve(_enc("prysm.dnp.x.eth"), abi.encodeCall(IAddrResolver.addr, (bytes32(0)))), abi.encode(address(0))
         );
@@ -195,7 +203,7 @@ contract PackageResolverTest is Test {
         // library builds the same request
         Query[] memory qs = new Query[](1);
         qs[0] = Query(Kind.CONTENTHASH, 0, "", 0);
-        GatewayRequest memory lib = PackageRequests.forPackage(dnpReg, _lh("prysm"), _lh("v1-0-0"), qs);
+        GatewayRequest memory lib = PackageRequests.forPackage(dnpReg, _lh("prysm"), _lh("v1-0-0"), true, qs);
         assertEq(lib.ops, _expectedVersionRequest().ops);
 
         assertEq(r.resolveCallback(_vals(_repoWord(), CH, ""), 0, l.ses.carry), abi.encode(CH));
@@ -256,16 +264,39 @@ contract PackageResolverTest is Test {
     }
 
     function test_versionMulticall_mixed() public view {
-        // text on VERSION needs no output; only the contenthash's two outputs are requested
+        // version text = 1 output, contenthash = 2 outputs (after the repo output)
         bytes[] memory calls = new bytes[](2);
-        calls[0] = _text("description");
+        calls[0] = _text("notes");
         calls[1] = _ch();
         Lookup memory l =
             _captureLookup(_enc("v1-0-0.prysm.dnp.x.eth"), abi.encodeCall(IMulticallable.multicall, (calls)));
-        assertEq(l.callData, abi.encodeCall(IGatewayProtocol.proveRequest, (CTX, _expectedVersionRequest())));
-        bytes[] memory res = abi.decode(r.resolveCallback(_vals(_repoWord(), "", CH), 0, l.ses.carry), (bytes[]));
-        assertEq(res[0], abi.encode(""));
+        GatewayRequest memory req = GatewayFetcher.newRequest(4);
+        req.setTarget(dnpReg);
+        req.setSlot(6).push(_lh("prysm")).follow().read();
+        req.dup().setOutput(0);
+        req.requireNonzero(1);
+        req.target();
+        req.setSlot(6).push(_lh("v1-0-0")).follow().push(_lh("notes")).follow().readBytes().setOutput(1);
+        req.setSlot(2).push(_lh("v1-0-0")).follow().readBytes().setOutput(2);
+        req.setSlot(3).push(_lh("v1-0-0")).follow().read();
+        req.setSlot(2).follow().readBytes().setOutput(3);
+        assertEq(l.callData, abi.encodeCall(IGatewayProtocol.proveRequest, (CTX, req)));
+        bytes[] memory res = abi.decode(r.resolveCallback(_vals4(_repoWord(), "hi", "", CH), 0, l.ses.carry), (bytes[]));
+        assertEq(res[0], abi.encode("hi"));
         assertEq(res[1], abi.encode(CH));
+    }
+
+    function test_tagTextRequestShape() public view {
+        Lookup memory l = _captureLookup(_enc("latest.prysm.dnp.x.eth"), _text("notes"));
+        GatewayRequest memory req = GatewayFetcher.newRequest(2);
+        req.setTarget(dnpReg);
+        req.setSlot(6).push(_lh("prysm")).follow().read();
+        req.dup().setOutput(0);
+        req.requireNonzero(1);
+        req.target();
+        req.setSlot(3).push(_lh("latest")).follow().read();
+        req.setSlot(6).follow().push(_lh("notes")).follow().readBytes().setOutput(1);
+        assertEq(l.callData, abi.encodeCall(IGatewayProtocol.proveRequest, (CTX, req)));
     }
 
     // ------------------------------------------------------------------ NAMESPACE
@@ -422,6 +453,10 @@ contract PackageResolverLocalTest is Test {
         prysm.setTag("stable", "1.0.0");
         vm.prank(dev);
         prysm.setText("description", "Prysm consensus client");
+        vm.startPrank(pub);
+        prysm.setVersionText("1.0.0", "notes", "hi");
+        prysm.setVersionText("1.0.0", "security", "audited");
+        vm.stopPrank();
         vm.prank(admin);
         reg.setText("agent-context", "Use dappnode packages");
 
@@ -483,5 +518,42 @@ contract PackageResolverLocalTest is Test {
     function test_e2e_unknownPackage() public view {
         assertEq(_resolve("v1-0-0.geth.dnp.dappnode.blossomlabs.eth", _ch()), abi.encode(bytes("")));
         assertEq(_resolve("geth.dnp.dappnode.blossomlabs.eth", _text("description")), abi.encode(""));
+    }
+
+    function test_text_version() public view {
+        string memory p = ".prysm.dnp.dappnode.blossomlabs.eth";
+        assertEq(_resolve(string.concat("v1-0-0", p), _text("notes")), abi.encode("hi"));
+        assertEq(_resolve(string.concat("v1-0-0", p), _text("security")), abi.encode("audited"));
+        assertEq(_resolve(string.concat("v1-1-0", p), _text("notes")), abi.encode(""));
+    }
+
+    function test_text_tag() public {
+        string memory p = ".prysm.dnp.dappnode.blossomlabs.eth";
+        assertEq(_resolve(string.concat("stable", p), _text("notes")), abi.encode("hi"));
+        assertEq(_resolve(string.concat("latest", p), _text("notes")), abi.encode(""));
+        vm.prank(pub);
+        prysm.setTag("latest", "1.0.0");
+        assertEq(_resolve(string.concat("latest", p), _text("notes")), abi.encode("hi"));
+    }
+
+    function test_text_unknownLabel() public view {
+        string memory p = ".prysm.dnp.dappnode.blossomlabs.eth";
+        assertEq(_resolve(string.concat("v9-9-9", p), _text("notes")), abi.encode(""));
+        assertEq(_resolve(string.concat("nope", p), _text("notes")), abi.encode(""));
+        assertEq(_resolve("v1-0-0.geth.dnp.dappnode.blossomlabs.eth", _text("notes")), abi.encode(""));
+    }
+
+    function test_text_version_multicall() public view {
+        bytes[] memory calls = new bytes[](3);
+        calls[0] = _ch();
+        calls[1] = _text("notes");
+        calls[2] = _text("security");
+        bytes[] memory res = abi.decode(
+            _resolve("v1-0-0.prysm.dnp.dappnode.blossomlabs.eth", abi.encodeCall(IMulticallable.multicall, (calls))),
+            (bytes[])
+        );
+        assertEq(res[0], abi.encode(CH0));
+        assertEq(res[1], abi.encode("hi"));
+        assertEq(res[2], abi.encode("audited"));
     }
 }

@@ -109,11 +109,12 @@ contract UnruggablePackageResolver is GatewayFetchTarget, IExtendedResolver, IER
         }
         if (lookups == 0) return _emptyResults(multi, qs);
         if (PackageRequests.totalOutputs(kind, qs) > MAX_OUTPUTS) revert TooManyRecords();
+        bool isVersionLabel = _isVersionLabel(name);
         fetch(
             verifier,
             kind == NameKind.NAMESPACE
                 ? PackageRequests.forNamespace(registry, qs)
-                : PackageRequests.forPackage(registry, packageHash, labelHash, qs),
+                : PackageRequests.forPackage(registry, packageHash, labelHash, isVersionLabel, qs),
             this.resolveCallback.selector,
             abi.encode(kind, data),
             new string[](0)
@@ -152,7 +153,14 @@ contract UnruggablePackageResolver is GatewayFetchTarget, IExtendedResolver, IER
     }
 
     // ------------------------------------------------------------------ helpers
+
     // (decode / wrap / empty encodings copied from UnruggableDurinResolver)
+
+    /// @dev Whether the first label of the DNS-encoded `name` is `v` followed by a digit (a version
+    ///      label; `PackageNames.checkTag` keeps tags from looking like this).
+    function _isVersionLabel(bytes calldata name) internal pure returns (bool) {
+        return name.length > 2 && uint8(name[0]) >= 2 && name[1] == "v" && name[2] >= "0" && name[2] <= "9";
+    }
 
     function _emptyResults(bool multi, Query[] memory qs) internal pure returns (bytes memory) {
         bytes[] memory empty = new bytes[](qs.length);
