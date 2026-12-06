@@ -12,8 +12,9 @@ import TagBadge from '../components/packages/TagBadge';
 import TrustLabel from '../components/packages/TrustLabel';
 import { CouldNotVerify, failureOf } from '../components/packages/VerifySteps';
 import VersionList, { versionPath } from '../components/packages/VersionList';
-import { type Ns, type PackageDetail, IndexError, avatarUrl, fetchPackage, isNs } from '../lib/index-api';
-import { ReleaseError, checkPackageName, resolveRelease, versionName } from '../lib/packages';
+import { type Ns, type PackageDetail, IndexError, avatarUrl, isNs } from '../lib/index-api';
+import { ReleaseError, checkPackageName, versionName } from '../lib/packages';
+import { packageQuery, releaseQuery } from '../lib/queries';
 import { type DappnodeManifest, type ReleaseFile, downloadFile, releaseFiles, releaseManifest } from '../lib/release';
 
 export function meta({ params }: { params: { name?: string } }) {
@@ -22,12 +23,6 @@ export function meta({ params }: { params: { name?: string } }) {
 
 const AVATAR_FILE = 'avatar.png';
 const MAX_AVATAR_BYTES = 1024 * 1024;
-
-export const packageQuery = (ns: Ns, name: string) => ({
-  queryKey: ['index', 'package', ns, name] as const,
-  queryFn: ({ signal }: { signal: AbortSignal }) => fetchPackage(ns, name, signal),
-  staleTime: 60_000,
-});
 
 /** The release's avatar, streamed through downloadFile's CID checks into memory. */
 async function verifiedAvatar(file: ReleaseFile, signal: AbortSignal): Promise<Blob> {
@@ -151,11 +146,8 @@ export default function Package() {
 
   const index = useQuery({ ...packageQuery(ns as Ns, name ?? ''), enabled: valid });
   const latest = useQuery({
-    queryKey: ['release', ns, name, null] as const,
-    queryFn: ({ signal }) => resolveRelease(ns as Ns, name!, undefined, { signal }),
+    ...releaseQuery(ns as Ns, name ?? ''),
     enabled: valid,
-    retry: false,
-    staleTime: 60_000,
   });
   const cid = latest.data?.cid;
   const manifest = useQuery({

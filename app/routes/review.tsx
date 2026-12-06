@@ -17,7 +17,8 @@ import { fallbackReviewer } from '../config';
 import { deployment } from '../lib/deployments';
 import { type Ns, isNs } from '../lib/index-api';
 import { type StoredJob, clearJob, jobKey, liveAuthorization, loadJob, maybePaid, saveJob } from '../lib/jobs';
-import { type ReleaseKind, resolveRelease, versionName } from '../lib/packages';
+import { type ReleaseKind, versionName } from '../lib/packages';
+import { releaseQuery } from '../lib/queries';
 import { type ReviewJson, type ReviewerJson, isHttpUrl, isoDay, reportHref, reviewerName } from '../lib/reviews-api';
 import { WalletProvider, type WalletState, useWallet } from '../lib/wallet';
 import { ARBITRUM_ONE, type Attestation, Cancelled, type JobStatus, MAX_PRICE, MaybePaid, PaymentRejected, type Price, payForReview, watchJob } from '../lib/x402';
@@ -100,11 +101,8 @@ function RequestReview() {
 
   // Same query as the Version page: the verified resolve of this release.
   const release = useQuery({
-    queryKey: ['release', ns, name, version, kind] as const,
-    queryFn: ({ signal }) => resolveRelease(ns as Ns, name, version, kind ? { kind, signal } : { signal }),
+    ...releaseQuery(ns as Ns, name, version, kind),
     enabled: ensName !== undefined,
-    retry: false,
-    staleTime: 60_000,
   });
   const ok = (id: string) => !!release.data?.steps.some((s) => s.id === id && s.status === 'ok');
   const verified = release.isSuccess && ok('colibri') && ok('proof');

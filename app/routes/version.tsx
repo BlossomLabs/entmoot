@@ -13,9 +13,9 @@ import TrustLabel from '../components/packages/TrustLabel';
 import VerifySteps, { failureOf } from '../components/packages/VerifySteps';
 import { ReleaseReviews } from '../components/reviews/ReviewList';
 import { type Ns, isNs } from '../lib/index-api';
-import { type ReleaseKind, type VerifyStep, ReleaseError, resolveRelease, versionName } from '../lib/packages';
+import { type ReleaseKind, type VerifyStep, ReleaseError, versionName } from '../lib/packages';
+import { packageQuery, releaseQuery } from '../lib/queries';
 import { releaseFiles, releaseManifest } from '../lib/release';
-import { packageQuery } from './package';
 
 export function meta({ params }: { params: { name?: string; version?: string } }) {
   return [{ title: `${params.name ?? 'Package'} ${params.version ?? ''} · Entmoot` }];
@@ -52,11 +52,8 @@ export default function Version() {
   const isTag = kind !== 'version' && !PLAIN_VERSION.test(version);
 
   const release = useQuery({
-    queryKey: ['release', ns, name, version, kind] as const,
-    queryFn: ({ signal }) => resolveRelease(ns as Ns, name, version, kind ? { kind, signal } : { signal }),
+    ...releaseQuery(ns as Ns, name, version, kind),
     enabled: valid,
-    retry: false,
-    staleTime: 60_000,
   });
   const cid = release.data?.cid;
   const files = useQuery({

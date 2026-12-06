@@ -16,8 +16,9 @@ import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router';
 import { type Address, type Hex, BaseError, ContractFunctionRevertedError, keccak256 } from 'viem';
 import { deployment } from '../../lib/deployments';
-import { NAMESPACES, type Ns, fetchPackage, fetchPackages, isNs } from '../../lib/index-api';
-import { type ReleaseKind, readRootText, resolveRelease, versionName } from '../../lib/packages';
+import { NAMESPACES, type Ns, isNs } from '../../lib/index-api';
+import { type ReleaseKind, readRootText, versionName } from '../../lib/packages';
+import { packageQuery, packagesQuery, releaseQuery } from '../../lib/queries';
 import { isoDay, reviewerName, vettedReviews } from '../../lib/reviews-api';
 import { commitmentOfReportHash, newSalt } from '../../../reviews/evidence';
 import { type ClaimArgs, type WalletState, useWallet } from '../../lib/wallet';
@@ -132,12 +133,10 @@ export default function ClaimForm({ onRelease }: { onRelease?: (contenthash: Hex
   /** The picker was edited since the release was checked: filing waits for "Check release". */
   const stale = !!selected && !!draft && (draft.ns !== selected.ns || draft.name !== selected.name || draft.version !== selected.version);
 
+  // the same cache entry as the Version and Review pages; disabled (never run) until a release is picked
   const release = useQuery({
-    queryKey: ['release', selected?.ns, selected?.name, selected?.version, selected?.kind] as const,
-    queryFn: ({ signal }) => resolveRelease(selected!.ns, selected!.name, selected!.version, selected!.kind ? { kind: selected!.kind, signal } : { signal }),
+    ...releaseQuery(selected?.ns ?? 'dnp', selected?.name ?? '', selected?.version, selected?.kind),
     enabled: !!selected,
-    retry: false,
-    staleTime: 60_000,
   });
   const ok = (id: string) => !!release.data?.steps.some((s) => s.id === id && s.status === 'ok');
   const verified = release.isSuccess && ok('colibri') && ok('proof');
@@ -205,14 +204,9 @@ function ReleasePicker({
   const [error, setError] = useState<string>();
   useEffect(() => onDraft({ ns, name, version }), [ns, name, version, onDraft]);
   // the index only suggests names and versions; whatever is picked is resolved verified
-  const packages = useQuery({ queryKey: ['index', 'packages', ns] as const, queryFn: ({ signal }) => fetchPackages(ns, signal), staleTime: 60_000 });
+  const packages = useQuery(packagesQuery(ns));
   const known = !!packages.data?.some((p) => p.name === name);
-  const detail = useQuery({
-    queryKey: ['index', 'package', ns, name] as const,
-    queryFn: ({ signal }) => fetchPackage(ns, name, signal),
-    enabled: known,
-    staleTime: 60_000,
-  });
+  const detail = useQuery({ ...packageQuery(ns, name), enabled: known });
   const versions = detail.data?.versionsList ?? [];
 
   function submit(e: FormEvent) {
