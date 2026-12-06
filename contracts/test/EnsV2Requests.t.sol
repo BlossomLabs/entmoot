@@ -15,7 +15,14 @@ import {GatewayRequest} from "@unruggable/gateways/GatewayRequest.sol";
 import {GatewayVM, ProofSequence} from "@unruggable/gateways/GatewayVM.sol";
 import {IVerifierHooks} from "@unruggable/gateways/IVerifierHooks.sol";
 import {Kind, Query} from "../src/ResolverTypes.sol";
-import {EnsV2Requests, TooDeep, InvalidLabels, InvalidOutputs} from "../src/EnsV2Requests.sol";
+import {
+    EnsV2Requests,
+    TooDeep,
+    InvalidLabels,
+    InvalidOutputs,
+    L1TimeMismatch,
+    UnsupportedContentType
+} from "../src/EnsV2Requests.sol";
 import {EnsV2Layout} from "../src/l2/EnsV2Layout.sol";
 import {FixedPermissionedResolver} from "../src/l2/FixedPermissionedResolver.sol";
 import {L2NamesFactory} from "../src/l2/L2NamesFactory.sol";
@@ -44,7 +51,8 @@ contract EnsV2LocalHooks is IVerifierHooks, Test {
 ///         alice (connected), bob (emancipated)
 ///   inh   reserved in root -> s1, resolver x
 ///         a (s1, no resolver) -> s2;  b (s2, no resolver) -> s3;  c (s3) resolver z
-///         old (s1, resolver y, unregistered: the documented conservative case; not in the fuzz pool)
+///         old (s1, resolver y, unregistered: x serves it, as in ENSv2)
+///         ex1 (s1, resolver y, expires T0 + 1500) -> sx;  q (sx, resolver z, expires T0 + 500)
 ///   gone  root, resolver x, subregistry sg (sg: a -> resolver z), then unregistered
 ///   exp   root, resolver x, subregistry se (se: y, no resolver), expires at T0 + 1000
 contract EnsV2RequestsTest is Test {
@@ -72,10 +80,12 @@ contract EnsV2RequestsTest is Test {
     PermissionedRegistry s3;
     PermissionedRegistry sg;
     PermissionedRegistry se;
+    PermissionedRegistry sx;
     FixedPermissionedResolver x;
     FixedPermissionedResolver y;
     FixedPermissionedResolver z;
     uint64 expAt;
+    uint64 t0;
 
     address nsAdmin = makeAddr("nsAdmin");
     address pkgAdmin = makeAddr("pkgAdmin");
@@ -148,11 +158,22 @@ contract EnsV2RequestsTest is Test {
         x.setText(_node("c.b.a.inh"), "k", "shadowed"); // c has its own resolver: never served
         z.setText(_node("c.b.a.inh"), "k", "deep");
         z.setContenthash(_node("c.b.a.inh"), CH1);
-        // old: unregistered entry below a resolver-bearing ancestor (conservative empty)
+        // old: unregistered entry below a resolver-bearing ancestor (x serves it, as in ENSv2)
         s1.register("old", address(0), IRegistry(address(0)), address(y), 0, MAX);
         y.setText(_node("old.inh"), "k", "old-y");
         x.setText(_node("old.inh"), "k", "old-x");
         s1.unregister(LibLabel.id("old"));
+
+        // ex1/q: expiring entries below a resolver-bearing ancestor, the deeper one expiring first
+        t0 = uint64(block.timestamp);
+        sx = factory.newRegistry(address(this), ROOT_ROLES);
+        s1.register("ex1", address(0), IRegistry(address(sx)), address(y), 0, t0 + 1500);
+        sx.register("q", address(0), IRegistry(address(0)), address(z), 0, t0 + 500);
+        x.setText(_node("ex1.inh"), "k", "ex1-x");
+        y.setText(_node("ex1.inh"), "k", "ex1-y");
+        x.setText(_node("q.ex1.inh"), "k", "q-x");
+        y.setText(_node("q.ex1.inh"), "k", "q-y");
+        z.setText(_node("q.ex1.inh"), "k", "q-z");
 
         // gone: registered then unregistered (resolver and subregistry stay in storage)
         sg = factory.newRegistry(address(this), ROOT_ROLES);
@@ -214,7 +235,15 @@ contract EnsV2RequestsTest is Test {
     }
 
     function _records(string memory rel, Query[] memory qs, uint64 l1Now) internal view returns (bytes[] memory) {
-        GatewayRequest memory req = EnsV2Requests.forRecords(address(root), NameCoder.encode(rel), _node(rel), qs);
+        return _recordsRaw(NameCoder.encode(rel), _node(rel), qs, l1Now);
+    }
+
+    function _recordsRaw(bytes memory labels, bytes32 node, Query[] memory qs, uint64 l1Now)
+        internal
+        view
+        returns (bytes[] memory)
+    {
+        GatewayRequest memory req = EnsV2Requests.forRecords(address(root), labels, node, qs, l1Now);
         return EnsV2Requests.decodeRecords(_eval(req), qs, l1Now);
     }
 
@@ -227,7 +256,7 @@ contract EnsV2RequestsTest is Test {
     }
 
     function _holder(string memory rel, uint64 l1Now) internal view returns (address) {
-        GatewayRequest memory req = EnsV2Requests.forHolder(address(root), NameCoder.encode(rel));
+        GatewayRequest memory req = EnsV2Requests.forHolder(address(root), NameCoder.encode(rel), l1Now);
         return EnsV2Requests.decodeHolder(_eval(req), l1Now);
     }
 
@@ -236,9 +265,17 @@ contract EnsV2RequestsTest is Test {
     }
 
     /// @dev ENSv2's answer on this chain: LibRegistry's walk, then the resolver called directly.
-    function _reference(string memory rel, Query[] memory qs) internal view returns (bytes[] memory out) {
-        (, address res,,) = LibRegistry.findResolver(IRegistry(address(root)), NameCoder.encode(rel), 0);
-        bytes32 node = _node(rel);
+    function _reference(string memory rel, Query[] memory qs) internal view returns (bytes[] memory) {
+        return _referenceRaw(NameCoder.encode(rel), _node(rel), qs);
+    }
+
+    /// @dev `name` is DNS-encoded with its terminator; `node` the L2 namehash the records are keyed under.
+    function _referenceRaw(bytes memory name, bytes32 node, Query[] memory qs)
+        internal
+        view
+        returns (bytes[] memory out)
+    {
+        (, address res,,) = LibRegistry.findResolver(IRegistry(address(root)), name, 0);
         out = new bytes[](qs.length);
         for (uint256 i; i < qs.length; ++i) {
             Query memory q = qs[i];
@@ -347,13 +384,29 @@ contract EnsV2RequestsTest is Test {
         _assertSame(_records("y.exp", _all()), _reference("y.exp", _all()), "y.exp");
     }
 
-    /// @dev Documented divergence: an expired/unregistered entry at or above the deepest resolver, with a
-    ///      resolver further up. ENSv2 would serve the ancestor's resolver; the proof only holds the
-    ///      deepest resolver's records, so the decoder answers empty (absent), never the stale records.
-    function test_expiredAtOrAboveResolver_withResolvedAncestor_isConservativelyEmpty() public view {
-        assertEq(_textOf("old.inh"), "");
-        bytes[] memory ref = _reference("old.inh", _one(_text("k")));
-        assertEq(string(ref[0]), "old-x"); // what ENSv2 itself would answer
+    /// @dev An unregistered entry below a resolver-bearing ancestor: the walk stops there, so the
+    ///      ancestor's resolver serves the name, exactly as in ENSv2 (never the stale entry's records).
+    function test_unregisteredBelowResolvedAncestor_fallsBackLikeEnsV2() public view {
+        assertEq(_textOf("old.inh"), "old-x");
+        _assertSame(_records("old.inh", _all()), _reference("old.inh", _all()), "old.inh");
+    }
+
+    /// @dev Expiring entries at depth 2 and 3: each expiry moves the answer to the next resolver up.
+    function test_expiringDeepEntries_fallBackLikeEnsV2() public {
+        assertEq(_textOf("q.ex1.inh"), "q-z");
+        assertEq(_textOf("ex1.inh"), "ex1-y");
+        // q expired (L1 time only; L2 state unchanged): y, inherited from ex1
+        assertEq(string(_records("q.ex1.inh", _one(_text("k")), t0 + 500)[0]), "q-y");
+        assertEq(string(_records("q.ex1.inh", _one(_text("k")), t0 + 499)[0]), "q-z");
+        // ex1 expired too: x, inherited from inh
+        assertEq(string(_records("q.ex1.inh", _one(_text("k")), t0 + 1500)[0]), "q-x");
+        assertEq(string(_records("ex1.inh", _one(_text("k")), t0 + 1500)[0]), "ex1-x");
+        uint64[3] memory ts = [t0 + 500, t0 + 1499, t0 + 1500];
+        for (uint256 i; i < ts.length; ++i) {
+            vm.warp(ts[i]);
+            _assertSame(_records("q.ex1.inh", _all()), _reference("q.ex1.inh", _all()), "q.ex1.inh");
+            _assertSame(_records("ex1.inh", _all()), _reference("ex1.inh", _all()), "ex1.inh");
+        }
     }
 
     function test_multicall_allProfiles() public view {
@@ -376,8 +429,9 @@ contract EnsV2RequestsTest is Test {
             bare[i] = full[i];
         }
         Query[] memory qs = _one(_text("k"));
-        GatewayRequest memory a = EnsV2Requests.forRecords(address(root), full, _node("c.b.a.inh"), qs);
-        GatewayRequest memory b = EnsV2Requests.forRecords(address(root), bare, _node("c.b.a.inh"), qs);
+        uint64 now_ = uint64(block.timestamp);
+        GatewayRequest memory a = EnsV2Requests.forRecords(address(root), full, _node("c.b.a.inh"), qs, now_);
+        GatewayRequest memory b = EnsV2Requests.forRecords(address(root), bare, _node("c.b.a.inh"), qs, now_);
         assertEq(a.ops, b.ops);
         assertEq(string(EnsV2Requests.decodeRecords(_eval(b), qs, uint64(block.timestamp))[0]), "deep");
     }
@@ -391,12 +445,61 @@ contract EnsV2RequestsTest is Test {
         this.records(hex"ff", bytes32(0)); // length byte with nothing after it
     }
 
+    /// @dev ABI content types above 8 are refused rather than silently read as absent.
+    function test_abiContentTypeAbove8_reverts() public {
+        uint256[3] memory bad = [uint256(16), 0x11, 1 << 255];
+        for (uint256 i; i < bad.length; ++i) {
+            vm.expectRevert(abi.encodeWithSelector(UnsupportedContentType.selector, bad[i]));
+            this.recordsQ(NameCoder.encode("alice.app"), _one(Query(Kind.ABI, 0, "", bad[i])));
+        }
+        this.recordsQ(NameCoder.encode("alice.app"), _one(Query(Kind.ABI, 0, "", 15)));
+    }
+
+    function recordsQ(bytes calldata labels, Query[] calldata qs) external view returns (GatewayRequest memory) {
+        return EnsV2Requests.forRecords(address(root), labels, bytes32(0), qs, uint64(block.timestamp));
+    }
+
+    /// @dev Labels are hashed as raw bytes, like ENSv2's `LibLabel.id(label)`: non-ASCII UTF-8, an
+    ///      embedded '.', and a 66-byte label that looks like an encoded labelhash.
+    function test_specialLabels_matchEnsV2() public {
+        bytes[4] memory labels = [
+            bytes("caf\xc3\xa9"),
+            bytes("\xf0\x9f\xa6\x84"),
+            bytes("a.b"),
+            bytes("[0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef]")
+        ];
+        assertEq(labels[3].length, 66);
+        bytes32 baseNode = NameCoder.namehash(NameCoder.encode(BASE), 0);
+        for (uint256 i; i < labels.length; ++i) {
+            root.register(string(labels[i]), address(0), IRegistry(address(0)), address(x), 0, MAX);
+            bytes32 node = NameCoder.namehash(baseNode, keccak256(labels[i]));
+            string memory v = string.concat("special-", vm.toString(i));
+            x.setText(node, "k", v);
+            bytes memory name = abi.encodePacked(uint8(labels[i].length), labels[i]);
+            Query[] memory qs = _one(_text("k"));
+            assertEq(string(_recordsRaw(name, node, qs, uint64(block.timestamp))[0]), v);
+            _assertSame(
+                _recordsRaw(name, node, _all(), uint64(block.timestamp)),
+                _referenceRaw(abi.encodePacked(name, uint8(0)), node, _all()),
+                v
+            );
+        }
+    }
+
+    /// @dev A text value longer than 31 bytes (multi-slot `string` storage).
+    function test_longTextValue() public {
+        string memory long = "https://example.org/a/very/long/url/that/spans/two/storage/slots";
+        assertGt(bytes(long).length, 31);
+        x.setText(_node("a.inh"), "url", long);
+        assertEq(string(_records("a.inh", _one(_text("url")))[0]), long);
+    }
+
     function records(bytes calldata labels, bytes32 node) external view returns (GatewayRequest memory) {
-        return EnsV2Requests.forRecords(address(root), labels, node, _one(_text("k")));
+        return EnsV2Requests.forRecords(address(root), labels, node, _one(_text("k")), uint64(block.timestamp));
     }
 
     function holderReq(bytes calldata labels) external view returns (GatewayRequest memory) {
-        return EnsV2Requests.forHolder(address(root), labels);
+        return EnsV2Requests.forHolder(address(root), labels, uint64(block.timestamp));
     }
 
     function test_depth9_tooDeep() public {
@@ -431,14 +534,46 @@ contract EnsV2RequestsTest is Test {
         // fewer values than the queries' outputs
         vm.expectRevert(InvalidOutputs.selector);
         this.decode(new bytes[](0), qs);
+        // only the record output, no L1-time output
+        vm.expectRevert(InvalidOutputs.selector);
+        this.decode(new bytes[](1), qs);
         // more than MAX_DEPTH level outputs
         vm.expectRevert(InvalidOutputs.selector);
-        this.decode(new bytes[](10), qs);
+        this.decode(new bytes[](11), qs);
         // a level output that is not two words
-        bytes[] memory vs = new bytes[](2);
+        bytes[] memory vs = new bytes[](3);
         vs[0] = hex"00";
+        vs[1] = abi.encode(block.timestamp);
         vm.expectRevert(InvalidOutputs.selector);
         this.decode(vs, qs);
+        // L1-time output that is not a word
+        vs[0] = "";
+        vs[1] = hex"01";
+        vm.expectRevert(InvalidOutputs.selector);
+        this.decode(vs, qs);
+    }
+
+    /// @dev The decoder must be given the L1 time the request was built with.
+    function test_decode_rejectsOtherL1Time() public {
+        uint64 t = uint64(block.timestamp);
+        Query[] memory qs = _one(_text("k"));
+        bytes[] memory vs =
+            _eval(EnsV2Requests.forRecords(address(root), NameCoder.encode("a.inh"), _node("a.inh"), qs, t));
+        assertEq(string(EnsV2Requests.decodeRecords(vs, qs, t)[0]), "inherited");
+        vm.expectRevert(abi.encodeWithSelector(L1TimeMismatch.selector, t, t + 1));
+        this.decode(vs, qs, t + 1);
+        vs = _eval(EnsV2Requests.forHolder(address(root), NameCoder.encode("alice.app"), t));
+        assertEq(EnsV2Requests.decodeHolder(vs, t), alice);
+        vm.expectRevert(abi.encodeWithSelector(L1TimeMismatch.selector, t, t - 1));
+        this.decodeH(vs, t - 1);
+    }
+
+    function decode(bytes[] calldata values, Query[] calldata qs, uint64 l1Now) external pure returns (bytes[] memory) {
+        return EnsV2Requests.decodeRecords(values, qs, l1Now);
+    }
+
+    function decodeH(bytes[] calldata values, uint64 l1Now) external pure returns (address) {
+        return EnsV2Requests.decodeHolder(values, l1Now);
     }
 
     function decode(bytes[] calldata values, Query[] calldata qs) external view returns (bytes[] memory) {
@@ -487,7 +622,16 @@ contract EnsV2RequestsTest is Test {
         vm.expectRevert(InvalidOutputs.selector);
         this.decodeH(new bytes[](0));
         vm.expectRevert(InvalidOutputs.selector);
-        this.decodeH(new bytes[](10));
+        this.decodeH(new bytes[](1));
+        vm.expectRevert(InvalidOutputs.selector);
+        this.decodeH(new bytes[](11));
+        // owner output that is not a word
+        bytes[] memory vs = new bytes[](3);
+        vs[0] = abi.encode(uint256(0), uint256(MAX));
+        vs[1] = abi.encode(block.timestamp);
+        vs[2] = hex"01";
+        vm.expectRevert(InvalidOutputs.selector);
+        this.decodeH(vs);
     }
 
     function decodeH(bytes[] calldata values) external view returns (address) {
@@ -512,9 +656,12 @@ contract EnsV2RequestsTest is Test {
 
     // ------------------------------------------------------------------ equivalence
 
-    /// @dev Every fixture name (and a missing child of each), before and after `exp` expires.
+    /// @dev Every fixture name (and a missing child of each), before and after each expiry.
     function test_equivalence_fixtureNames() public {
-        string[20] memory names = [
+        string[23] memory names = [
+            "old.inh",
+            "ex1.inh",
+            "q.ex1.inh",
             "dnp",
             "prysm.dnp",
             "geth.dnp",
@@ -537,8 +684,9 @@ contract EnsV2RequestsTest is Test {
             "nope.v1-0-0.prysm.dnp"
         ];
         Query[] memory qs = _all();
-        for (uint256 t; t < 2; ++t) {
-            if (t == 1) vm.warp(expAt);
+        uint64[4] memory ts = [t0, t0 + 500, expAt, t0 + 1500];
+        for (uint256 t; t < ts.length; ++t) {
+            vm.warp(ts[t]);
             for (uint256 i; i < names.length; ++i) {
                 string memory rel = names[i];
                 _assertSame(_records(rel, qs), _reference(rel, qs), rel);
@@ -562,12 +710,13 @@ contract EnsV2RequestsTest is Test {
         pools[0] = new string[](6);
         (pools[0][0], pools[0][1], pools[0][2], pools[0][3], pools[0][4], pools[0][5]) =
         ("dnp", "app", "inh", "gone", "exp", "nope");
-        pools[1] = new string[](7);
+        pools[1] = new string[](9);
         (pools[1][0], pools[1][1], pools[1][2], pools[1][3], pools[1][4], pools[1][5], pools[1][6]) =
         ("prysm", "geth", "alice", "bob", "a", "y", "nope");
-        pools[2] = new string[](6);
-        (pools[2][0], pools[2][1], pools[2][2], pools[2][3], pools[2][4], pools[2][5]) =
-        ("v1-0-0", "v1-1-0", "latest", "b", "nope", "stable");
+        (pools[1][7], pools[1][8]) = ("old", "ex1");
+        pools[2] = new string[](7);
+        (pools[2][0], pools[2][1], pools[2][2], pools[2][3], pools[2][4], pools[2][5], pools[2][6]) =
+        ("v1-0-0", "v1-1-0", "latest", "b", "nope", "stable", "q");
         pools[3] = new string[](3);
         (pools[3][0], pools[3][1], pools[3][2]) = ("c", "nope", "x");
         pools[4] = new string[](2);

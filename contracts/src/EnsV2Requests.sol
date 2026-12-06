@@ -13,6 +13,10 @@ error TooDeep(uint256 depth);
 error InvalidLabels();
 /// @dev The values don't have the shape of the matching request's outputs.
 error InvalidOutputs();
+/// @dev The decoder was given another L1 time than the request was built with.
+error L1TimeMismatch(uint64 requested, uint64 given);
+/// @dev An ABI query asks for a content type above 8 (only 1, 2, 4 and 8 are read).
+error UnsupportedContentType(uint256 contentTypes);
 
 /// @notice GatewayRequest builders and decoders that prove, by storage slot, what an ENSv2 registry
 ///         tree on L2 (`PermissionedRegistry` + `FixedPermissionedResolver`) answers for a name
@@ -20,25 +24,25 @@ error InvalidOutputs();
 ///
 /// Mechanism: one request, no exit codes. Labels are known when the request is built, so the walk is
 /// unrolled: one sub-program per label, each run with `EVAL` only while the previous level's
-/// subregistry is non-zero. Each level reads both words of `_entries[withVersion(labelhash, 0)]` in the
-/// current registry into its own output and keeps on the VM stack the deepest non-zero `resolver` seen
-/// so far (`res' = r + res * (r == 0)`). Then, if `res != 0`, a records sub-program reads
-/// `_versions[node]` and the requested fields of `_records[node][version]` in `res`.
+/// (effective) subregistry is non-zero. Each level reads both words of `_entries[withVersion(labelhash,
+/// 0)]` in the current registry into its own output and computes `alive = expiry > l1Now`, where
+/// `l1Now` is the L1 `block.timestamp` the request was built with (a constant in the request). Like
+/// ENSv2's `getResolver`/`getSubregistry`, an entry that isn't alive has resolver and subregistry 0
+/// (`r * alive`, `sub * alive`): so the walk stops at expired or unregistered entries (which keep their
+/// old resolver/subregistry in storage) exactly where `LibRegistry.findResolver` stops. The VM stack
+/// keeps the deepest non-zero effective resolver (`res' = r + res * (r == 0)`). Then, if `res != 0`, a
+/// records sub-program reads `_versions[node]` and the requested fields of `_records[node][version]`.
+/// The result equals ENSv2's own resolution at `l1Now` on the proven L2 state.
 ///
-/// The request never looks at expiry (L2 has no proven clock here). The decoder does, with L1 time:
-/// an entry with `expiry <= l1Now` is absent (ENSv2's `_isExpired`; unregistered entries have
-/// `expiry` = the unregister time but keep their resolver/subregistry in storage). With `e` the first
-/// such level on the walked path and `r` the level of the deepest resolver:
-/// - no resolver, or `r < e` (or no expired level): the proven records are exactly ENSv2's answer;
-/// - `e <= r`: ENSv2 would serve the deepest resolver above `e`, which the proof doesn't hold. The
-///   decoder answers absent (empty), never the expired entry's records. This is conservative and differs
-///   from ENSv2 only when such a resolver above `e` exists; L2 names are registered with max expiry and
-///   the controllers re-register in the same transaction they unregister.
+/// The request echoes `l1Now` as an output, and the decoders require it to equal theirs, so a caller
+/// can't decode outputs proven for one time as if they were for another. Callers carry `l1Now` from
+/// build to decode (and bound its age).
 ///
 /// Walking labels: `labelsBelowConfig` is `l_k … l_1` DNS-encoded (the part of the L1 name below the
-/// configured name, with or without the `0` terminator); the walk starts at `rootRegistry` with `l_1`.
-/// Every registry on the path and the resolver are read with the layouts above: a user who points
-/// their name at another contract only affects names below their own.
+/// configured name, with or without the `0` terminator), each label hashed as raw bytes like
+/// `LibLabel.id`; the walk starts at `rootRegistry` with `l_1`. Every registry on the path and the
+/// resolver are read with the layouts above: a user who points their name at another contract only
+/// affects names below their own.
 library EnsV2Requests {
     using GatewayFetcher for GatewayRequest;
 
@@ -57,41 +61,50 @@ library EnsV2Requests {
     // ------------------------------------------------------------------ building
 
     /// @notice Request outputs: `0..k-1` = the `Entry` (64 bytes, words 0 and 1) of each label walked,
-    ///         `l_1` first; empty once the walk has stopped (no subregistry). Then, per query in order,
-    ///         its record outputs (see `outputCount`), read from the deepest resolver found; all empty if
-    ///         none.
+    ///         `l_1` first, empty once the walk has stopped; `k` = `l1Now` (32-byte word); then, per query
+    ///         in order, its record outputs (see `outputCount`), read from the deepest resolver of an
+    ///         entry alive at `l1Now`; all empty if none.
     /// @param l2Node The namehash the L2 records are keyed under.
-    /// @dev Reverts `TooDeep` above `MAX_DEPTH` labels and `TooManyRecords` above 255 outputs.
-    function forRecords(address rootRegistry, bytes memory labelsBelowConfig, bytes32 l2Node, Query[] memory qs)
-        internal
-        pure
-        returns (GatewayRequest memory req)
-    {
+    /// @param l1Now The L1 `block.timestamp` at build time; pass the same value to `decodeRecords`.
+    /// @dev Reverts `TooDeep` above `MAX_DEPTH` labels, `UnsupportedContentType` for ABI types above 8 and
+    ///      `TooManyRecords` above 255 outputs.
+    function forRecords(
+        address rootRegistry,
+        bytes memory labelsBelowConfig,
+        bytes32 l2Node,
+        Query[] memory qs,
+        uint64 l1Now
+    ) internal pure returns (GatewayRequest memory req) {
         uint256[] memory keys = _keys(labelsBelowConfig);
-        uint256 total = keys.length + outputCount(qs);
+        uint256 total = keys.length + 1 + outputCount(qs);
         if (total > type(uint8).max) revert TooManyRecords();
         req = GatewayFetcher.newRequest(uint8(total));
-        _walk(req, rootRegistry, keys, false);
+        _walk(req, rootRegistry, keys, l1Now, false);
         // stack: [res]
-        req.push(_recordsProgram(l2Node, qs, uint8(keys.length))).dup(1).evalIf();
+        req.push(_recordsProgram(l2Node, qs, uint8(keys.length + 1))).dup(1).evalIf();
     }
 
-    /// @notice Request outputs: `0..k-1` as in `forRecords`; `k` = `_owners[tokenId]` (32-byte word) in
+    /// @notice Request outputs: `0..k` as in `forRecords`; `k+1` = `_owners[tokenId]` (32-byte word) in
     ///         the registry holding `l_k`, with `tokenId = withVersion(labelhash, tokenVersionId)` as
-    ///         `_constructTokenId` builds it; empty if the walk stopped before `l_k`.
-    function forHolder(address rootRegistry, bytes memory labelsBelowConfig)
+    ///         `_constructTokenId` builds it, zeroed if `l_k` isn't alive at `l1Now`; empty if the walk
+    ///         stopped before `l_k`.
+    function forHolder(address rootRegistry, bytes memory labelsBelowConfig, uint64 l1Now)
         internal
         pure
         returns (GatewayRequest memory req)
     {
         uint256[] memory keys = _keys(labelsBelowConfig);
-        req = GatewayFetcher.newRequest(uint8(keys.length + 1));
-        _walk(req, rootRegistry, keys, true);
+        req = GatewayFetcher.newRequest(uint8(keys.length + 2));
+        _walk(req, rootRegistry, keys, l1Now, true);
     }
 
     /// @notice Number of record outputs `q` occupies in a `forRecords` request.
+    /// @dev Reverts `UnsupportedContentType` for an ABI query with a bit above 8.
     function outputCount(Query memory q) internal pure returns (uint256) {
-        if (q.kind == Kind.ABI) return _popcount4(q.contentType);
+        if (q.kind == Kind.ABI) {
+            if (q.contentType & ~ABI_TYPES_MASK != 0) revert UnsupportedContentType(q.contentType);
+            return _popcount4(q.contentType);
+        }
         if (q.kind == Kind.ADDR) return 2;
         if (q.kind == Kind.ADDR_COIN) return _hasDefault(q.coinType) ? 2 : 1;
         return 1;
@@ -105,65 +118,63 @@ library EnsV2Requests {
 
     // ------------------------------------------------------------------ decoding
 
-    /// @notice One result per query, as the resolver itself would answer on L2 (with L1 time for
-    ///         expiry): ADDR / ADDR_COIN = raw address bytes (with the ENSIP-19 default-address fallback
-    ///         for EVM coins), TEXT = UTF-8 bytes, CONTENTHASH = raw bytes, ABI = `abi.encode(contentType,
-    ///         data)` of the lowest requested type that is set, else `abi.encode(0, "")`. Absent = empty
-    ///         (ABI: `abi.encode(0, "")`).
-    /// @param values The verified outputs of `forRecords(…, qs)`.
+    /// @notice One result per query, as the resolver itself would answer on L2 at `l1Now`: ADDR /
+    ///         ADDR_COIN = raw address bytes (with the ENSIP-19 default-address fallback for EVM coins),
+    ///         TEXT = UTF-8 bytes, CONTENTHASH = raw bytes, ABI = `abi.encode(contentType, data)` of the
+    ///         lowest requested type that is set, else `abi.encode(0, "")`. Absent = empty (ABI:
+    ///         `abi.encode(0, "")`).
+    /// @param values The verified outputs of `forRecords(…, qs, l1Now)`.
     function decodeRecords(bytes[] memory values, Query[] memory qs, uint64 l1Now)
         internal
         pure
         returns (bytes[] memory results)
     {
         uint256 n = outputCount(qs);
-        if (values.length < n || values.length - n > MAX_DEPTH) revert InvalidOutputs();
-        uint256 k = values.length - n;
-        bool served = _recordsServed(values, k, l1Now);
+        if (values.length < n + 1 || values.length - n - 1 > MAX_DEPTH) revert InvalidOutputs();
+        uint256 k = values.length - n - 1;
+        _checkWalk(values, k, l1Now);
         results = new bytes[](qs.length);
-        uint256 pos = k;
+        uint256 pos = k + 1;
         for (uint256 i; i < qs.length; ++i) {
-            (results[i], pos) = _result(qs[i], values, pos, served);
+            (results[i], pos) = _result(qs[i], values, pos);
         }
     }
 
-    /// @notice The name's holder (ENSv2 `findOwner`), or zero if the walk stopped before the name, the
-    ///         name or an ancestor is expired at `l1Now`, the name is reserved, or no labels were given.
-    /// @param values The verified outputs of `forHolder`.
+    /// @notice The name's holder (ENSv2 `findOwner` at `l1Now`), or zero if the walk stopped before the
+    ///         name, the name or an ancestor isn't alive, the name is reserved, or no labels were given.
+    /// @param values The verified outputs of `forHolder(…, l1Now)`.
     function decodeHolder(bytes[] memory values, uint64 l1Now) internal pure returns (address) {
-        if (values.length == 0 || values.length - 1 > MAX_DEPTH) revert InvalidOutputs();
-        uint256 k = values.length - 1;
-        if (k == 0) return address(0);
-        for (uint256 i; i < k; ++i) {
-            if (values[i].length == 0) return address(0);
-            (, uint256 w1) = _entry(values[i]);
-            if (_field(w1, EnsV2Layout.ENTRY_EXPIRY_OFFSET_BITS, EnsV2Layout.ENTRY_EXPIRY_WIDTH_BITS) <= l1Now) {
-                return address(0);
-            }
-        }
-        bytes memory owner = values[k];
+        if (values.length < 2 || values.length - 2 > MAX_DEPTH) revert InvalidOutputs();
+        uint256 k = values.length - 2;
+        _checkWalk(values, k, l1Now);
+        bytes memory owner = values[k + 1];
+        if (owner.length == 0) return address(0); // walk stopped before l_k (or k == 0)
         if (owner.length != 32) revert InvalidOutputs();
         return address(uint160(uint256(bytes32(owner))));
     }
 
     // ------------------------------------------------------------------ walk
 
-    /// @dev Leaves `[res]` on the stack: the deepest non-zero resolver on the walked path (0 if none).
-    function _walk(GatewayRequest memory req, address rootRegistry, uint256[] memory keys, bool readOwner)
+    /// @dev Outputs `l1Now` at `k`; leaves `[res]` on the stack: the deepest non-zero resolver of an
+    ///      entry alive at `l1Now` on the walked path (0 if none).
+    function _walk(GatewayRequest memory req, address rootRegistry, uint256[] memory keys, uint64 l1Now, bool owner)
         private
         pure
     {
+        uint8 k = uint8(keys.length);
+        req.push(uint256(l1Now)).setOutput(k);
         req.push(uint256(0)).push(rootRegistry); // [res = 0, registry]
-        for (uint256 i; i < keys.length; ++i) {
-            bool owner = readOwner && i == keys.length - 1;
+        for (uint256 i; i < k; ++i) {
+            bool last = owner && i == k - 1;
             // run level i only while the registry to read is non-zero
-            req.push(_levelProgram(keys[i], uint8(i), owner, uint8(keys.length))).dup(1).evalIf();
+            req.push(_levelProgram(keys[i], uint8(i), l1Now, last, k + 1)).dup(1).evalIf();
         }
         req.pop(); // [res]
     }
 
-    /// @dev Stack in: `[res, registry]` (registry != 0). Stack out: `[res', subregistry]`.
-    function _levelProgram(uint256 key, uint8 out, bool readOwner, uint8 ownerOut)
+    /// @dev Stack in: `[res, registry]` (registry != 0). Stack out: `[res', subregistry']`, where an entry
+    ///      not alive at `l1Now` contributes neither resolver nor subregistry.
+    function _levelProgram(uint256 key, uint8 out, uint64 l1Now, bool readOwner, uint8 ownerOut)
         private
         pure
         returns (GatewayRequest memory p)
@@ -172,31 +183,42 @@ library EnsV2Requests {
         p.target(); // [res]
         p.setSlot(EnsV2Layout.REGISTRY_ENTRIES_SLOT).push(key).follow().read(2); // [res, E]
         p.dup().setOutput(out);
+        _pushField(
+            p.dup(),
+            EnsV2Layout.ENTRY_EXPIRY_WORD,
+            EnsV2Layout.ENTRY_EXPIRY_OFFSET_BITS,
+            EnsV2Layout.ENTRY_EXPIRY_WIDTH_BITS
+        );
+        p.push(uint256(l1Now)).gt(); // [res, E, alive = expiry > l1Now]
         if (readOwner) {
-            // _owners[key | tokenVersionId] in this registry
+            // _owners[key | tokenVersionId] in this registry, zeroed unless alive (ENSv2 getOwner)
             _pushField(
-                p.dup(),
+                p.dup(1),
                 EnsV2Layout.ENTRY_TOKEN_VERSION_ID_WORD,
                 EnsV2Layout.ENTRY_TOKEN_VERSION_ID_OFFSET_BITS,
                 EnsV2Layout.ENTRY_TOKEN_VERSION_ID_WIDTH_BITS
-            ); // [res, E, tokenVersionId]
+            ); // [res, E, alive, tokenVersionId]
             p.push(key).plus(); // key has its low 32 bits zero
-            p.setSlot(EnsV2Layout.REGISTRY_OWNERS_SLOT).follow().read().setOutput(ownerOut);
+            p.setSlot(EnsV2Layout.REGISTRY_OWNERS_SLOT).follow().read(); // [res, E, alive, owner]
+            p.dup(1).times().setOutput(ownerOut); // [res, E, alive]
         }
         _pushField(
-            p.dup(),
+            p.dup(1),
             EnsV2Layout.ENTRY_RESOLVER_WORD,
             EnsV2Layout.ENTRY_RESOLVER_OFFSET_BITS,
             EnsV2Layout.ENTRY_RESOLVER_WIDTH_BITS
-        ); // [res, E, r]
-        p.dup().isZero().dup(3).times().plus(); // [res, E, r + res * (r == 0)]
-        p.swap(2).pop(); // [res', E]
+        );
+        p.dup(1).times(); // [res, E, alive, r = resolver * alive]
+        p.dup().isZero().dup(4).times().plus(); // [res, E, alive, r + res * (r == 0)]
+        p.swap(3).pop(); // [res', E, alive]
+        p.swap(1); // [res', alive, E]
         _pushField(
             p,
             EnsV2Layout.ENTRY_SUBREGISTRY_WORD,
             EnsV2Layout.ENTRY_SUBREGISTRY_OFFSET_BITS,
             EnsV2Layout.ENTRY_SUBREGISTRY_WIDTH_BITS
-        ); // [res', subregistry]
+        );
+        p.times(); // [res', subregistry * alive]
     }
 
     /// @dev Replaces the 64-byte entry on top of the stack with one of its packed fields. Uses DIVIDE and
@@ -260,62 +282,36 @@ library EnsV2Requests {
 
     // ------------------------------------------------------------------ decoding helpers
 
-    /// @dev Whether the proven records are ENSv2's answer at `l1Now` (see the library notes).
-    function _recordsServed(bytes[] memory values, uint256 k, uint64 l1Now) private pure returns (bool) {
-        bool found;
-        uint256 deepest;
+    /// @dev Level outputs are 64 bytes or empty; output `k` is the request's `l1Now`.
+    function _checkWalk(bytes[] memory values, uint256 k, uint64 l1Now) private pure {
         for (uint256 i; i < k; ++i) {
-            if (values[i].length == 0) break;
-            (, uint256 w1) = _entry(values[i]);
-            if (_field(w1, EnsV2Layout.ENTRY_RESOLVER_OFFSET_BITS, EnsV2Layout.ENTRY_RESOLVER_WIDTH_BITS) != 0) {
-                found = true;
-                deepest = i;
-            }
+            uint256 len = values[i].length;
+            if (len != 0 && len != ENTRY_BYTES) revert InvalidOutputs();
         }
-        if (!found) return false;
-        for (uint256 i; i <= deepest; ++i) {
-            (, uint256 w1) = _entry(values[i]);
-            if (_field(w1, EnsV2Layout.ENTRY_EXPIRY_OFFSET_BITS, EnsV2Layout.ENTRY_EXPIRY_WIDTH_BITS) <= l1Now) {
-                return false;
-            }
-        }
-        return true;
+        bytes memory t = values[k];
+        if (t.length != 32) revert InvalidOutputs();
+        uint256 requested = uint256(bytes32(t));
+        if (requested != l1Now) revert L1TimeMismatch(uint64(requested), l1Now);
     }
 
-    function _result(Query memory q, bytes[] memory values, uint256 pos, bool served)
+    function _result(Query memory q, bytes[] memory values, uint256 pos)
         private
         pure
         returns (bytes memory result, uint256 next)
     {
         next = pos + outputCount(q);
         if (q.kind == Kind.ABI) {
-            if (served) {
-                uint256 at = pos;
-                for (uint256 ct = 1; ct <= 8; ct <<= 1) {
-                    if (q.contentType & ct != 0) {
-                        bytes memory v = values[at++];
-                        if (v.length != 0) return (abi.encode(ct, v), next);
-                    }
+            uint256 at = pos;
+            for (uint256 ct = 1; ct <= 8; ct <<= 1) {
+                if (q.contentType & ct != 0) {
+                    bytes memory v = values[at++];
+                    if (v.length != 0) return (abi.encode(ct, v), next);
                 }
             }
             return (abi.encode(uint256(0), bytes("")), next);
         }
-        if (!served) return ("", next);
         result = values[pos];
         if (result.length == 0 && next - pos == 2) result = values[pos + 1]; // default EVM address
-    }
-
-    /// @dev Both words of a level output.
-    function _entry(bytes memory v) private pure returns (uint256 w0, uint256 w1) {
-        if (v.length != ENTRY_BYTES) revert InvalidOutputs();
-        assembly {
-            w0 := mload(add(v, 32))
-            w1 := mload(add(v, 64))
-        }
-    }
-
-    function _field(uint256 w, uint256 offsetBits, uint256 widthBits) private pure returns (uint256) {
-        return (w >> offsetBits) & ((uint256(1) << widthBits) - 1);
     }
 
     /// @dev `addr(node, coin)` falls back to `COIN_TYPE_DEFAULT` for these (FixedPermissionedResolver).
