@@ -13,9 +13,19 @@ const DANGEROUS_CAPS = new Set(['ALL', 'SYS_ADMIN', 'NET_ADMIN', 'SYS_PTRACE', '
 /** Host paths whose exposure can never be disclosed away: too broad to be a specific, accepted risk. */
 const NEVER_DISCLOSABLE = new Set(['/', '.', '~', '/root', '/home', '/etc', '/var', '/var/run', '/run', '/var/lib/docker', '/boot', '/usr', '/bin', '/lib']);
 /** Specific sensitive paths; a mount of any of their ancestors exposes them too. */
-const NEVER_ANCESTORS = ['/var/run/docker.sock', '/run/docker.sock', '/var/run/containerd/containerd.sock', '/run/containerd/containerd.sock', '/var/lib/docker', ...['/root', '/home', '/etc', '/boot', '/usr', '/bin', '/lib', '/proc', '/sys', '/dev']];
-const NEVER_PREFIXES = ['/proc', '/sys', '/dev'];
-const NEVER_BASENAMES = new Set(['docker.sock', 'containerd.sock', 'podman.sock']);
+const NEVER_ANCESTORS = [
+  '/var/run/docker.sock',
+  '/run/docker.sock',
+  '/var/run/containerd/containerd.sock',
+  '/run/containerd/containerd.sock',
+  ...['/var/lib/docker', '/var/lib/containerd', '/var/lib/containers', '/etc/shadow', '/etc/ssh'],
+  ...['/root', '/home', '/etc', '/boot', '/usr', '/bin', '/lib', '/proc', '/sys', '/dev'],
+];
+/** Container runtime state, root's home, host credential stores and kernel interfaces: nothing under them is disclosable. */
+const NEVER_PREFIXES = ['/proc', '/sys', '/dev', '/var/lib/docker', '/var/lib/containerd', '/var/lib/containers', '/root', '/etc/shadow', '/etc/ssh'];
+const NEVER_BASENAMES = new Set(['docker.sock', 'containerd.sock', 'podman.sock', 'crio.sock']);
+/** `/home/<user>/.ssh` and anything under it (and so `/home/<user>` itself, an ancestor). `~` paths are never disclosable anyway. */
+const USER_SSH = /^\/home\/[^/]+(?:\/\.ssh(?:\/.*)?)?$/;
 
 /** Canonical spelling of a path: `.`/`..`/`//` resolved, no trailing slash, lower case. `~` paths are left as written. */
 function canon(p: string): string {
@@ -36,6 +46,7 @@ function neverMount(p: string): boolean {
     NEVER_PREFIXES.some((x) => c === x || c.startsWith(`${x}/`)) ||
     c === '/' ||
     NEVER_ANCESTORS.some((x) => x.startsWith(`${c}/`)) ||
+    USER_SSH.test(c) ||
     NEVER_BASENAMES.has(posix.basename(c))
   );
 }
@@ -199,7 +210,7 @@ function parsePort(p: unknown, c: Ctx): Port | undefined {
 
 /** Every admin port contained in any of the ranges. */
 const adminPortsIn = (ranges: [number, number][]): number[] => [...ADMIN_PORTS].filter((a) => ranges.some(([lo, hi]) => a >= lo && a <= hi)).sort((a, b) => a - b);
-/** A range that exposes more admin ports than this cannot be disclosed port by port. */
+/** A service that publishes more admin ports than this (over all its port entries) cannot disclose them port by port. */
 const MAX_DISCLOSABLE_PORTS = 8;
 
 function hostMount(v: unknown, c: Ctx): string | undefined {
@@ -258,7 +269,7 @@ export function checkCompose(r: Release): Finding[] {
     if (!sec) out.push(malformed(`security_opt of service ${name}`));
     for (const o of sec ?? []) {
       const opt = known(o, 'security_opt', c);
-      if (opt && (opt.includes('unconfined') || /^label[:=]disable$/i.test(opt.trim()))) out.push(risk(r, name, { tokens: [opt] }, 'Confinement disabled', `Service ${name} sets security_opt ${opt}.`));
+      if (opt && (opt.includes('unconfined') || /^label[:=](?:disable|type:spc_t)$/i.test(opt.trim()))) out.push(risk(r, name, { tokens: [opt] }, 'Confinement disabled', `Service ${name} sets security_opt ${opt}.`));
     }
     const volumes = list(svc.volumes);
     if (!volumes) out.push(malformed(`volumes of service ${name}`));
@@ -268,12 +279,12 @@ export function checkCompose(r: Release): Finding[] {
     }
     const ports = list(svc.ports);
     if (!ports) out.push(malformed(`ports of service ${name}`));
-    for (const raw of ports ?? []) {
-      const p = parsePort(raw, c);
-      if (!p || !p.all || p.udp) continue;
-      const exposed = adminPortsIn(p.ranges);
+    // The disclosure cap counts every admin port the service publishes, so splitting a range across entries does not help.
+    const exposures = (ports ?? []).map((raw) => parsePort(raw, c)).map((p) => (p && p.all && !p.udp ? adminPortsIn(p.ranges) : []));
+    const serviceAdminPorts = new Set(exposures.flat()).size;
+    for (const exposed of exposures) {
       if (exposed.length) {
-        const never = exposed.length > MAX_DISCLOSABLE_PORTS;
+        const never = serviceAdminPorts > MAX_DISCLOSABLE_PORTS;
         out.push(risk(r, name, { allTokens: exposed.map(String), never }, 'RPC/admin port on all interfaces', `Service ${name} publishes ${exposed.length === 1 ? 'port' : 'ports'} ${exposed.join(', ')} on 0.0.0.0.`));
       }
     }

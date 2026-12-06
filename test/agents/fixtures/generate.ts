@@ -62,7 +62,7 @@ function release(name: string, o: { c?: string; layer?: Record<string, string>; 
 
 release('clean');
 release('secret', {
-  layer: { 'root/.ssh/id_rsa': '-----BEGIN RSA PRIVATE KEY-----\nZmFrZWZha2VmYWtlZmFrZWZha2VmYWtlZmFrZQ==\n-----END RSA PRIVATE KEY-----\n' },
+  layer: { 'root/.ssh/id_rsa': `-----BEGIN RSA PRIVATE KEY-----\n${'ZmFrZWZha2VmYWtl'.repeat(4)}\n${'ZmFrZWZha2VmYWtl'.repeat(4)}\nZmFrZQ==\n-----END RSA PRIVATE KEY-----\n` },
 });
 release('privileged', { c: compose.replace('    restart: on-failure\n', '    restart: on-failure\n    privileged: true\n') });
 release('oldcve', { xz: false });
