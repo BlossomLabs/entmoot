@@ -1,4 +1,5 @@
 // Reviewer service entrypoint (bun). Configuration is environment only; see agents/reviewer/README.md.
+// `review --dry-run <contenthash>` runs one review and prints it instead of serving (dryrun.ts).
 // Secrets are never logged: the agent key is read from AGENT_KEY_FILE, and every logged error is redacted.
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -12,6 +13,7 @@ import { arbitrum } from 'viem/chains';
 import { redact } from '../../gateway/app.ts';
 import { NETWORK, createApp } from './app.ts';
 import { defaultRun } from './checks/vulns.ts';
+import { dryRunReview } from './dryrun.ts';
 import { DEFAULT_GATEWAY, DEFAULT_MAX_BYTES } from './ipfs.ts';
 import { DEFAULT_JOB_TIMEOUT_MS, DEFAULT_SECRETS_TIMEOUT_MS, JobStore, defaultChecks } from './jobs.ts';
 import { anthropicReviewer } from './model.ts';
@@ -110,7 +112,16 @@ async function main() {
   console.log(`reviewer agent ${agentId} (${account.address}) listening on :${port}`);
 }
 
-main().catch((e) => {
-  console.error(`reviewer failed to start: ${redact(String(e?.message ?? e), secrets)}`);
-  process.exit(1);
-});
+const argv = process.argv.slice(2);
+if (argv[0] === 'review') {
+  // `review --dry-run <contenthash>`: no server, no key, no payment, no attestation (agents/reviewer/README.md)
+  dryRunReview(argv, env).catch((e) => {
+    console.error(`dry run failed: ${redact(String(e?.message ?? e), secrets)}`);
+    process.exit(1);
+  });
+} else {
+  main().catch((e) => {
+    console.error(`reviewer failed to start: ${redact(String(e?.message ?? e), secrets)}`);
+    process.exit(1);
+  });
+}

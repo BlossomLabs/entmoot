@@ -136,6 +136,19 @@ a truncated reply or invalid JSON fails the job. No fallback model is used, beca
 
 Locally: `bun run reviewer`. This needs `syft`, `grype` and `xz` on `PATH`.
 
+### Dry run
+
+```sh
+bun --env-file=.env agents/reviewer/main.ts review --dry-run <contenthash>
+```
+
+Runs one review like a paid job (fetch and CID check, every deterministic check, and the model review when
+`ANTHROPIC_API_KEY` is set; otherwise the report says it was skipped) and prints the Markdown report and verdict. It
+pins nothing, attests nothing and takes no payment, so it needs no agent key, CDP keys or RPC. `IPFS_GATEWAY`,
+`MAX_RELEASE_BYTES`, `REVIEW_JOB_TIMEOUT_MS` and `REVIEW_SECRETS_TIMEOUT_MS` apply. Run it on 2–3 real mirrored
+releases before turning on the copy bot's `REVIEW_BUDGET_USDC_PER_DAY` (`docs/reviews-runbook.md` step 5), to check
+that routine findings do not make the verdict `Problems` (ruling R22: `low` and `info` findings leave it `Pass`).
+
 Register the agent first. Pin `registration.json` after replacing its `REPLACE_ME` values. Call `register(agentURI)`
 on the ERC-8004 Identity registry (`0x8004A169FB4a3325136EB29fA0ceB6D2e539a432`) from the agent wallet. Put the
 returned id in `AGENT_ID` and in the file's `registrations`.

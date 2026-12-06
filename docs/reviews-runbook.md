@@ -68,9 +68,18 @@ Reviewer (a small VM or container host; it unpacks image archives and runs syft 
 | `CDP_API_KEY_ID`, `CDP_API_KEY_SECRET` | Coinbase CDP keys for the hosted x402 facilitator (`X402_FACILITATOR_URL` optional) |
 | `ANTHROPIC_API_KEY` | model key |
 | `PIN_PROVIDER`, `PINATA_JWT` | `pinata` and its JWT |
-| `IPFS_GATEWAY`, `MAX_RELEASE_BYTES`, `MAX_CONCURRENT_JOBS`, `MIN_GAS_WEI`, `DATA_DIR`, `PORT` | optional, see the reviewer README |
+| `IPFS_GATEWAY`, `MAX_RELEASE_BYTES`, `MAX_CONCURRENT_JOBS`, `MIN_GAS_WEI`, `REVIEW_JOB_TIMEOUT_MS`, `REVIEW_SECRETS_TIMEOUT_MS`, `DATA_DIR`, `PORT` | optional, see the reviewer README |
 
 Run one instance only (the job store is a local file). Check `GET /` returns the agentId, `eip155:42161`, the price and `payTo` = the agent wallet.
+
+**Before turning on the copy bot's budget, dry-run the verdict policy (ruling R22) on 2–3 real mirrored releases.** On the reviewer host (syft, grype and xz on `PATH`; no agent key, CDP keys or RPC needed; `ANTHROPIC_API_KEY` optional — without it the model review is skipped and the report says so):
+
+```sh
+# the contenthash of a mirrored version, e.g. from Entmoot's version page or `cast call <resolver> "contenthash(bytes32)(bytes)" <node>`
+bun --env-file=.env agents/reviewer/main.ts review --dry-run 0xe301…
+```
+
+It fetches and verifies the release, runs every check and prints the Markdown report with its verdict; it pins nothing, attests nothing and pays nothing. Pick releases of different kinds (a client with large images, a small web UI package). Expect `Pass` unless a finding is `medium` or above: known vulnerabilities are `high` only for Critical/High advisories with a fix published before today, Medium advisories are `low`, and PEM header literals in library code are `info`. If a routine release still comes out `Problems`, read its findings before enabling the budget (each paid `Problems` review is public).
 
 Copy bot (the hosted mirror from `docs/packages-runbook.md` step 9): add to its Deno Deploy secrets
 `REVIEW_ENDPOINT` (the reviewer's base URL), `REVIEW_PAY_TO` (the agent wallet: the only payee the bot signs for), `REVIEW_BUDGET_USDC_PER_DAY` (for the demo `3`; `0` or unset = off) and `REVIEW_MAX_PRICE_USDC` (`1`; the bot never signs a higher price). Send the bot wallet (the mirror key's address) a few USDC: it pays from its own key. Run **one review-enabled runner per key**: only the hosted bot requests reviews (a CLI `sync` never does), and its budget ledger lives in the project's Deno KV. It requests reviews only for versions it has just published, never during the bulk import, and its roles stay as in R18 (publisher only). Every review failure is logged as `review: …` and never fails the mirror pass. Today's spending is read back from the chain (USDC the bot sent in the last 24 hours) plus every authorization it signed that is not settled or expired yet; each signed authorization is persisted (Deno KV on Deno Deploy) before it is sent, so a restart keeps the budget (rulings R19, R20).

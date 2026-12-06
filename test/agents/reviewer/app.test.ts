@@ -24,6 +24,7 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { arbitrum } from 'viem/chains';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../../agents/reviewer/app.ts';
+import { dryRunReview } from '../../../agents/reviewer/dryrun.ts';
 import { decodePaymentSignatureHeader } from '@x402/core/http';
 import { fetchRelease } from '../../../agents/reviewer/ipfs.ts';
 import { JobStore, envFileFindings } from '../../../agents/reviewer/jobs.ts';
@@ -704,6 +705,39 @@ describe('POST /review', () => {
       fac.failSettle = false;
     }
     expect((await post(app, { contenthash: car.contenthash })).status).toBe(402); // no job was created
+  });
+});
+
+describe('review --dry-run', () => {
+  it('runs fetch, checks and model and prints the report; pins, attests and charges nothing', async () => {
+    const m = mocks();
+    const out: string[] = [];
+    const settled = fac.settle;
+    const dir = variant('clean', bumpDescription('dryrun'));
+    const car = await carOf(dir, releaseFiles(dir));
+    host(car);
+    const report = await dryRunReview(['review', '--dry-run', car.contenthash], { IPFS_GATEWAY: gateway }, { checks: m.checks, review: m.review, print: (t) => out.push(t) });
+    expect(report.verdict).toBe('pass');
+    expect(m.checks).toHaveBeenCalledTimes(1);
+    expect(m.review).toHaveBeenCalledTimes(1);
+    expect(m.pin).not.toHaveBeenCalled();
+    expect(fac.settle).toBe(settled);
+    expect((await attestation(car.contenthash)).timestamp).toBe(0n);
+    const text = out.join('\n');
+    expect(text).toContain('Verdict: **Pass**');
+    expect(text).toMatch(/dry run: not pinned, not attested, nothing paid/);
+  });
+  it('without ANTHROPIC_API_KEY the model review is skipped and said so', async () => {
+    const m = mocks();
+    const out: string[] = [];
+    const report = await dryRunReview(['review', '--dry-run', v29.contenthash], { IPFS_GATEWAY: gateway }, { checks: m.checks, print: (t) => out.push(t) });
+    expect(report.json.summary).toMatch(/model review skipped/i);
+    expect(m.review).not.toHaveBeenCalled();
+  });
+  it('refuses anything but `review --dry-run <contenthash>`', async () => {
+    const o = { checks: mocks().checks, print: () => {} };
+    await expect(dryRunReview(['review', v29.contenthash], { IPFS_GATEWAY: gateway }, o)).rejects.toThrow(/--dry-run/);
+    await expect(dryRunReview(['review', '--dry-run', '0x1234'], { IPFS_GATEWAY: gateway }, o)).rejects.toThrow(/contenthash/);
   });
 });
 
