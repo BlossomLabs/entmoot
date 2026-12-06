@@ -5,6 +5,7 @@ import { Hono } from 'hono';
 import { createApp, redact } from '../gateway/app.ts';
 import { type Env, TARGETS } from '../gateway/rollup.ts';
 import { health } from './health.ts';
+import { createRpcProxy } from './rpc.ts';
 
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -29,7 +30,7 @@ async function readFileOrNull(path: string): Promise<Buffer | null> {
   }
 }
 
-export function createServer(env: Env, opts: { root?: string; log?: boolean } = {}): Hono {
+export function createServer(env: Env, opts: { root?: string; log?: boolean; fetch?: typeof fetch; rpcTimeoutMs?: number } = {}): Hono {
   const app = new Hono();
   const gateway = createApp(env, { log: opts.log });
   const secrets = Object.values(TARGETS).flatMap((t) => [env(t.l1Env), env(t.l2Env)]).filter((x): x is string => !!x);
@@ -49,6 +50,7 @@ export function createServer(env: Env, opts: { root?: string; log?: boolean } = 
   });
 
   app.route('/api', health);
+  app.route('/api', createRpcProxy(env, { log: opts.log, fetch: opts.fetch, timeoutMs: opts.rpcTimeoutMs }));
   app.all('/api/*', (c) => c.json({ message: 'not found' }, 404));
 
   const root = opts.root;

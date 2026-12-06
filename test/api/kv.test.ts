@@ -1,0 +1,44 @@
+import { describe, expect, it } from 'vitest';
+import { kvCache, withLease } from '../../api/kv.ts';
+import { memoryKv } from './memory-kv.ts';
+
+describe('withLease', () => {
+  it('runs fn once when called twice concurrently', async () => {
+    const kv = memoryKv();
+    let runs = 0;
+    const fn = async () => {
+      runs++;
+      await new Promise((r) => setTimeout(r, 20));
+      return 'done';
+    };
+    const [a, b] = await Promise.all([withLease(kv, ['lease', 'x'], 1000, fn), withLease(kv, ['lease', 'x'], 1000, fn)]);
+    expect(runs).toBe(1);
+    expect([a, b].filter((r) => r.ran)).toHaveLength(1);
+  });
+
+  it('skips while a live lease exists and runs again after expiry', async () => {
+    const kv = memoryKv();
+    await kv.set(['lease', 'y'], 1, { expireIn: 30 });
+    expect((await withLease(kv, ['lease', 'y'], 1000, async () => 1)).ran).toBe(false);
+    await new Promise((r) => setTimeout(r, 50));
+    const res = await withLease(kv, ['lease', 'y'], 1000, async () => 7);
+    expect(res).toEqual({ ran: true, value: 7 });
+  });
+
+  it('releases the lease after fn finishes or throws', async () => {
+    const kv = memoryKv();
+    await expect(withLease(kv, ['lease', 'z'], 1000, async () => { throw new Error('boom'); })).rejects.toThrow('boom');
+    expect((await withLease(kv, ['lease', 'z'], 1000, async () => 2)).ran).toBe(true);
+  });
+});
+
+describe('kvCache', () => {
+  it('round-trips JSON and honours ttl', async () => {
+    const cache = kvCache(memoryKv());
+    expect(await cache.get('a')).toBeNull();
+    await cache.set('a', { n: 1 }, 20);
+    expect(await cache.get('a')).toEqual({ n: 1 });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(await cache.get('a')).toBeNull();
+  });
+});
