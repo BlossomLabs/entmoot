@@ -10,7 +10,8 @@ export interface KvLike {
   atomic(): {
     check(c: { key: KvKey; versionstamp: string | null }): any;
     set(key: KvKey, value: unknown, options?: { expireIn?: number }): any;
-    commit(): Promise<{ ok: boolean }>;
+    delete(key: KvKey): any;
+    commit(): Promise<{ ok: boolean; versionstamp?: string }>;
   };
 }
 
@@ -21,15 +22,13 @@ export type LeaseResult<T> = { ran: false } | { ran: true; value: T };
  * The lease is taken with an atomic "key is absent" check, so concurrent callers run `fn` at most once.
  */
 export async function withLease<T>(kv: KvLike, key: KvKey, ttlMs: number, fn: () => Promise<T>): Promise<LeaseResult<T>> {
-  const token = crypto.randomUUID();
-  const res = await kv.atomic().check({ key, versionstamp: null }).set(key, token, { expireIn: ttlMs }).commit();
+  const res = await kv.atomic().check({ key, versionstamp: null }).set(key, 1, { expireIn: ttlMs }).commit();
   if (!res.ok) return { ran: false };
   try {
     return { ran: true, value: await fn() };
   } finally {
-    // release early, but never delete a lease that expired and was taken by someone else
-    const cur = await kv.get<string>(key).catch(() => null);
-    if (cur?.value === token) await kv.delete(key).catch(() => {});
+    // release early, but only if the lease is still ours (same versionstamp): an expired lease may have been retaken
+    await kv.atomic().check({ key, versionstamp: res.versionstamp ?? null }).delete(key).commit().catch(() => {});
   }
 }
 

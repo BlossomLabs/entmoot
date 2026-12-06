@@ -19,6 +19,7 @@ function setup(handler: Handler, e = env) {
   return { app, post, calls };
 }
 const ok: Handler = (b) => ({ body: { jsonrpc: '2.0', id: b.id, result: '0x1' } });
+const A = '0x' + 'ab'.repeat(20);
 const rpc = (method: string, params: unknown[] = [], id = 1) => ({ jsonrpc: '2.0', id, method, params });
 
 describe('POST /api/rpc/arb', () => {
@@ -40,20 +41,20 @@ describe('POST /api/rpc/arb', () => {
 
   it('rejects a getLogs range over 50_000 blocks', async () => {
     const { post, calls } = setup(ok);
-    const j: any = await (await post(rpc('eth_getLogs', [{ fromBlock: '0x1', toBlock: '0xc352' }]))).json();
+    const j: any = await (await post(rpc('eth_getLogs', [{ address: A, fromBlock: '0x1', toBlock: '0xc352' }]))).json();
     expect(j.error).toBeTruthy();
     expect(calls).toHaveLength(0);
   });
 
   it('accepts exactly 50_000 blocks', async () => {
     const { post } = setup(ok);
-    const j: any = await (await post(rpc('eth_getLogs', [{ fromBlock: '0x1', toBlock: '0xc350' }]))).json();
+    const j: any = await (await post(rpc('eth_getLogs', [{ address: A, fromBlock: '0x1', toBlock: '0xc350' }]))).json();
     expect(j.error).toBeUndefined();
   });
 
   it.each(['earliest', 'latest', undefined, 'zz', 5])('rejects fromBlock %s', async (fromBlock) => {
     const { post, calls } = setup(ok);
-    const j: any = await (await post(rpc('eth_getLogs', [{ fromBlock, toBlock: '0x10' }]))).json();
+    const j: any = await (await post(rpc('eth_getLogs', [{ address: A, fromBlock, toBlock: '0x10' }]))).json();
     expect(j.error).toBeTruthy();
     expect(calls).toHaveLength(0);
   });
@@ -61,10 +62,10 @@ describe('POST /api/rpc/arb', () => {
   it('rejects blockHash filters and bad toBlock', async () => {
     const { post, calls } = setup(ok);
     const h = '0x' + '11'.repeat(32);
-    expect(((await (await post(rpc('eth_getLogs', [{ blockHash: h }]))).json()) as any).error).toBeTruthy();
-    expect(((await (await post(rpc('eth_getLogs', [{ fromBlock: '0x1', blockHash: h }]))).json()) as any).error).toBeTruthy();
-    expect(((await (await post(rpc('eth_getLogs', [{ fromBlock: '0x1', toBlock: 'pending' }]))).json()) as any).error).toBeTruthy();
-    expect(((await (await post(rpc('eth_getLogs', [{ fromBlock: '0x10', toBlock: '0x1' }]))).json()) as any).error).toBeTruthy();
+    expect(((await (await post(rpc('eth_getLogs', [{ address: A, blockHash: h }]))).json()) as any).error).toBeTruthy();
+    expect(((await (await post(rpc('eth_getLogs', [{ address: A, fromBlock: '0x1', blockHash: h }]))).json()) as any).error).toBeTruthy();
+    expect(((await (await post(rpc('eth_getLogs', [{ address: A, fromBlock: '0x1', toBlock: 'pending' }]))).json()) as any).error).toBeTruthy();
+    expect(((await (await post(rpc('eth_getLogs', [{ address: A, fromBlock: '0x10', toBlock: '0x1' }]))).json()) as any).error).toBeTruthy();
     expect(calls).toHaveLength(0);
   });
 
@@ -72,11 +73,11 @@ describe('POST /api/rpc/arb', () => {
     const { post } = setup((b) =>
       b.method === 'eth_blockNumber' ? { body: { jsonrpc: '2.0', id: b.id, result: '0x1000000' } } : { body: { jsonrpc: '2.0', id: b.id, result: [] } },
     );
-    const far: any = await (await post(rpc('eth_getLogs', [{ fromBlock: '0x1', toBlock: 'latest' }]))).json();
+    const far: any = await (await post(rpc('eth_getLogs', [{ address: A, fromBlock: '0x1', toBlock: 'latest' }]))).json();
     expect(far.error).toBeTruthy();
-    const near: any = await (await post(rpc('eth_getLogs', [{ fromBlock: '0xffff00', toBlock: 'finalized' }]))).json();
+    const near: any = await (await post(rpc('eth_getLogs', [{ address: A, fromBlock: '0xffff00', toBlock: 'finalized' }]))).json();
     expect(near.error).toBeUndefined();
-    const omitted: any = await (await post(rpc('eth_getLogs', [{ fromBlock: '0xffff00' }]))).json();
+    const omitted: any = await (await post(rpc('eth_getLogs', [{ address: A, fromBlock: '0xffff00' }]))).json();
     expect(omitted.error).toBeUndefined();
   });
 
@@ -154,5 +155,107 @@ describe('POST /api/rpc/arb', () => {
   it('only accepts POST', async () => {
     const { app } = setup(ok);
     expect((await app.request('/api/rpc/arb')).status).toBe(404);
+  });
+
+  it('rejects extra and case-variant filter keys, and a missing address', async () => {
+    const { post, calls } = setup(ok);
+    const h = '0x' + '11'.repeat(32);
+    for (const f of [
+      { address: A, FROMBLOCK: '0x1', fromBlock: '0x1' },
+      { address: A, fromBlock: '0x1', blockhash: h },
+      { address: A, fromBlock: '0x1', extra: 1 },
+      { fromBlock: '0x1', toBlock: '0x2' },
+      { address: [], fromBlock: '0x1', toBlock: '0x2' },
+    ]) {
+      const j: any = await (await post(rpc('eth_getLogs', [f]))).json();
+      expect(j.error).toBeTruthy();
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it('forwards a rebuilt getLogs filter only', async () => {
+    const { post, calls } = setup(ok);
+    const t = '0x' + '22'.repeat(32);
+    await post(rpc('eth_getLogs', [{ address: A, topics: [t, null], fromBlock: '0x1', toBlock: '0x2' }]));
+    expect(calls[0].params).toEqual([{ address: A, topics: [t, null], fromBlock: '0x1', toBlock: '0x2' }]);
+    const j: any = await (await post(rpc('eth_getLogs', [{ address: A, topics: ['nope'], fromBlock: '0x1' }]))).json();
+    expect(j.error.code).toBe(-32602);
+  });
+
+  it('passes eth_call reverts through with a constant message', async () => {
+    const call = rpc('eth_call', [{ to: A, data: '0x1234' }, 'latest']);
+    for (const error of [
+      { code: 3, message: `execution reverted: leak ${URL_ARB}`, data: '0x08c379a0' },
+      { code: -32000, message: 'Reverted by VM', data: '0xdead' },
+    ]) {
+      const { post } = setup((b) => ({ body: { jsonrpc: '2.0', id: b.id, error } }));
+      const text = await (await post(call)).text();
+      expect(text).not.toContain('SECRET');
+      expect((JSON.parse(text) as any).error).toEqual({ code: 3, message: 'execution reverted', data: error.data });
+    }
+    // bad or oversized data, or non-revert errors, stay generic
+    for (const error of [
+      { code: 3, message: 'reverted', data: 'not hex SECRET' },
+      { code: 3, message: 'reverted', data: '0x' + 'a'.repeat(10_001) },
+      { code: -32000, message: 'rate limited', data: '0xaa' },
+    ]) {
+      const { post } = setup((b) => ({ body: { jsonrpc: '2.0', id: b.id, error } }));
+      expect(((await (await post(call)).json()) as any).error).toEqual({ code: -32000, message: 'upstream error' });
+    }
+  });
+
+  it('forwards only [tx, block] for eth_call and rejects state overrides fields', async () => {
+    const { post, calls } = setup(ok);
+    await post(rpc('eth_call', [{ to: A, data: '0x12', from: A }, '0x10', { [A]: { code: '0x60' } }]));
+    expect(calls[0].params).toEqual([{ to: A, data: '0x12', from: A }, '0x10']);
+    const j: any = await (await post(rpc('eth_call', [{ to: A, gas: '0xffffffff' }, 'latest']))).json();
+    expect(j.error.code).toBe(-32602);
+    expect(((await (await post(rpc('eth_call', [{ to: A }, 'pending']))).json()) as any).error).toBeTruthy();
+    expect(calls).toHaveLength(1);
+  });
+
+  it('rejects an oversized Content-Length without reading the body', async () => {
+    const { app } = setup(ok);
+    let pulled = false;
+    const body = new ReadableStream({ pull(c) { pulled = true; c.enqueue(new Uint8Array(10)); } }, { highWaterMark: 0 });
+    const res = await app.request('/api/rpc/arb', { method: 'POST', body, headers: { 'content-length': '999999', 'content-type': 'application/json' }, duplex: 'half' } as any);
+    expect(res.status).toBe(413);
+    expect(((await res.json()) as any).error).toBeTruthy();
+    expect(pulled).toBe(false);
+  });
+
+  it('aborts a chunked body that grows past the cap', async () => {
+    const { app } = setup(ok);
+    let sent = 0;
+    const body = new ReadableStream({
+      pull(c) {
+        sent += 50_000;
+        c.enqueue(new Uint8Array(50_000).fill(32));
+        if (sent > 5_000_000) c.close();
+      },
+    });
+    const res = await app.request('/api/rpc/arb', { method: 'POST', body, duplex: 'half' } as any);
+    expect(res.status).toBe(413);
+    expect(sent).toBeLessThan(1_000_000);
+  });
+
+  it('caches the head for tag resolution', async () => {
+    const { post, calls } = setup((b) => ({ body: { jsonrpc: '2.0', id: b.id, result: b.method === 'eth_blockNumber' ? '0x100' : [] } }));
+    for (let i = 0; i < 3; i++) await post(rpc('eth_getLogs', [{ address: A, fromBlock: '0x1', toBlock: 'latest' }]));
+    expect(calls.filter((c) => c.method === 'eth_blockNumber')).toHaveLength(1);
+  });
+
+  it('limits upstream concurrency within a batch to 4', async () => {
+    let active = 0;
+    let peak = 0;
+    const { post } = setup(async (b) => {
+      peak = Math.max(peak, ++active);
+      await new Promise((r) => setTimeout(r, 5));
+      active--;
+      return { body: { jsonrpc: '2.0', id: b.id, result: '0x1' } };
+    });
+    await post(Array.from({ length: 12 }, (_, i) => rpc('eth_chainId', [], i)));
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(peak).toBeGreaterThan(1);
   });
 });

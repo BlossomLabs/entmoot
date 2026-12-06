@@ -25,6 +25,22 @@ describe('withLease', () => {
     expect(res).toEqual({ ran: true, value: 7 });
   });
 
+  it('does not delete a lease that expired and was retaken by someone else', async () => {
+    const kv = memoryKv();
+    let inner: Promise<unknown> | undefined;
+    const outer = withLease(kv, ['lease', 'r'], 20, async () => {
+      await new Promise((r) => setTimeout(r, 40)); // outlives its lease
+      inner = withLease(kv, ['lease', 'r'], 1000, async () => {
+        await new Promise((r) => setTimeout(r, 60));
+      });
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    await outer; // outer finishes and releases while inner holds the lease
+    expect((await kv.get(['lease', 'r'])).value).not.toBeNull();
+    await inner;
+    expect((await kv.get(['lease', 'r'])).value).toBeNull();
+  });
+
   it('releases the lease after fn finishes or throws', async () => {
     const kv = memoryKv();
     await expect(withLease(kv, ['lease', 'z'], 1000, async () => { throw new Error('boom'); })).rejects.toThrow('boom');

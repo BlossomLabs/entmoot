@@ -15,13 +15,25 @@ const HEX = /^0x(0|[1-9a-f][0-9a-f]{0,15})$/i;
 
 type Id = string | number | null;
 type Req = { id: Id; method: string; params: unknown[] };
-type Out = { jsonrpc: '2.0'; id: Id } & ({ result: unknown } | { error: { code: number; message: string } });
+type Out = { jsonrpc: '2.0'; id: Id } & ({ result: unknown } | { error: { code: number; message: string; data?: string } });
 
 export type RpcOptions = { log?: boolean; fetch?: typeof fetch; timeoutMs?: number };
 
 const fail = (id: Id, code: number, message: string): Out => ({ jsonrpc: '2.0', id, error: { code, message } });
 
-class UpstreamError extends Error {}
+class UpstreamError extends Error {
+  constructor(msg: string, readonly revertData?: string) {
+    super(msg);
+  }
+}
+
+const ADDR = /^0x[0-9a-f]{40}$/i;
+const TOPIC = /^0x[0-9a-f]{64}$/i;
+const CALLDATA = /^0x([0-9a-f]{2})*$/i;
+const MAX_REVERT_DATA = 10_000;
+const MAX_CONCURRENCY = 4;
+const HEAD_TTL_MS = 1000;
+const isBlockRef = (x: unknown): x is string => typeof x === 'string' && (HEX.test(x) || TAGS.has(x));
 
 export function createRpcProxy(env: Env, opts: RpcOptions = {}): Hono {
   const doFetch = opts.fetch ?? fetch;
@@ -58,50 +70,148 @@ export function createRpcProxy(env: Env, opts: RpcOptions = {}): Hono {
       }
       chunks.push(value);
     }
-    const text = chunks.map((c, i) => new TextDecoder().decode(c, { stream: i < chunks.length - 1 })).join('');
+    const all = new Uint8Array(size);
+    let at = 0;
+    for (const c of chunks) {
+      all.set(c, at);
+      at += c.length;
+    }
+    const text = new TextDecoder().decode(all);
     let json: any;
     try {
       json = JSON.parse(text);
     } catch {
       throw new UpstreamError(`bad json: ${text.slice(0, 200)}`);
     }
-    if (json?.error) throw new UpstreamError(`rpc error: ${JSON.stringify(json.error).slice(0, 300)}`);
+    if (json?.error) {
+      const e = json.error;
+      const reverted = e.code === 3 || (typeof e.message === 'string' && /revert/i.test(e.message));
+      const data = method === 'eth_call' && reverted && typeof e.data === 'string' && e.data.length <= MAX_REVERT_DATA && /^0x[0-9a-f]*$/i.test(e.data) ? e.data : undefined;
+      throw new UpstreamError(`rpc error: ${JSON.stringify(e).slice(0, 300)}`, data);
+    }
     if (!json || !('result' in json)) throw new UpstreamError('no result');
     return json.result;
   }
 
-  /** Returns an error message if the getLogs filter is unbounded or too wide, else null. */
-  async function checkLogs(filter: unknown): Promise<string | null> {
-    if (!filter || typeof filter !== 'object' || Array.isArray(filter)) return 'invalid filter';
+  let head: { at: number; value: Promise<bigint> } | undefined;
+  /** Chain head, cached for a second so tag lookups in a burst of getLogs calls share one upstream call. */
+  function headBlock(): Promise<bigint> {
+    if (!head || Date.now() - head.at > HEAD_TTL_MS) {
+      const value = upstream('eth_blockNumber', []).then((r) => BigInt(String(r)));
+      head = { at: Date.now(), value };
+      value.catch(() => {
+        if (head?.value === value) head = undefined;
+      });
+    }
+    return head.value;
+  }
+
+  /** Rebuilds the filter from an explicit pick; returns the clean filter or an error message. */
+  async function cleanLogs(filter: unknown): Promise<{ filter: Record<string, unknown> } | { error: string }> {
+    if (!filter || typeof filter !== 'object' || Array.isArray(filter)) return { error: 'invalid filter' };
     const f = filter as Record<string, unknown>;
-    if ('blockHash' in f) return 'blockHash filters are not supported';
-    if (typeof f.fromBlock !== 'string' || !HEX.test(f.fromBlock)) return 'fromBlock must be a hex block number';
+    for (const key of Object.keys(f)) if (!['address', 'topics', 'fromBlock', 'toBlock'].includes(key)) return { error: `unsupported filter field` };
+    const addrs = Array.isArray(f.address) ? f.address : [f.address];
+    if (addrs.length === 0 || addrs.length > 20 || !addrs.every((a) => typeof a === 'string' && ADDR.test(a))) return { error: 'address is required' };
+    if (typeof f.fromBlock !== 'string' || !HEX.test(f.fromBlock)) return { error: 'fromBlock must be a hex block number' };
     const from = BigInt(f.fromBlock);
     const toRaw = f.toBlock ?? 'latest';
-    if (typeof toRaw !== 'string') return 'invalid toBlock';
     let to: bigint;
-    if (HEX.test(toRaw)) to = BigInt(toRaw);
-    else if (TAGS.has(toRaw)) {
-      // a tag is at most the chain head: resolve the head so the range can be bounded
-      to = BigInt(String(await upstream('eth_blockNumber', [])));
-    } else return 'invalid toBlock';
-    if (to < from) return 'fromBlock is after toBlock';
-    if (to - from + 1n > MAX_LOG_RANGE) return `block range exceeds ${MAX_LOG_RANGE}`;
-    return null;
+    if (typeof toRaw === 'string' && HEX.test(toRaw)) to = BigInt(toRaw);
+    else if (typeof toRaw === 'string' && TAGS.has(toRaw)) to = await headBlock(); // a tag is at most the head
+    else return { error: 'invalid toBlock' };
+    if (to < from) return { error: 'fromBlock is after toBlock' };
+    if (to - from + 1n > MAX_LOG_RANGE) return { error: `block range exceeds ${MAX_LOG_RANGE}` };
+    const out: Record<string, unknown> = { address: f.address, fromBlock: f.fromBlock, toBlock: toRaw };
+    if (f.topics !== undefined) {
+      const t = f.topics;
+      const okTopic = (x: unknown) => typeof x === 'string' && TOPIC.test(x);
+      if (!Array.isArray(t) || t.length > 4 || !t.every((x) => x === null || okTopic(x) || (Array.isArray(x) && x.length <= 20 && x.every(okTopic)))) return { error: 'invalid topics' };
+      out.topics = t;
+    }
+    return { filter: out };
+  }
+
+  /** Validates and trims params so only what a read needs is forwarded. */
+  async function cleanParams(r: Req): Promise<{ params: unknown[] } | { error: string }> {
+    const p = r.params;
+    switch (r.method) {
+      case 'eth_getLogs': {
+        const c = await cleanLogs(p[0]);
+        return 'error' in c ? c : { params: [c.filter] };
+      }
+      case 'eth_call': {
+        const tx = p[0] as Record<string, unknown> | undefined;
+        if (!tx || typeof tx !== 'object' || Array.isArray(tx)) return { error: 'invalid call object' };
+        for (const key of Object.keys(tx)) if (!['to', 'data', 'from'].includes(key)) return { error: 'unsupported call field' };
+        if (typeof tx.to !== 'string' || !ADDR.test(tx.to)) return { error: 'invalid to' };
+        if (tx.from !== undefined && (typeof tx.from !== 'string' || !ADDR.test(tx.from))) return { error: 'invalid from' };
+        if (tx.data !== undefined && (typeof tx.data !== 'string' || !CALLDATA.test(tx.data) || tx.data.length > 100_000)) return { error: 'invalid data' };
+        const block = p[1] ?? 'latest';
+        if (!isBlockRef(block)) return { error: 'invalid block' };
+        return { params: [tx, block] };
+      }
+      case 'eth_getStorageAt':
+        return { params: [p[0], p[1], p[2] ?? 'latest'] };
+      case 'eth_getTransactionReceipt':
+        return { params: [p[0]] };
+      default:
+        return { params: [] };
+    }
   }
 
   async function handle(r: Req): Promise<Out> {
     if (!ALLOWED.has(r.method)) return fail(r.id, -32601, 'method not found');
     try {
-      if (r.method === 'eth_getLogs') {
-        const bad = await checkLogs(r.params[0]);
-        if (bad) return fail(r.id, -32602, bad);
-      }
-      return { jsonrpc: '2.0', id: r.id, result: await upstream(r.method, r.params) };
+      const c = await cleanParams(r);
+      if ('error' in c) return fail(r.id, -32602, c.error);
+      return { jsonrpc: '2.0', id: r.id, result: await upstream(r.method, c.params) };
     } catch (err) {
       logErr(r.method, err);
+      if (err instanceof UpstreamError && err.revertData !== undefined) return { jsonrpc: '2.0', id: r.id, error: { code: 3, message: 'execution reverted', data: err.revertData } } as Out;
       return fail(r.id, -32000, 'upstream error');
     }
+  }
+
+  /** Maps over items with at most MAX_CONCURRENCY in flight, keeping order. */
+  async function pool<T, R>(items: T[], fn: (x: T) => Promise<R>): Promise<R[]> {
+    const out: R[] = new Array(items.length);
+    let next = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(MAX_CONCURRENCY, items.length) }, async () => {
+        while (next < items.length) {
+          const i = next++;
+          out[i] = await fn(items[i]!);
+        }
+      }),
+    );
+    return out;
+  }
+
+  /** Reads the request body with a hard cap, aborting as soon as it is exceeded. Null means too large. */
+  async function readBody(req: Request): Promise<string | null> {
+    if (Number(req.headers.get('content-length') ?? 0) > MAX_REQUEST_BYTES) return null;
+    const reader = req.body?.getReader();
+    if (!reader) return '';
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > MAX_REQUEST_BYTES) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+    const all = new Uint8Array(size);
+    let at = 0;
+    for (const c of chunks) {
+      all.set(c, at);
+      at += c.length;
+    }
+    return new TextDecoder().decode(all);
   }
 
   function parse(x: unknown): Req | Out {
@@ -114,8 +224,8 @@ export function createRpcProxy(env: Env, opts: RpcOptions = {}): Hono {
 
   const app = new Hono();
   app.post('/rpc/arb', async (c) => {
-    const raw = await c.req.text();
-    if (raw.length > MAX_REQUEST_BYTES) return c.json(fail(null, -32600, 'request too large'), 413);
+    const raw = await readBody(c.req.raw);
+    if (raw === null) return c.json(fail(null, -32600, 'request too large'), 413);
     let body: unknown;
     try {
       body = JSON.parse(raw);
@@ -128,7 +238,7 @@ export function createRpcProxy(env: Env, opts: RpcOptions = {}): Hono {
     };
     if (Array.isArray(body)) {
       if (body.length === 0 || body.length > MAX_BATCH) return c.json(fail(null, -32600, `batch must have 1 to ${MAX_BATCH} requests`), 400);
-      return c.json(await Promise.all(body.map(run)));
+      return c.json(await pool(body, run));
     }
     if (!body || typeof body !== 'object') return c.json(fail(null, -32600, 'invalid request'), 400);
     return c.json(await run(body));
