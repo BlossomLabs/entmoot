@@ -1,0 +1,29 @@
+{
+  "name": "entmoot",
+  "version": "0.1.0",
+  "description": "Fetch a DAppNode release with every check printed: Colibri light client, resolver storage proof, IPFS CIDs; then docker load.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "entmoot": "dist/entmoot.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "cd .. && deno task checkpoint && npx vite build --config cli/vite.config.ts",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@corpus-core/colibri-stateless": "3.2.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BlossomLabs/unruggable-durin.git",
+    "directory": "cli"
+  }
+}
