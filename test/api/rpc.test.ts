@@ -258,4 +258,28 @@ describe('POST /api/rpc/arb', () => {
     expect(peak).toBeLessThanOrEqual(4);
     expect(peak).toBeGreaterThan(1);
   });
+
+  it('validates eth_getStorageAt params', async () => {
+    const { post, calls } = setup(ok);
+    expect(((await (await post(rpc('eth_getStorageAt', [A, '0x0']))).json()) as any).error).toBeUndefined();
+    expect(calls[0].params).toEqual([A, '0x0', 'latest']);
+    await post(rpc('eth_getStorageAt', [A, '0x' + '00'.repeat(32), '0x10', 'extra']));
+    expect(calls[1].params).toEqual([A, '0x' + '00'.repeat(32), '0x10']);
+    for (const params of [[], ['0x12', '0x0'], [A, 'zz'], [A, '0x' + '0'.repeat(65)], [A, 5], [A, '0x0', 'pending'], [A, '0x0', 7]]) {
+      const j: any = await (await post(rpc('eth_getStorageAt', params))).json();
+      expect(j.error?.code).toBe(-32602);
+    }
+    expect(calls).toHaveLength(2);
+  });
+
+  it('validates eth_getTransactionReceipt params', async () => {
+    const { post, calls } = setup(ok);
+    const h = '0x' + '11'.repeat(32);
+    expect(((await (await post(rpc('eth_getTransactionReceipt', [h]))).json()) as any).error).toBeUndefined();
+    for (const params of [[], ['0x12'], [5], [A]]) {
+      const j: any = await (await post(rpc('eth_getTransactionReceipt', params))).json();
+      expect(j.error?.code).toBe(-32602);
+    }
+    expect(calls).toHaveLength(1);
+  });
 });

@@ -151,9 +151,15 @@ export function createRpcProxy(env: Env, opts: RpcOptions = {}): Hono {
         if (!isBlockRef(block)) return { error: 'invalid block' };
         return { params: [tx, block] };
       }
-      case 'eth_getStorageAt':
-        return { params: [p[0], p[1], p[2] ?? 'latest'] };
+      case 'eth_getStorageAt': {
+        if (typeof p[0] !== 'string' || !ADDR.test(p[0])) return { error: 'invalid address' };
+        if (typeof p[1] !== 'string' || !/^0x[0-9a-f]{1,64}$/i.test(p[1])) return { error: 'invalid slot' };
+        const block = p[2] ?? 'latest';
+        if (!isBlockRef(block)) return { error: 'invalid block' };
+        return { params: [p[0], p[1], block] };
+      }
       case 'eth_getTransactionReceipt':
+        if (typeof p[0] !== 'string' || !TOPIC.test(p[0])) return { error: 'invalid transaction hash' };
         return { params: [p[0]] };
       default:
         return { params: [] };
