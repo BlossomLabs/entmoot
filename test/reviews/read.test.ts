@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { Instance } from 'prool';
-import { type Abi, type Address, type Hex, createTestClient, http, publicActions, walletActions } from 'viem';
+import { type Abi, type Address, type Hex, createClient, createTestClient, custom, http, publicActions, walletActions } from 'viem';
 import { foundry } from 'viem/chains';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getClaims, getPool, getReviewer, getReviews, releaseHash, reviewsLine } from '../../reviews/read.ts';
@@ -100,7 +100,7 @@ describe('reviews read module', () => {
   });
 
   it('empty state: no reviews, no claims', async () => {
-    expect(await getReviews(client, addrs, ch1)).toEqual([]);
+    expect(await getReviews(client, addrs, ch1)).toHaveLength(0);
     expect(reviewsLine([])).toBe('no reviews');
     expect(await getClaims(client, addrs, ch1)).toEqual([]);
   });
@@ -112,15 +112,16 @@ describe('reviews read module', () => {
     await send(reg, 'ReviewRegistry', 'attest', [ch1, AGENT_D, 0, 'ipfs://report-d']);
 
     const reviews = await getReviews(client, addrs, ch1);
-    expect(reviews.map((r) => r.agentId)).toEqual([AGENT_A, AGENT_B, AGENT_C, AGENT_D]);
-    const [a, b, , d] = reviews;
+    // D was never approved by the pool: not a review, only counted as unvetted
+    expect(reviews.map((r) => r.agentId)).toEqual([AGENT_A, AGENT_B, AGENT_C]);
+    expect(reviews.unvetted).toBe(1);
+    const [a, b] = reviews;
     expect(a).toMatchObject({ verdict: 'pass', reportURI: 'ipfs://report-a', covered: true, missed: false, closed: false });
     expect(a.coveredUntil).toBe(a.timestamp + 90 * DAY);
     expect(b).toMatchObject({ verdict: 'problems', covered: false, coveredUntil: null });
-    expect(d).toMatchObject({ verdict: 'pass', covered: false, coveredUntil: null });
     const line = reviewsLine(reviews);
-    expect(line).toMatch(/^4 reviews, covered until \d{4}-\d{2}-\d{2}, 1 reporting problems$/);
-    expect(await getReviews(client, addrs, ch2)).toEqual([]);
+    expect(line).toMatch(/^3 reviews, covered until \d{4}-\d{2}-\d{2}, 1 reporting problem, \+1 unvetted$/);
+    expect(await getReviews(client, addrs, ch2)).toHaveLength(0);
 
     // claim, accept naming A and C (C blocks its own feedback)
     await send(pool, 'BountyPool', 'claim', [releaseHash(ch1), `0x${'11'.repeat(32)}`]);
@@ -167,10 +168,71 @@ describe('reviews read module', () => {
     });
   });
 
-  it('does not leak RPC URLs in errors', async () => {
-    const bad = { ...addrs, pool: '0x000000000000000000000000000000000000dEaD' as Address };
-    const err = await getPool(client, bad).catch((e) => e);
+  it('does not leak RPC URLs or keys in errors', async () => {
+    const leaky = createClient({
+      transport: custom({
+        request: async () => {
+          throw new Error('fetch failed for https://x/v2/KEY?dkey=SECRET');
+        },
+      }),
+    });
+    const err = await getPool(leaky, addrs).catch((e) => e);
     expect(err).toBeInstanceOf(Error);
-    expect(String(err.message)).not.toMatch(/127\.0\.0\.1|http/);
+    expect(String(err.message)).not.toMatch(/dkey|SECRET|https?:|x\/v2/);
+  });
+
+  it('requires a deployment block off local anvil', async () => {
+    const mainnetLike = createClient({
+      transport: custom({ request: async ({ method }: any) => (method === 'eth_chainId' ? '0xa4b1' : '0x') }),
+    });
+    await expect(getReviewer(mainnetLike, addrs, 1n)).rejects.toThrow(/fromBlock/);
+  });
+
+  it('chunks log scans', async () => {
+    const tiny = { ...addrs, logChunk: 2n, fromBlock: 0n };
+    expect((await getReviewer(client, tiny, AGENT_C)).pool).toEqual({ missed: 1, feedbackFailed: 1 });
+    expect(await getClaims(client, tiny, ch1)).toHaveLength(1);
+  });
+
+  it('claims: only the release\'s own claims, found via ClaimFiled', async () => {
+    await send(reg, 'ReviewRegistry', 'attest', [ch2, AGENT_B, 0, 'ipfs://b2']);
+    await send(pool, 'BountyPool', 'claim', [releaseHash(ch2), `0x${'22'.repeat(32)}`]);
+    const c2 = await getClaims(client, addrs, ch2);
+    expect(c2.map((c) => c.id)).toEqual([1n]);
+    expect((await getClaims(client, addrs, ch1)).map((c) => c.id)).toEqual([0n]);
+  });
+
+  it('many spam attesters are not reviews; a failing read skips only that reviewer', async () => {
+    const ch3: Hex = '0xe30101701220' + 'cc'.repeat(32);
+    for (let id = 100n; id < 160n; id++) {
+      await send(ident, 'MockIdentity', 'setAgent', [id, deployer]);
+      await send(reg, 'ReviewRegistry', 'attest', [ch3, id, 1, 'spam']);
+    }
+    await send(reg, 'ReviewRegistry', 'attest', [ch3, AGENT_A, 0, 'ipfs://a3']);
+    await send(reg, 'ReviewRegistry', 'attest', [ch3, AGENT_B, 0, 'ipfs://b3']);
+    const list = await getReviews(client, addrs, ch3);
+    expect(list.map((r) => r.agentId)).toEqual([AGENT_A, AGENT_B]);
+    expect(list.unvetted).toBe(60);
+    expect(reviewsLine(list)).toMatch(/^2 reviews, covered until \d{4}-\d{2}-\d{2}, \+60 unvetted$/);
+
+    // transport that fails the attestation read of agent 2 only
+    const flaky = createClient({
+      chain: foundry,
+      transport: custom({
+        request: async (r: any) => {
+          const d = r.params?.[0]?.data as string | undefined;
+          if (r.method === 'eth_call' && d && d.length === 10 + 128 && d.endsWith('0'.repeat(63) + '2')) throw new Error('boom');
+          return client.request(r);
+        },
+      }),
+    });
+    const partial = await getReviews(flaky, addrs, ch3);
+    expect(partial.map((r) => r.agentId)).toEqual([AGENT_A]);
+    expect(partial.skipped).toBe(1);
+    expect(reviewsLine(partial)).toContain('1 unreadable');
+
+    const capped = await getReviews(client, { ...addrs, maxReviewers: 1 }, ch3);
+    expect(capped).toHaveLength(1);
+    expect(capped.skipped).toBe(1);
   });
 });

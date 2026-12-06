@@ -1,4 +1,4 @@
-import { parseAbi } from 'viem';
+import { parseAbi, parseAbiItem } from 'viem';
 
 export const REGISTRY_ABI = parseAbi([
   'function identity() view returns (address)',
@@ -36,3 +36,12 @@ export const ERC20_ABI = parseAbi(['function balanceOf(address) view returns (ui
 /** Pool `Severity` enum order. */
 export const SEVERITY = { medium: 0, high: 1, critical: 2 } as const;
 export const FEEDBACK_TAG = 'dappnode-review';
+
+export const ATTESTED_EVENT = parseAbiItem(
+  'event Attested(bytes32 indexed releaseHash, uint256 indexed agentId, uint8 verdict, string reportURI, bytes contenthash)',
+);
+export const FEEDBACK_FAILED_EVENT = parseAbiItem('event FeedbackFailed(uint256 indexed claimId, uint256 indexed agentId)');
+export const CLAIM_FILED_EVENT = parseAbiItem(
+  'event ClaimFiled(uint256 indexed claimId, bytes32 indexed releaseHash, address claimant, bytes32 evidenceHash)',
+);
+export const REVIEWER_APPROVAL_EVENT = parseAbiItem('event ReviewerApproval(uint256 indexed agentId, bool approved)');

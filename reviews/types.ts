@@ -6,9 +6,20 @@ export type ReviewAddresses = {
   pool: Address;
   /** ERC-8004 Reputation registry */
   reputation: Address;
-  /** Block to start scanning events from (deployment block); defaults to 0. */
+  /** Deployment block of the pool and registry. Required on every chain except local anvil (31337). */
   fromBlock?: bigint;
+  /** Block window per eth_getLogs request (public RPCs cap ranges). Default 50_000. */
+  logChunk?: bigint;
+  /** Most reviewers `getReviews` reads per release. Default 50. */
+  maxReviewers?: number;
 };
+
+/**
+ * Reviews by pool-approved reviewers only. Anyone can register an agent and attest, so the rest is
+ * only counted: `unvetted` = attesters the pool never approved; `skipped` = vetted reviewers left out
+ * (over `maxReviewers` or an individual read failed).
+ */
+export type ReviewList = Review[] & { unvetted: number; skipped: number };
 
 export type Review = {
   agentId: bigint;
