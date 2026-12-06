@@ -1,6 +1,6 @@
 # ENSv2 registries on L2 — design
 
-Status: draft for approval, 2026-12-06 (revised after builder check). Supersedes the L2 contract parts of `2026-12-05-dappnode-packages-design.md` (§7–§9, §15) and the L2-reading parts of `2026-12-05-unruggable-durin-design.md` (§7.1–§7.4). Nothing here is deployed yet; existing third-party Durin registries keep being read as they are (§8).
+Status: draft for approval, 2026-12-06 (revised after builder check). Supersedes the L2 contract parts of `2026-12-05-dappnode-packages-design.md` (§7–§9, §15) and the L2-reading parts of `2026-12-05-unruggable-durin-design.md` (§7.1–§7.4). Nothing here is deployed yet; existing third-party Durin registries are migrated into ENSv2 trees with a tool that only accepts official Durin registries (§8).
 
 ## 1. Intent
 
@@ -18,10 +18,11 @@ Goals
 - Published package versions stay immutable: once `v3-0-29.prysm.dnp…` has a contenthash, nobody can change it, not even through recovery.
 - Tags (`latest`, `quickbeam`) movable by the package's publishers.
 - One admin-less, non-upgradeable L1 resolver for every L2 tree, keeping everything the Durin resolver already does (configs, wildcard, overrides, holder path, verifier escape hatch, gateway URLs).
-- Existing Durin `L2Registry` deployments keep working unchanged: the L1 resolver keeps its Durin read path (decided, user 2026-12-06).
+- Existing Durin `L2Registry` deployments are migrated into ENSv2 trees, so mainnet has one unified resolver with a single read path (decided, user 2026-12-06: "it's better if it unifies the resolver in mainnet").
 
 Non-goals
-- A migration tool from Durin `L2Registry` into ENSv2 trees (apps can move later by issuing names in a new tree; not built in v1).
+- Keeping the L1 resolver able to read Durin `L2Registry` storage.
+- Migrating anything that isn't an official Durin registry.
 - Expiry and renewals on L2 names (everything is registered with the maximum expiry).
 - An L2 registrar/pricing system.
 
@@ -131,21 +132,37 @@ Proves, in the same tree, the ERC-1155 owner of the name's token (`ERC1155Single
 ### 7.3 Packages through the generic resolver
 `v3-0-29.prysm.dnp.dappnode.blossomlabs.eth` is just a name in the tree; the package-specific parsing (version label shape, bare package → `latest`) moves to the controller and to records: the package name's own contenthash is kept equal to `latest`'s by `setTag(…, "latest", …)`, so no special L1 logic is needed. (My call.)
 
-## 8. Existing Durin `L2Registry` trees (decided: keep reading them)
-Existing Durin apps keep their registries and registrars; nothing changes for them or their name holders. Each L1 config names its tree **kind**: `Durin` (`{l2Registry}`; today's read path, `baseNode` check, `recordVersions` and versioned record slots, `ownerOf` for the holder path — unchanged from the reviewed `UnruggableDurinResolver`) or `ENSv2` (`{rootRegistry, baseName}`; §7.1). Overrides, wildcard, setter re-checks, verifier escape hatch and gateway URLs work the same for both kinds. Recovery and emancipation as in §4.2 apply only to ENSv2 trees; Durin trees keep Durin's model.
+## 8. Migrating official Durin `L2Registry` trees (decided)
+The L1 resolver reads only ENSv2 trees. Existing Durin users move with `migrate/durin.ts` (TypeScript, dry-run by default).
+
+### 8.1 Official-registry gate (decided, user: "there is only one official durin contract, you should check that this is the one used before migrating, fail otherwise")
+The tool refuses to run, and the `DurinMigrator` contract reverts, unless all of these hold for the source registry on Arbitrum One:
+1. Its runtime code is exactly the EIP-1167 minimal proxy pointing at `registryImplementation()` of the official Durin `L2RegistryFactory` `0xDddddDdDDD8Aa1f237b4fa0669cb46892346d22d` (the implementation address is read from the factory, not hard-coded).
+2. The factory emitted `RegistryDeployed(name, admin, registry)` for it (proves it was created by the factory, not a look-alike clone).
+3. Its `baseNode` is the namehash of the L1 name being migrated, and the caller controls that L1 name in ENSv2 (same "could already redirect" check the resolver uses).
+Anything else (forks, modified Durin, hand-deployed `L2Registry` copies, other chains): fail with the reason.
+
+### 8.2 What it does
+1. Snapshot every subname, holder and record (including nested subnodes and the base name's own records) from the official registry at a fixed L2 block.
+2. Through a `DurinMigrator` contract, create the ENSv2 tree (`NamesController`, root registry, one resolver clone per holder name, subregistries for nested names) and write every name and record in batches. The migrator holds roles only inside each batch and ends holding none; holders get the §6.2 roles, the app gets `appAdmins` on the controller, and names are created **not** emancipated unless the app passes `--emancipate-all` (Durin's current behaviour, where the app can't touch users' records). The base name's own records go into the apex resolver.
+3. Verify on an Arbitrum fork that every name, holder and record matches the snapshot byte for byte before the live run; refuse to run live if the source registry changed since the snapshot block.
+4. The app then calls `setConfig` on L1 for its name with the new root and base name, and stops writing to the old registry.
+
+### 8.3 Keeping registrars working
+Apps' existing `L2Registrar` contracts call `L2Registry.createSubnode` / `setAddr` / `setText` on a fixed registry address. We ship `DurinCompatRegistry`: a small contract with Durin's registrar-facing functions that issues names through the app's `NamesController`. The app redeploys its registrar pointed at it (registrar code unchanged) and adds it as a registrar on the controller. (My call; a full registrar system stays a non-goal.)
 ## 9. What else changes
 - **Reviews** (agent-reviews spec): unchanged (keyed by contenthash). The reviewer's "find the release" step walks the L2 tree instead of calling `repoByLabel`/`getByVersion`.
 - **Entmoot app**: name pages read the new tree; the package page gains "Recoverable by DAppNode" / "Emancipated" status from roles.
-- **Deleted before deploy**: `PackageRegistry`, `PackageRepo`, `PackageRegistryFactory`, `UnruggablePackageResolver` and their deploy scripts. `UnruggableDurinResolver` becomes `UnruggableEnsResolver` with two tree kinds (§8); its Durin path and its tests are kept. Their reviewed behaviours (naming rules, immutability, imports, text records, `quickbeam` convention) carry over.
+- **Deleted before deploy**: `PackageRegistry`, `PackageRepo`, `PackageRegistryFactory`, `UnruggablePackageResolver` and their deploy scripts. `UnruggableDurinResolver`'s Durin read path (replaced by `UnruggableEnsResolver`; its config, override, wildcard and verifier logic and their tests carry over). Their reviewed behaviours (naming rules, immutability, imports, text records, `quickbeam` convention) carry over.
 
 ## 10. Testing
 - Role and recovery behaviour against the vendored ENSv2 source, one test per rule in §4.2, §5.3, §6.2 (recover, emancipate then fail to recover, publisher removal, version immutability under every role holder including the namespace root and a recovered admin).
 - `FixedPermissionedResolver` differs from upstream only in the upgrade lines (diff test).
 - L1 resolver: local GatewayVM tests for every walk shape (inherited resolver, deep subregistries, missing entry, expired entry, alias, depth cap), then e2e with a real gateway, then a mainnet+Arbitrum fork test like the existing ones.
-- Durin kind: the existing resolver tests keep passing unchanged against the merged resolver, plus the mainnet+Arbitrum fork test on a real Durin registry.
+- Migration: the official-registry gate rejects a look-alike clone, a non-factory deployment and a wrong `baseNode`; fork test migrating a real official Durin registry from Arbitrum One, byte-for-byte checked; a stock Durin `L2Registrar` issuing names through `DurinCompatRegistry`.
 - APM import dry run on a fork, verified byte for byte against APM (unchanged requirement).
 
 ## 11. Decided vs. left to the builder
-Decided (user): ENSv2 `PermissionedRegistry` on L2 (path A); recovery by default, emancipation as opt-out; keep reading old Durin registries (no migration in v1); immutable versions; reviews unchanged.
-My calls (marked above): controllers hold the registries' root roles and mediate recovery/emancipation per name (ENSv2 can't do it per name); publishers stored in the controller (no 15-holder cap); root registry `R` renounced after setup; resolver-per-package; tag mirrors version contenthash; `setAlias` removed; L2 base name stored in config so a tree can be served under other L1 names; apex resolver for the configured name; expiry checked against L1 time; walk depth cap 8; package name's contenthash = `latest`.
+Decided (user): ENSv2 `PermissionedRegistry` on L2 (path A); recovery by default, emancipation as opt-out; migrate official Durin registries only (checked against the official factory), one unified ENSv2 read path on L1; immutable versions; reviews unchanged.
+My calls (marked above): `DurinCompatRegistry` so stock Durin registrars keep working; names migrate non-emancipated unless `--emancipate-all`; controllers hold the registries' root roles and mediate recovery/emancipation per name (ENSv2 can't do it per name); publishers stored in the controller (no 15-holder cap); root registry `R` renounced after setup; resolver-per-package; tag mirrors version contenthash; `setAlias` removed; L2 base name stored in config so a tree can be served under other L1 names; apex resolver for the configured name; expiry checked against L1 time; walk depth cap 8; package name's contenthash = `latest`.
 Left to the builder: exact packing offsets of `Entry` and `Record` fields (derive from the vendored source and pin with `vm.load` tests); batching sizes; factory event shapes; whether `LabelStore` is shared or per tree.
